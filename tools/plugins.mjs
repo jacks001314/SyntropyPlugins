@@ -99,6 +99,16 @@ function versionOf(plugin) {
   return match[1];
 }
 
+function manifestIDOf(plugin) {
+  const manifest = readFileSync(
+    join(root, "plugins", plugin.slug, "syntropy.plugin.yaml"),
+    "utf8",
+  );
+  const match = /^id:\s*([^\s#]+)\s*$/mu.exec(manifest);
+  if (!match) fail(`cannot read ${plugin.slug} id`);
+  return match[1];
+}
+
 function sha256(path) {
   return `sha256:${createHash("sha256").update(readFileSync(path)).digest("hex")}`;
 }
@@ -157,7 +167,7 @@ function build() {
     if (digest !== sha256(repeat)) fail(`${plugin.slug} package is not deterministic`);
     rmSync(repeat, { force: true });
     catalog.plugins.push({
-      id: plugin.slug,
+      id: manifestIDOf(plugin),
       version,
       file: relative(dist, output).replaceAll("\\", "/"),
       digest,

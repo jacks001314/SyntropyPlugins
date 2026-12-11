@@ -23,6 +23,15 @@ frames on stdin. `plugin.health`, `binance.status`, `binance.ping`,
 The process owns a versioned SQLite database at
 `$SYNTROPY_PLUGIN_DATA_DIR/binance.db`; callers never open it directly.
 
+Build and verify the complete three-platform `.syp` from the repository root:
+
+```text
+node tools/plugins.mjs verify
+node tools/plugins.mjs build
+```
+
+The release artifact is written to `dist/binance-trader-0.1.0.syp`.
+
 Authenticated methods are registered only when the Node projects both
 `TRADING_AUTHORIZATION` and `BINANCE` secret files. The former contains the
 expiring Spot Testnet grant and risk limits; the latter contains `apiKey` and

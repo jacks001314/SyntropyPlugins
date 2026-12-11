@@ -58,25 +58,19 @@ V2 Node 运行时会让同一 installation 的各代实例共享这个目录。�
 在仓库根目录：
 
 ```powershell
-$env:GOSUMDB='sum.golang.org'
-go test -race ./plugins/ai-teacher-board/... -count=1
-go test ./integration/pluginv2e2e -run AITeacherBoard -count=1 -v
+node tools/plugins.mjs verify
 ```
 
-跨平台编译：
+构建三个目标平台并生成经过验证的 `.syp`：
 
 ```powershell
-$env:CGO_ENABLED='0'
-$env:GOOS='windows'; $env:GOARCH='amd64'; go build -trimpath -o bin/windows-amd64/ai-teacher-board.exe ./plugins/ai-teacher-board/cmd/ai-teacher-board
-$env:GOOS='linux'; $env:GOARCH='amd64'; go build -trimpath -o bin/linux-amd64/ai-teacher-board ./plugins/ai-teacher-board/cmd/ai-teacher-board
-$env:GOOS='darwin'; $env:GOARCH='arm64'; go build -trimpath -o bin/darwin-arm64/ai-teacher-board ./plugins/ai-teacher-board/cmd/ai-teacher-board
+node tools/plugins.mjs build
 ```
 
-将三个平台二进制、`syntropy.plugin.yaml` 和 `ui/` 放入同一个发布目录后：
+输出为：
 
 ```powershell
-go run ./plugin_platform/cmd/syntropy-plugin pack --source <release-dir> --output ai-teacher-board.syp
-go run ./plugin_platform/cmd/syntropy-plugin verify --input ai-teacher-board.syp
+dist/ai-teacher-board-0.1.0.syp
 ```
 
 ## Agent 工具
