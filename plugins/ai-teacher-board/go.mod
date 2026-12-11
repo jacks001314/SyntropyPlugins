@@ -2,7 +2,10 @@ module ai_teacher_board
 
 go 1.26.11
 
-require modernc.org/sqlite v1.57.0
+require (
+	github.com/jacks001314/SyntropyPlugins/sdk/plugin-go v0.1.0
+	modernc.org/sqlite v1.57.0
+)
 
 require (
 	github.com/dustin/go-humanize v1.0.1 // indirect

@@ -5,6 +5,7 @@ go 1.26.11
 require (
 	github.com/binance/binance-connector-go/clients/spot v1.21.0
 	github.com/binance/binance-connector-go/common/v2 v2.11.0
+	github.com/jacks001314/SyntropyPlugins/sdk/plugin-go v0.1.0
 	modernc.org/sqlite v1.57.0
 )
 
@@ -24,4 +25,3 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.11.0 // indirect
 )
-
