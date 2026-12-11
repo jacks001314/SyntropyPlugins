@@ -1,0 +1,955 @@
+// Package service exposes the AI teacher board through stable plugin methods.
+package service
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+
+	"strings"
+	"time"
+
+	"ai_teacher_board/internal/lesson"
+	"ai_teacher_board/internal/mastery"
+	storage "ai_teacher_board/internal/storage/sqlite"
+)
+
+const (
+	PluginID = "syntropy.ai-teacher-board"
+	Version  = "0.1.0"
+)
+
+var methods = []string{
+	"teacher.status",
+	"teacher.sample_create",
+	"teacher.lesson_create",
+	"teacher.lesson_append",
+	"teacher.lesson_list",
+	"teacher.lesson_get",
+	"teacher.lesson_export",
+	"teacher.session_start",
+	"teacher.session_current",
+	"teacher.session_get",
+	"teacher.session_advance",
+	"teacher.session_seek",
+	"teacher.session_answer",
+	"teacher.answer_review",
+	"teacher.mistakes_list",
+	"teacher.mastery_list",
+}
+
+type Service struct {
+	store *storage.Store
+	now   func() time.Time
+	newID func(string) (string, error)
+}
+
+func New(store *storage.Store) *Service {
+	return &Service{store: store, now: func() time.Time { return time.Now().UTC() }, newID: lesson.NewID}
+}
+
+func (s *Service) Register(register func(string, func(context.Context, json.RawMessage) (any, error))) {
+	for _, method := range methods {
+		method := method
+		register(method, func(ctx context.Context, raw json.RawMessage) (any, error) {
+			return s.Handle(ctx, method, raw)
+		})
+	}
+}
+
+func (s *Service) Handle(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+	switch method {
+	case "teacher.status":
+		return s.status(ctx)
+	case "teacher.sample_create":
+		return s.createSample(ctx, raw)
+	case "teacher.lesson_create":
+		return s.createLesson(ctx, raw)
+	case "teacher.lesson_append":
+		return s.appendLesson(ctx, raw)
+	case "teacher.lesson_list":
+		return s.listLessons(ctx, raw)
+	case "teacher.lesson_get":
+		return s.getLesson(ctx, raw)
+	case "teacher.lesson_export":
+		return s.exportLesson(ctx, raw)
+	case "teacher.session_start":
+		return s.startSession(ctx, raw)
+	case "teacher.session_current":
+		return s.currentSession(ctx)
+	case "teacher.session_get":
+		return s.getSession(ctx, raw)
+	case "teacher.session_advance":
+		return s.advanceSession(ctx, raw)
+	case "teacher.session_seek":
+		return s.seekSession(ctx, raw)
+	case "teacher.session_answer":
+		return s.answerSession(ctx, raw)
+	case "teacher.answer_review":
+		return s.reviewAnswer(ctx, raw)
+	case "teacher.mistakes_list":
+		return s.listMistakes(ctx, raw)
+	case "teacher.mastery_list":
+		return s.listMastery(ctx)
+	default:
+		return nil, fmt.Errorf("method not found: %s", method)
+	}
+}
+
+func (s *Service) status(ctx context.Context) (any, error) {
+	schema, err := s.store.SchemaVersion(ctx)
+	if err != nil {
+		return nil, err
+	}
+	stats, err := s.store.Stats(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"status": "healthy", "pluginId": PluginID, "version": Version,
+		"databaseSchema": schema, "stats": stats,
+	}, nil
+}
+
+type lessonCreateRequest struct {
+	Lesson         lesson.Lesson `json:"lesson"`
+	IdempotencyKey string        `json:"idempotencyKey,omitempty"`
+}
+
+func (s *Service) createSample(ctx context.Context, raw json.RawMessage) (any, error) {
+	var request struct {
+		IdempotencyKey string `json:"idempotencyKey,omitempty"`
+	}
+	if err := decodeStrict(raw, &request); err != nil {
+		return nil, err
+	}
+	value, err := lesson.Sample()
+	if err != nil {
+		return nil, err
+	}
+	key := bounded(strings.TrimSpace(request.IdempotencyKey), 160)
+	if key == "" {
+		key = lesson.SampleIdempotencyKey
+	}
+	return s.persistLesson(ctx, value, key)
+}
+
+func (s *Service) createLesson(ctx context.Context, raw json.RawMessage) (any, error) {
+	var request lessonCreateRequest
+	if err := decodeStrict(raw, &request); err != nil {
+		return nil, err
+	}
+	value := request.Lesson
+	if err := value.Normalize(); err != nil {
+		return nil, err
+	}
+	value.SourceFormat = "syntropy.ai-teacher-board/structured-v1"
+	key := s.idempotencyKey("lesson", request.IdempotencyKey)
+	return s.persistLesson(ctx, value, key)
+}
+
+func (s *Service) persistLesson(ctx context.Context, value lesson.Lesson, idempotencyKey string) (lesson.Lesson, error) {
+	value.IdempotencyKey = ""
+	value.ID = ""
+	value.CreatedAt = time.Time{}
+	value.UpdatedAt = time.Time{}
+	if err := value.Normalize(); err != nil {
+		return lesson.Lesson{}, err
+	}
+	requestHash := hashRequest(value)
+	id, err := s.newID("les")
+	if err != nil {
+		return lesson.Lesson{}, err
+	}
+	now := s.now()
+	value.ID = id
+	value.CreatedAt = now
+	value.UpdatedAt = now
+	return s.store.CreateLesson(ctx, value, idempotencyKey, requestHash)
+}
+
+func (s *Service) appendLesson(ctx context.Context, raw json.RawMessage) (any, error) {
+	var request struct {
+		LessonID       string        `json:"lessonId"`
+		Steps          []lesson.Step `json:"steps"`
+		IdempotencyKey string        `json:"idempotencyKey,omitempty"`
+	}
+	if err := decodeStrict(raw, &request); err != nil {
+		return nil, err
+	}
+	request.LessonID = bounded(strings.TrimSpace(request.LessonID), 120)
+	if request.LessonID == "" {
+		return nil, errors.New("lessonId is required")
+	}
+	if len(request.Steps) == 0 {
+		return nil, errors.New("steps must contain at least one teaching step")
+	}
+	key := s.idempotencyKey("append", request.IdempotencyKey)
+	requestHash := hashRequest(map[string]any{"lessonId": request.LessonID, "steps": request.Steps})
+	if existingLessonID, existingHash, found, lookupErr := s.store.LookupAppend(ctx, key); lookupErr != nil {
+		return nil, lookupErr
+	} else if found {
+		if existingLessonID != request.LessonID || existingHash != requestHash {
+			return nil, storage.ErrIdempotencyConflict
+		}
+		return s.store.GetLesson(ctx, request.LessonID)
+	}
+	existing, err := s.store.GetLesson(ctx, request.LessonID)
+	if err != nil {
+		return nil, err
+	}
+	combined := existing
+	combined.Steps = append(append([]lesson.Step(nil), existing.Steps...), request.Steps...)
+	if err := combined.Normalize(); err != nil {
+		return nil, err
+	}
+	start := len(existing.Steps)
+	newSteps := append([]lesson.Step(nil), combined.Steps[start:]...)
+	known := make(map[string]struct{}, len(combined.Steps))
+	for _, step := range combined.Steps {
+		known[step.ID] = struct{}{}
+	}
+	for _, step := range newSteps {
+		if step.Aside != nil {
+			if _, exists := known[step.Aside.AnchorStepID]; !exists {
+				return nil, fmt.Errorf("aside %q refers to unknown step %q", step.ID, step.Aside.AnchorStepID)
+			}
+			if step.Aside.AnchorStepID == step.ID {
+				return nil, fmt.Errorf("aside %q cannot anchor to itself", step.ID)
+			}
+		}
+	}
+	return s.store.AppendSteps(ctx, request.LessonID, key, requestHash, newSteps, s.now())
+}
+
+func (s *Service) listLessons(ctx context.Context, raw json.RawMessage) (any, error) {
+	var request struct {
+		Search string `json:"search,omitempty"`
+	}
+	if err := decodeStrict(raw, &request); err != nil {
+		return nil, err
+	}
+	lessons, err := s.store.ListLessons(ctx, bounded(strings.TrimSpace(request.Search), 120))
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"lessons": lessons, "count": len(lessons)}, nil
+}
+
+func (s *Service) getLesson(ctx context.Context, raw json.RawMessage) (any, error) {
+	request, err := decodeIDRequest(raw, "lessonId")
+	if err != nil {
+		return nil, err
+	}
+	return s.store.GetLesson(ctx, request)
+}
+
+func (s *Service) exportLesson(ctx context.Context, raw json.RawMessage) (any, error) {
+	request, err := decodeIDRequest(raw, "lessonId")
+	if err != nil {
+		return nil, err
+	}
+	value, err := s.store.GetLesson(ctx, request)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"filename": "lesson-" + value.ID + ".md", "contentType": "text/markdown; charset=utf-8",
+		"content": lesson.Markdown(value),
+	}, nil
+}
+
+type sessionStartRequest struct {
+	LessonID       string `json:"lessonId"`
+	StartStepID    string `json:"startStepId,omitempty"`
+	StartCheckID   string `json:"startCheckId,omitempty"`
+	Mode           string `json:"mode,omitempty"`
+	Restart        bool   `json:"restart,omitempty"`
+	IdempotencyKey string `json:"idempotencyKey,omitempty"`
+}
+
+func (s *Service) startSession(ctx context.Context, raw json.RawMessage) (any, error) {
+	var request sessionStartRequest
+	if err := decodeStrict(raw, &request); err != nil {
+		return nil, err
+	}
+	request.LessonID = bounded(strings.TrimSpace(request.LessonID), 120)
+	if request.LessonID == "" {
+		return nil, errors.New("lessonId is required")
+	}
+	value, err := s.store.GetLesson(ctx, request.LessonID)
+	if err != nil {
+		return nil, err
+	}
+	playback := value.PlaybackSteps()
+	startIndex := 0
+	startStepID := ""
+	if len(playback) > 0 {
+		startStepID = playback[0].ID
+	}
+	if request.StartStepID != "" || request.StartCheckID != "" {
+		found := false
+		for index, step := range playback {
+			if request.StartStepID != "" && step.ID == request.StartStepID {
+				startIndex, startStepID, found = index, step.ID, true
+				break
+			}
+			if request.StartCheckID != "" && step.Check != nil && step.Check.ID == request.StartCheckID {
+				startIndex, startStepID, found = index, step.ID, true
+				break
+			}
+		}
+		if !found {
+			return nil, errors.New("start step or check was not found in this lesson")
+		}
+	}
+	if request.IdempotencyKey == "" && !request.Restart && request.StartStepID == "" && request.StartCheckID == "" {
+		if active, currentErr := s.store.ActiveSessionForLesson(ctx, request.LessonID); currentErr == nil {
+			return s.sessionView(ctx, active)
+		}
+	}
+	mode := strings.TrimSpace(request.Mode)
+	if mode == "" {
+		if startIndex > 0 {
+			mode = "review"
+		} else {
+			mode = "lesson"
+		}
+	}
+	switch mode {
+	case "lesson", "review", "remedial", "challenge":
+	default:
+		return nil, fmt.Errorf("unsupported session mode %q", mode)
+	}
+	key := s.idempotencyKey("session", request.IdempotencyKey)
+	requestHash := hashRequest(map[string]any{
+		"lessonId": request.LessonID, "startStepId": startStepID, "mode": mode, "restart": request.Restart,
+	})
+	id, err := s.newID("ses")
+	if err != nil {
+		return nil, err
+	}
+	now := s.now()
+	created, err := s.store.CreateSession(ctx, storage.Session{
+		ID: id, LessonID: request.LessonID, Mode: mode, State: storage.SessionActive,
+		CurrentIndex: startIndex, CurrentStepID: startStepID, StartedAt: now, UpdatedAt: now,
+	}, key, requestHash)
+	if err != nil {
+		return nil, err
+	}
+	return s.sessionView(ctx, created)
+}
+
+func (s *Service) currentSession(ctx context.Context) (any, error) {
+	active, err := s.store.CurrentSession(ctx)
+	if errors.Is(err, storage.ErrNotFound) {
+		return map[string]any{"session": nil}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	view, err := s.sessionView(ctx, active)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"session": view}, nil
+}
+
+func (s *Service) getSession(ctx context.Context, raw json.RawMessage) (any, error) {
+	request, err := decodeIDRequest(raw, "sessionId")
+	if err != nil {
+		return nil, err
+	}
+	session, err := s.store.GetSession(ctx, request)
+	if err != nil {
+		return nil, err
+	}
+	return s.sessionView(ctx, session)
+}
+
+type sessionAdvanceRequest struct {
+	SessionID            string `json:"sessionId"`
+	Delta                int    `json:"delta,omitempty"`
+	ExpectedIndex        *int   `json:"expectedIndex,omitempty"`
+	RequireCheckComplete *bool  `json:"requireCheckComplete,omitempty"`
+}
+
+func (s *Service) advanceSession(ctx context.Context, raw json.RawMessage) (any, error) {
+	var request sessionAdvanceRequest
+	if err := decodeStrict(raw, &request); err != nil {
+		return nil, err
+	}
+	request.SessionID = bounded(strings.TrimSpace(request.SessionID), 120)
+	if request.SessionID == "" {
+		return nil, errors.New("sessionId is required")
+	}
+	session, lessonValue, playback, currentIndex, err := s.sessionContext(ctx, request.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	if request.ExpectedIndex != nil && *request.ExpectedIndex != currentIndex {
+		return nil, storage.ErrConflict
+	}
+	delta := request.Delta
+	if delta == 0 {
+		delta = 1
+	}
+	if delta != 1 && delta != -1 {
+		return nil, errors.New("delta must be 1 or -1")
+	}
+	nextIndex := currentIndex + delta
+	nextState := storage.SessionActive
+	nextStepID := ""
+	if delta < 0 {
+		if session.State == storage.SessionCompleted {
+			nextIndex = len(playback) - 1
+		} else if nextIndex < 0 {
+			nextIndex = 0
+		}
+		if len(playback) == 0 || nextIndex < 0 {
+			return nil, errors.New("session has no previous step")
+		}
+		nextIndex = min(nextIndex, len(playback)-1)
+		nextStepID = playback[nextIndex].ID
+	} else {
+		if session.State == storage.SessionCompleted {
+			return nil, errors.New("session is already complete")
+		}
+		if currentIndex < 0 || currentIndex >= len(playback) {
+			return nil, errors.New("session position is no longer valid")
+		}
+		currentStep := playback[currentIndex]
+		if currentStep.Check != nil {
+			answers, answerErr := s.store.AnswersForSession(ctx, session.ID)
+			if answerErr != nil {
+				return nil, answerErr
+			}
+			if !checkAnsweredByID(answers, currentStep.Check.ID) && (request.RequireCheckComplete == nil || *request.RequireCheckComplete) {
+				return nil, errors.New("complete the current check before advancing")
+			}
+		}
+		if nextIndex >= len(playback) {
+			nextState = storage.SessionCompleted
+			nextIndex = len(playback)
+			nextStepID = ""
+		} else {
+			nextStepID = playback[nextIndex].ID
+		}
+	}
+	now := s.now()
+	updated, err := s.store.MoveSession(ctx, session.ID, currentIndex, nextIndex, nextStepID, nextState, now, map[string]any{
+		"fromIndex": currentIndex, "toIndex": nextIndex, "delta": delta, "stepId": nextStepID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.sessionViewWithLesson(ctx, updated, lessonValue, playback)
+}
+
+func (s *Service) seekSession(ctx context.Context, raw json.RawMessage) (any, error) {
+	var request struct {
+		SessionID     string `json:"sessionId"`
+		TargetIndex   int    `json:"targetIndex"`
+		ExpectedIndex *int   `json:"expectedIndex,omitempty"`
+	}
+	if err := decodeStrict(raw, &request); err != nil {
+		return nil, err
+	}
+	request.SessionID = bounded(strings.TrimSpace(request.SessionID), 120)
+	if request.SessionID == "" {
+		return nil, errors.New("sessionId is required")
+	}
+	session, value, playback, currentIndex, err := s.sessionContext(ctx, request.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	if request.ExpectedIndex != nil && *request.ExpectedIndex != currentIndex {
+		return nil, storage.ErrConflict
+	}
+	if len(playback) == 0 || request.TargetIndex < 0 || request.TargetIndex >= len(playback) {
+		return nil, errors.New("targetIndex is outside the lesson")
+	}
+	if request.TargetIndex > currentIndex {
+		return nil, errors.New("a classroom session can only seek backward; advance through checks instead")
+	}
+	nextStepID := playback[request.TargetIndex].ID
+	updated, err := s.store.MoveSession(ctx, session.ID, currentIndex, request.TargetIndex, nextStepID, storage.SessionActive, s.now(), map[string]any{
+		"fromIndex": currentIndex, "toIndex": request.TargetIndex, "stepId": nextStepID, "seek": true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.sessionViewWithLesson(ctx, updated, value, playback)
+}
+
+type sessionAnswerRequest struct {
+	SessionID  string `json:"sessionId"`
+	CheckID    string `json:"checkId"`
+	Answer     any    `json:"answer"`
+	AnswerKey  string `json:"answerKey,omitempty"`
+	Confidence string `json:"confidence,omitempty"`
+	HintsUsed  int    `json:"hintsUsed,omitempty"`
+}
+
+type answerResult struct {
+	Answer  storage.Answer `json:"answer"`
+	Session sessionView    `json:"session"`
+}
+
+func (s *Service) answerSession(ctx context.Context, raw json.RawMessage) (any, error) {
+	var request sessionAnswerRequest
+	if err := decodeStrict(raw, &request); err != nil {
+		return nil, err
+	}
+	request.SessionID = bounded(strings.TrimSpace(request.SessionID), 120)
+	request.CheckID = bounded(strings.TrimSpace(request.CheckID), 120)
+	if request.SessionID == "" || request.CheckID == "" {
+		return nil, errors.New("sessionId and checkId are required")
+	}
+	if !validAnswerValue(request.Answer) {
+		return nil, errors.New("answer is required")
+	}
+	confidence := strings.ToLower(strings.TrimSpace(request.Confidence))
+	switch confidence {
+	case "", "sure", "unsure", "guess":
+	default:
+		return nil, fmt.Errorf("unsupported confidence %q", confidence)
+	}
+	if request.HintsUsed < 0 {
+		request.HintsUsed = 0
+	}
+	if request.HintsUsed > 5 {
+		request.HintsUsed = 5
+	}
+	session, lessonValue, playback, currentIndex, err := s.sessionContext(ctx, request.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	if session.State != storage.SessionActive || currentIndex < 0 || currentIndex >= len(playback) {
+		return nil, errors.New("session is not at an answerable step")
+	}
+	step := playback[currentIndex]
+	if step.Check == nil || step.Check.ID != request.CheckID {
+		return nil, errors.New("checkId is not the current lesson check")
+	}
+	answerKey := bounded(strings.TrimSpace(request.AnswerKey), 160)
+	if answerKey == "" {
+		answerKey, err = s.newID("attempt")
+		if err != nil {
+			return nil, err
+		}
+	}
+	grade := lesson.Grade(*step.Check, request.Answer)
+	concepts := conceptEvidence(lessonValue, step, step.Check)
+	now := s.now()
+	answer, err := s.store.SaveAnswer(ctx, storage.AnswerInput{
+		SessionID: session.ID, LessonID: lessonValue.ID, StepID: step.ID, CheckID: step.Check.ID,
+		AnswerKey: answerKey, Value: request.Answer, Confidence: confidence, HintsUsed: request.HintsUsed,
+		Correct: grade.Correct, NeedsReview: grade.NeedsReview, Feedback: grade.Feedback,
+		Prompt: step.Check.Prompt, Concepts: concepts, Now: now,
+	})
+	if err != nil {
+		return nil, err
+	}
+	view, err := s.sessionViewWithLesson(ctx, session, lessonValue, playback)
+	if err != nil {
+		return nil, err
+	}
+	return answerResult{Answer: answer, Session: view}, nil
+}
+
+type reviewRequest struct {
+	AnswerID string `json:"answerId"`
+	Correct  bool   `json:"correct"`
+	Feedback string `json:"feedback,omitempty"`
+}
+
+func (s *Service) reviewAnswer(ctx context.Context, raw json.RawMessage) (any, error) {
+	var request reviewRequest
+	if err := decodeStrict(raw, &request); err != nil {
+		return nil, err
+	}
+	request.AnswerID = bounded(strings.TrimSpace(request.AnswerID), 120)
+	if request.AnswerID == "" {
+		return nil, errors.New("answerId is required")
+	}
+	existing, err := s.store.GetAnswer(ctx, request.AnswerID)
+	if err != nil {
+		return nil, err
+	}
+	if !existing.NeedsReview {
+		return nil, errors.New("answer has already been reviewed")
+	}
+	value, err := s.store.GetLesson(ctx, existing.LessonID)
+	if err != nil {
+		return nil, err
+	}
+	step, check := findCheck(value, existing.CheckID)
+	if check == nil {
+		return nil, errors.New("the answered check no longer exists")
+	}
+	feedback := bounded(strings.TrimSpace(request.Feedback), 3000)
+	if feedback == "" {
+		if request.Correct {
+			feedback = "教师复核：回答正确。"
+		} else {
+			feedback = "教师复核：答案还需要修正，请回看板书后重试。"
+		}
+	}
+	answer, err := s.store.ReviewAnswer(ctx, storage.ReviewInput{
+		ID: request.AnswerID, Correct: request.Correct, Feedback: feedback, Prompt: check.Prompt,
+		Concepts: conceptEvidence(value, step, check), Now: s.now(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	session, err := s.store.GetSession(ctx, answer.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	view, err := s.sessionView(ctx, session)
+	if err != nil {
+		return nil, err
+	}
+	return answerResult{Answer: answer, Session: view}, nil
+}
+
+type sessionView struct {
+	Session              storage.Session  `json:"session"`
+	Lesson               lesson.Lesson    `json:"lesson"`
+	TotalSteps           int              `json:"totalSteps"`
+	ProgressPercent      int              `json:"progressPercent"`
+	CurrentStep          *lesson.Step     `json:"currentStep,omitempty"`
+	CurrentCheckAnswered bool             `json:"currentCheckAnswered"`
+	CanAdvance           bool             `json:"canAdvance"`
+	Answers              []storage.Answer `json:"answers"`
+	PendingReviews       int              `json:"pendingReviews"`
+	Recommendation       string           `json:"recommendation"`
+	Events               []storage.Event  `json:"events,omitempty"`
+}
+
+func (s *Service) sessionView(ctx context.Context, session storage.Session) (sessionView, error) {
+	value, err := s.store.GetLesson(ctx, session.LessonID)
+	if err != nil {
+		return sessionView{}, err
+	}
+	return s.sessionViewWithLesson(ctx, session, value, value.PlaybackSteps())
+}
+
+func (s *Service) sessionViewWithLesson(ctx context.Context, session storage.Session, value lesson.Lesson, playback []lesson.Step) (sessionView, error) {
+	currentIndex := playbackIndex(session, playback)
+	session.CurrentIndex = currentIndex
+	if session.State == storage.SessionCompleted {
+		session.CurrentStepID = ""
+	} else if currentIndex >= 0 && currentIndex < len(playback) {
+		session.CurrentStepID = playback[currentIndex].ID
+	}
+	answers, err := s.store.AnswersForSession(ctx, session.ID)
+	if err != nil {
+		return sessionView{}, err
+	}
+	events, err := s.store.ListEvents(ctx, session.ID, 200)
+	if err != nil {
+		return sessionView{}, err
+	}
+	states, err := s.store.ListMastery(ctx)
+	if err != nil {
+		return sessionView{}, err
+	}
+	viewLesson := sanitizedLesson(value, playback)
+	var current *lesson.Step
+	checkAnswered := true
+	canAdvance := false
+	if session.State == storage.SessionCompleted {
+		currentIndex = len(playback)
+		checkAnswered = true
+		canAdvance = false
+	} else if currentIndex >= 0 && currentIndex < len(playback) {
+		step := viewLesson.Steps[currentIndex]
+		current = &step
+		checkAnswered = playback[currentIndex].Check == nil || checkAnsweredByID(answers, playback[currentIndex].Check.ID)
+		canAdvance = checkAnswered
+	}
+	pending := 0
+	for _, answer := range answers {
+		if answer.NeedsReview {
+			pending++
+		}
+	}
+	progress := 0
+	if len(playback) > 0 {
+		progress = currentIndex * 100 / len(playback)
+		if progress > 100 {
+			progress = 100
+		}
+	}
+	return sessionView{
+		Session: session, Lesson: viewLesson, TotalSteps: len(playback), ProgressPercent: progress,
+		CurrentStep: current, CurrentCheckAnswered: checkAnswered, CanAdvance: canAdvance,
+		Answers: answers, PendingReviews: pending,
+		Recommendation: recommendationForLesson(states, value), Events: events,
+	}, nil
+}
+
+type masteryItem struct {
+	mastery.State
+	Percent int    `json:"percent"`
+	Stage   string `json:"stage"`
+}
+
+func (s *Service) listMastery(ctx context.Context) (any, error) {
+	states, err := s.store.ListMastery(ctx)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]masteryItem, 0, len(states))
+	for _, state := range states {
+		items = append(items, masteryItem{State: state, Percent: mastery.Percent(state), Stage: mastery.Stage(state)})
+	}
+	return map[string]any{"concepts": items, "recommendation": mastery.Recommendation(states)}, nil
+}
+
+type mistakeItem struct {
+	storage.Mistake
+	Due bool `json:"due"`
+}
+
+func (s *Service) listMistakes(ctx context.Context, raw json.RawMessage) (any, error) {
+	var request struct {
+		IncludeResolved bool `json:"includeResolved,omitempty"`
+		DueOnly         bool `json:"dueOnly,omitempty"`
+		Limit           int  `json:"limit,omitempty"`
+	}
+	if err := decodeStrict(raw, &request); err != nil {
+		return nil, err
+	}
+	items, err := s.store.ListMistakes(ctx, request.IncludeResolved, request.Limit)
+	if err != nil {
+		return nil, err
+	}
+	now := s.now()
+	result := make([]mistakeItem, 0, len(items))
+	open, due := 0, 0
+	for _, item := range items {
+		isDue := item.ResolvedAt == nil && !now.Before(item.DueAt)
+		if item.ResolvedAt == nil {
+			open++
+			if isDue {
+				due++
+			}
+		}
+		if request.DueOnly && !isDue {
+			continue
+		}
+		result = append(result, mistakeItem{Mistake: item, Due: isDue})
+	}
+	return map[string]any{"mistakes": result, "open": open, "due": due}, nil
+}
+
+func (s *Service) sessionContext(ctx context.Context, sessionID string) (storage.Session, lesson.Lesson, []lesson.Step, int, error) {
+	session, err := s.store.GetSession(ctx, sessionID)
+	if err != nil {
+		return storage.Session{}, lesson.Lesson{}, nil, 0, err
+	}
+	value, err := s.store.GetLesson(ctx, session.LessonID)
+	if err != nil {
+		return storage.Session{}, lesson.Lesson{}, nil, 0, err
+	}
+	playback := value.PlaybackSteps()
+	return session, value, playback, playbackIndex(session, playback), nil
+}
+
+func playbackIndex(session storage.Session, playback []lesson.Step) int {
+	if session.State == storage.SessionCompleted {
+		return len(playback)
+	}
+	if session.CurrentStepID != "" {
+		for index, step := range playback {
+			if step.ID == session.CurrentStepID {
+				return index
+			}
+		}
+	}
+	if session.CurrentIndex < 0 {
+		return 0
+	}
+	if session.CurrentIndex > len(playback)-1 {
+		return max(0, len(playback)-1)
+	}
+	return session.CurrentIndex
+}
+
+func sanitizedLesson(value lesson.Lesson, playback []lesson.Step) lesson.Lesson {
+	view := value
+	view.Steps = make([]lesson.Step, len(playback))
+	for index, step := range playback {
+		copied := step
+		copied.ConceptIDs = append([]string(nil), step.ConceptIDs...)
+		copied.Ops = append([]lesson.Op(nil), step.Ops...)
+		if step.Aside != nil {
+			aside := *step.Aside
+			copied.Aside = &aside
+		}
+		if step.Check != nil {
+			check := *step.Check
+			check.Answer = nil
+			check.Explanation = ""
+			check.Rubric = nil
+			check.Options = append([]string(nil), step.Check.Options...)
+			check.Hints = append([]string(nil), step.Check.Hints...)
+			check.ConceptIDs = append([]string(nil), step.Check.ConceptIDs...)
+			copied.Check = &check
+		}
+		view.Steps[index] = copied
+	}
+	view.IdempotencyKey = ""
+	return view
+}
+
+func checkAnsweredByID(answers []storage.Answer, checkID string) bool {
+	for _, answer := range answers {
+		if answer.CheckID == checkID {
+			return true
+		}
+	}
+	return false
+}
+
+func conceptEvidence(value lesson.Lesson, step lesson.Step, check *lesson.Check) []storage.ConceptEvidence {
+	labels := make(map[string]string, len(value.Concepts))
+	for _, concept := range value.Concepts {
+		labels[concept.ID] = concept.Label
+	}
+	ids := step.ConceptIDs
+	if check != nil && len(check.ConceptIDs) > 0 {
+		ids = check.ConceptIDs
+	}
+	seen := map[string]struct{}{}
+	result := make([]storage.ConceptEvidence, 0, len(ids))
+	for _, id := range ids {
+		if _, exists := seen[id]; exists || strings.TrimSpace(id) == "" {
+			continue
+		}
+		seen[id] = struct{}{}
+		result = append(result, storage.ConceptEvidence{ConceptID: id, Label: labels[id]})
+	}
+	return result
+}
+
+func recommendationForLesson(states []mastery.State, value lesson.Lesson) string {
+	known := map[string]struct{}{}
+	for _, concept := range value.Concepts {
+		known[concept.ID] = struct{}{}
+	}
+	for _, step := range value.Steps {
+		for _, id := range step.ConceptIDs {
+			known[id] = struct{}{}
+		}
+	}
+	relevant := make([]mastery.State, 0)
+	for _, state := range states {
+		if _, exists := known[state.ConceptID]; exists {
+			relevant = append(relevant, state)
+		}
+	}
+	if len(relevant) == 0 {
+		return "continue"
+	}
+	return mastery.Recommendation(relevant)
+}
+
+func findCheck(value lesson.Lesson, checkID string) (lesson.Step, *lesson.Check) {
+	for _, step := range value.Steps {
+		if step.Check != nil && step.Check.ID == checkID {
+			return step, step.Check
+		}
+	}
+	return lesson.Step{}, nil
+}
+
+func decodeIDRequest(raw json.RawMessage, field string) (string, error) {
+	var value map[string]json.RawMessage
+	if err := decodeStrict(raw, &value); err != nil {
+		return "", err
+	}
+	for key := range value {
+		if key != field {
+			return "", fmt.Errorf("unknown field %q", key)
+		}
+	}
+	var id string
+	if err := json.Unmarshal(value[field], &id); err != nil {
+		return "", fmt.Errorf("%s must be a string", field)
+	}
+	id = bounded(strings.TrimSpace(id), 120)
+	if id == "" {
+		return "", fmt.Errorf("%s is required", field)
+	}
+	return id, nil
+}
+
+func decodeStrict(raw json.RawMessage, target any) error {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 {
+		raw = []byte("{}")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(target); err != nil {
+		return fmt.Errorf("decode request: %w", err)
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return errors.New("request contains trailing JSON")
+	}
+	return nil
+}
+
+func (s *Service) idempotencyKey(prefix, supplied string) string {
+	if key := bounded(strings.TrimSpace(supplied), 160); key != "" {
+		return key
+	}
+	key, err := s.newID("idem-" + prefix)
+	if err != nil {
+		return prefix + "-" + fmt.Sprint(s.now().UnixNano())
+	}
+	return bounded(key, 160)
+}
+
+func hashRequest(value any) string {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return fmt.Sprintf("marshal-error:%T", value)
+	}
+	sum := sha256.Sum256(encoded)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func bounded(value string, limit int) string {
+	runes := []rune(value)
+	if len(runes) > limit {
+		runes = runes[:limit]
+	}
+	return string(runes)
+}
+
+func validAnswerValue(value any) bool {
+	switch answer := value.(type) {
+	case nil:
+		return false
+	case string:
+		return strings.TrimSpace(answer) != ""
+	case float64, float32, int, int64, json.Number, bool:
+		return true
+	case []any:
+		return len(answer) > 0
+	case []string:
+		return len(answer) > 0
+	default:
+		return true
+	}
+}
