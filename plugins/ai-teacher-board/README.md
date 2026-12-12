@@ -70,7 +70,7 @@ node tools/plugins.mjs build
 输出为：
 
 ```powershell
-dist/ai-teacher-board-0.1.1.syp
+dist/ai-teacher-board-0.1.0.syp
 ```
 
 ## Agent 工具

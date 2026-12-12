@@ -12,10 +12,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const (
-	SchemaVersion            = "syntropy.plugin/v2"
-	defaultAgentInstructions = "agent.md"
-)
+const SchemaVersion = "syntropy.plugin/v2"
 
 var (
 	idPattern      = regexp.MustCompile(`^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*$`)
@@ -78,7 +75,7 @@ type Data struct {
 }
 
 type Agent struct {
-	Instructions string `yaml:"instructions,omitempty" json:"instructions,omitempty"`
+	Instructions string `yaml:"instructions" json:"instructions"`
 	Tools        []Tool `yaml:"tools,omitempty" json:"tools,omitempty"`
 }
 type Tool struct {
@@ -99,10 +96,6 @@ func Parse(r io.Reader) (Manifest, error) {
 	var value Manifest
 	if err := dec.Decode(&value); err != nil {
 		return Manifest{}, fmt.Errorf("decode plugin manifest: %w", err)
-	}
-	// Artifacts built before the path field existed still require agent.md at the archive root.
-	if value.Agent.Instructions == "" {
-		value.Agent.Instructions = defaultAgentInstructions
 	}
 	if err := value.Validate(); err != nil {
 		return Manifest{}, err
@@ -161,7 +154,7 @@ func (m Manifest) Validate() error {
 		}
 	}
 	seenTools := map[string]struct{}{}
-	if m.Agent.Instructions != defaultAgentInstructions {
+	if m.Agent.Instructions != "agent.md" {
 		problems = append(problems, "agent instructions must reference agent.md")
 	}
 	for _, tool := range m.Agent.Tools {
