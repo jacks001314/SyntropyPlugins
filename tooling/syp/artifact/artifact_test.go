@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -112,6 +113,20 @@ func TestVerifyRequiresDeclaredViewEntry(t *testing.T) {
 	write(t, filepath.Join(root, "bin", "windows-amd64", "example.exe"), "binary")
 	if _, err := PackDirectory(root, filepath.Join(t.TempDir(), "plugin.syp")); err == nil {
 		t.Fatal("expected missing declared UI entry rejection")
+	}
+}
+
+func TestPackAllowsImplicitAgentInstructions(t *testing.T) {
+	root := t.TempDir()
+	write(t, filepath.Join(root, ManifestName), strings.Replace(fixtureManifest, "agent: {instructions: agent.md}", "agent: {}", 1))
+	write(t, filepath.Join(root, AgentInstructionsName), "# Plugin agent\n")
+	write(t, filepath.Join(root, "bin", "windows-amd64", "example.exe"), "binary")
+	info, err := PackDirectory(root, filepath.Join(t.TempDir(), "plugin.syp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Manifest.Agent.Instructions != AgentInstructionsName {
+		t.Fatalf("agent instructions = %q, want %q", info.Manifest.Agent.Instructions, AgentInstructionsName)
 	}
 }
 
