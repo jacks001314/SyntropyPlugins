@@ -1,0 +1,85 @@
+schemaVersion: syntropy.plugin/v2
+id: syntropy.ai-teacher-board
+version: 0.1.0
+publisher: syntropy
+displayName: AI 教师黑板
+description: A durable personal classroom with structured lessons, narrated board playback, confidence-aware checks, mastery tracking, mistakes review and restart-safe progress.
+artifacts:
+  windows-amd64:
+    entry: bin/windows-amd64/ai-teacher-board.exe
+  linux-amd64:
+    entry: bin/linux-amd64/ai-teacher-board
+  darwin-arm64:
+    entry: bin/darwin-arm64/ai-teacher-board
+services:
+  - id: control
+    args: [serve]
+    transport: jsonl
+    health:
+      method: plugin.health
+    placement:
+      mode: singleton
+      constraints:
+        storage: persistent
+agent:
+  instructions: agent.md
+  tools:
+    - name: teacher-status
+      method: teacher.status
+      description: Read plugin health, database schema, learner totals, pending reviews and open mistakes.
+    - name: teacher-sample-create
+      method: teacher.sample_create
+      description: Idempotently create the built-in geometry lesson for an immediate classroom demonstration.
+    - name: teacher-lesson-create
+      method: teacher.lesson_create
+      description: Create a validated structured lesson from an Agent-authored outline, board operations and checks.
+    - name: teacher-lesson-append
+      method: teacher.lesson_append
+      description: Append validated teaching steps, answers or corrections without rewriting existing lesson content.
+    - name: teacher-lesson-list
+      method: teacher.lesson_list
+      description: List durable lessons and optional search results, including study state.
+    - name: teacher-lesson-get
+      method: teacher.lesson_get
+      description: Read one full teacher-authored lesson, including private answer keys.
+    - name: teacher-lesson-export
+      method: teacher.lesson_export
+      description: Export a readable Markdown handout of a lesson.
+    - name: teacher-session-start
+      method: teacher.session_start
+      description: Start or resume a durable classroom session, optionally from a particular step or check.
+    - name: teacher-session-current
+      method: teacher.session_current
+      description: Read the latest active classroom session.
+    - name: teacher-session-get
+      method: teacher.session_get
+      description: Read a resumable session with sanitized lesson content, answers, pending reviews and events.
+    - name: teacher-session-advance
+      method: teacher.session_advance
+      description: Move one step with optimistic concurrency and a default unanswered-check gate.
+    - name: teacher-session-seek
+      method: teacher.session_seek
+      description: Rewind a classroom session to an earlier step while preserving check and answer evidence.
+    - name: teacher-session-answer
+      method: teacher.session_answer
+      description: Submit an idempotent check answer with optional confidence and hint evidence.
+    - name: teacher-answer-review
+      method: teacher.answer_review
+      description: Resolve a short-answer or worked-solution response that was waiting for teacher review.
+    - name: teacher-mistakes-list
+      method: teacher.mistakes_list
+      description: Read the durable mistake book, including due and resolved items.
+    - name: teacher-mastery-list
+      method: teacher.mastery_list
+      description: Read confidence-aware concept mastery and the recommended next learning action.
+views:
+  - id: workbench
+    kind: app
+    entry: ui/index.html
+permissions:
+  required:
+    - plugin.data.write
+data:
+  mode: node-local
+  singleWriter: true
+  schemaVersion: 1

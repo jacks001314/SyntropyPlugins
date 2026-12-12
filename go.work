@@ -1,0 +1,8 @@
+go 1.26.11
+
+use (
+	./plugins/ai-teacher-board
+	./plugins/binance-trader
+	./sdk/plugin-go
+	./tooling/syp
+)

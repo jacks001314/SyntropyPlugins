@@ -1,0 +1,6 @@
+/dist/
+/.cache/
+*.pem
+*.syp
+*.syp.sig.json
+

@@ -1,0 +1,9 @@
+{
+  "name": "syntropy-plugins",
+  "private": true,
+  "scripts": {
+    "build": "node tools/plugins.mjs build",
+    "verify": "node tools/plugins.mjs verify"
+  }
+}
+

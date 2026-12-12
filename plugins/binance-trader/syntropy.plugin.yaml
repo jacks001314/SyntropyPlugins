@@ -1,0 +1,70 @@
+schemaVersion: syntropy.plugin/v2
+id: syntropy.binance-trader
+version: 0.1.0
+publisher: syntropy
+displayName: Binance autonomous trader
+description: A safety-first autonomous Binance Spot trading reference plugin.
+artifacts:
+  windows-amd64:
+    entry: bin/windows-amd64/binance-trader.exe
+  linux-amd64:
+    entry: bin/linux-amd64/binance-trader
+  darwin-arm64:
+    entry: bin/darwin-arm64/binance-trader
+services:
+  - id: control
+    args: [serve]
+    transport: jsonl
+    health:
+      method: plugin.health
+    placement:
+      mode: singleton
+      constraints:
+        storage: persistent
+agent:
+  instructions: agent.md
+  tools:
+    - name: binance-status
+      method: binance.status
+      description: Read environment, database and trading safety state.
+    - name: binance-ticker-price
+      method: binance.ticker_price
+      description: Read the current public Spot price for one symbol.
+    - name: binance-backtest-start
+      method: binance.backtest_start
+      description: Start a deterministic asynchronous price-series backtest.
+    - name: binance-job-get
+      method: binance.job_get
+      description: Read one plugin-owned asynchronous job resource.
+    - name: binance-submit-order
+      method: binance.submit_order
+      description: Submit one risk-checked idempotent MARKET order when Testnet trading is authorized.
+    - name: binance-reconcile-order
+      method: binance.reconcile_order
+      description: Reconcile an UNKNOWN order by client order ID without resubmission.
+    - name: binance-kill-switch
+      method: binance.kill_switch
+      description: Persistently stop new trading operations.
+    - name: binance-kill-switch-reset
+      method: binance.kill_switch_reset
+      description: Reset the persisted kill switch with explicit operator confirmation.
+views:
+  - id: workbench
+    kind: app
+    entry: ui/index.html
+permissions:
+  required:
+    - plugin.data.write
+  optional:
+    - network.connect:api.binance.com
+    - network.connect:testnet.binance.vision
+    - exchange.trade.testnet
+secrets:
+  - name: binance
+    description: Binance Spot Testnet API key and secret from an account connection.
+  - name: trading_authorization
+    description: Expiring account-bound Testnet trading grant and risk limits.
+data:
+  mode: node-local
+  singleWriter: true
+  schemaVersion: 1
