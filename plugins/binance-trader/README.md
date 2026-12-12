@@ -30,7 +30,7 @@ node tools/plugins.mjs verify
 node tools/plugins.mjs build
 ```
 
-The release artifact is written to `dist/binance-trader-0.1.1.syp`.
+The release artifact is written to `dist/binance-trader-0.1.2.syp`.
 
 Authenticated methods are registered only when the Node projects both
 `TRADING_AUTHORIZATION` and `BINANCE` secret files. The former contains the

@@ -48,5 +48,5 @@ Node 每次写入一个完整请求：
 
 语言实现不受限制，但 manifest 的每个平台入口必须是 Node 可直接启动的自包含文件。Python、Node.js、Java 和 .NET 插件应随制品提供独立 runtime 或发布成 self-contained 可执行程序，不能假设工作节点已安装解释器。
 
-制品根目录必须包含非空 UTF-8 `agent.md`。manifest 可以显式声明 `agent.instructions: agent.md`，也可以省略该字段。省略时宿主将其归一化为根级 `agent.md`，从而兼容字段引入前后的 Node。
+制品根目录必须包含非空 UTF-8 `agent.md`，manifest 必须声明 `agent.instructions: agent.md`。宿主可以读取字段引入前发布的历史制品，但官方构建工具不会再用省略字段来兼容旧 Node，Syntropy 客户端与 Node 应整体升级。
 

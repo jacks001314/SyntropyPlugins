@@ -1,6 +1,6 @@
 schemaVersion: syntropy.plugin/v2
 id: syntropy.binance-trader
-version: 0.1.1
+version: 0.1.2
 publisher: syntropy
 displayName: Binance autonomous trader
 description: A safety-first autonomous Binance Spot trading reference plugin.
@@ -22,6 +22,7 @@ services:
       constraints:
         storage: persistent
 agent:
+  instructions: agent.md
   tools:
     - name: binance-status
       method: binance.status
