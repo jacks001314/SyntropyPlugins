@@ -36,8 +36,8 @@ npm run build
 
 ```text
 dist/
-  ai-teacher-board-0.1.0.syp
-  binance-trader-0.1.0.syp
+  ai-teacher-board-0.1.1.syp
+  binance-trader-0.1.1.syp
   catalog.json
   staging/...
 ```
@@ -50,8 +50,8 @@ dist/
 
 ```powershell
 go run ./tooling/syp/cmd/syntropy-plugin keygen --private publisher-private.pem --public publisher-public.pem
-go run ./tooling/syp/cmd/syntropy-plugin sign --input dist/ai-teacher-board-0.1.0.syp --key publisher-private.pem --output dist/ai-teacher-board-0.1.0.syp.sig.json
-go run ./tooling/syp/cmd/syntropy-plugin verify-signature --input dist/ai-teacher-board-0.1.0.syp --signature dist/ai-teacher-board-0.1.0.syp.sig.json --key publisher-public.pem
+go run ./tooling/syp/cmd/syntropy-plugin sign --input dist/ai-teacher-board-0.1.1.syp --key publisher-private.pem --output dist/ai-teacher-board-0.1.1.syp.sig.json
+go run ./tooling/syp/cmd/syntropy-plugin verify-signature --input dist/ai-teacher-board-0.1.1.syp --signature dist/ai-teacher-board-0.1.1.syp.sig.json --key publisher-public.pem
 ```
 
 不要把私钥提交进 Git。

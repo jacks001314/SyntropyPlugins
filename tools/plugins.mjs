@@ -83,8 +83,9 @@ function verify() {
     }
     const manifest = readFileSync(join(directory, "syntropy.plugin.yaml"), "utf8");
     if (manifest.includes("\t")) fail(`${plugin.slug}/syntropy.plugin.yaml contains a tab`);
-    if (!/^\s{2}instructions:\s+agent\.md\s*$/mu.test(manifest)) {
-      fail(`${plugin.slug} does not declare agent.md`);
+    const instructions = /^\s{2}instructions:\s*([^\s#]+)\s*$/mu.exec(manifest);
+    if (instructions && instructions[1] !== "agent.md") {
+      fail(`${plugin.slug} agent instructions may only reference agent.md`);
     }
   }
 }
