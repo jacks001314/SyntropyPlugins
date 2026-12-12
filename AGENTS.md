@@ -6,5 +6,5 @@
 - Go 代码必须通过 `gofmt`、`go vet` 和模块内 `go test ./...`。
 - 提交前运行 `node tools/plugins.mjs verify`；发布制品前运行 `node tools/plugins.mjs build`。
 - `.syp`、签名、临时 staging 和真实密钥不得提交源码；发布物通过 GitHub Release 交付。
-- 生产签名私钥只能来自 CI Secret 或离线签名环境，禁止写入仓库和日志。
+- 生产签名私钥只能来自离线签名环境，禁止写入仓库和日志。
 

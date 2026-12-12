@@ -46,7 +46,7 @@ dist/
 
 ## 签名
 
-开发环境可以安装明确确认过的未签名制品。正式发布应在构建后使用 CI Secret 或离线密钥签名：
+开发环境可以安装明确确认过的未签名制品。正式发布应在本地构建后使用离线密钥签名：
 
 ```powershell
 go run ./tooling/syp/cmd/syntropy-plugin keygen --private publisher-private.pem --public publisher-public.pem
@@ -60,8 +60,8 @@ go run ./tooling/syp/cmd/syntropy-plugin verify-signature --input dist/ai-teache
 
 - Go SDK 使用子模块标签：`sdk/plugin-go/vX.Y.Z`；当前插件依赖 `v0.1.0`。
 - 制品工具使用子模块标签：`tooling/syp/vX.Y.Z`。
-- 官方插件发布使用仓库标签：`plugin-vX.Y.Z`，CI 生成 `.syp` 与 `catalog.json` 并上传 GitHub Release。
-- manifest 的插件版本必须在发布前同步更新；不同插件需要独立版本节奏时使用 `plugin-<name>-vX.Y.Z` 并扩展 release workflow。
+- 官方插件发布使用仓库标签：`plugin-vX.Y.Z`。维护者在本机运行 `npm run verify`、`npm run build` 和签名校验后，用 `gh release create` 上传 `.syp`、签名与 `catalog.json`。
+- manifest 的插件版本必须在发布前同步更新；不同插件需要独立版本节奏时使用 `plugin-<name>-vX.Y.Z`。
 
 ## 其他语言
 
