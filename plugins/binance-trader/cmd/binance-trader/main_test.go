@@ -14,7 +14,7 @@ import (
 )
 
 func TestVersionIsPinned(t *testing.T) {
-	if version != "0.1.1" {
+	if version != "0.1.0" {
 		t.Fatalf("unexpected version %q", version)
 	}
 }

@@ -1,6 +1,6 @@
 schemaVersion: syntropy.plugin/v2
 id: syntropy.ai-teacher-board
-version: 0.1.1
+version: 0.1.0
 publisher: syntropy
 displayName: AI 教师黑板
 description: A durable personal classroom with structured lessons, narrated board playback, confidence-aware checks, mastery tracking, mistakes review and restart-safe progress.
@@ -22,6 +22,7 @@ services:
       constraints:
         storage: persistent
 agent:
+  instructions: agent.md
   tools:
     - name: teacher-status
       method: teacher.status

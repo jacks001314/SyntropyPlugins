@@ -19,7 +19,7 @@ import (
 	pluginruntime "github.com/jacks001314/SyntropyPlugins/sdk/plugin-go/runtime"
 )
 
-const version = "0.1.1"
+const version = "0.1.0"
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] != "serve" {

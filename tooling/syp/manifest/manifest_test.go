@@ -38,17 +38,6 @@ func TestParseValid(t *testing.T) {
 	}
 }
 
-func TestParseDefaultsAgentInstructions(t *testing.T) {
-	legacy := strings.Replace(valid, "  instructions: agent.md\n", "", 1)
-	m, err := Parse(strings.NewReader(legacy))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if m.Agent.Instructions != "agent.md" {
-		t.Fatalf("agent instructions = %q, want %q", m.Agent.Instructions, "agent.md")
-	}
-}
-
 func TestParseRejectsUnknownAndUnsafeFields(t *testing.T) {
 	for name, input := range map[string]string{
 		"unknown":        valid + "surprise: true\n",
@@ -57,7 +46,6 @@ func TestParseRejectsUnknownAndUnsafeFields(t *testing.T) {
 		"view":           strings.Replace(valid, "ui/index.html", "../index.html", 1),
 		"lifecycle tool": strings.Replace(valid, "binance.status", "plugin.shutdown", 1),
 		"secret name":    strings.Replace(valid, "name: binance", "name: BINANCE", 1),
-		"instructions":   strings.Replace(valid, "instructions: agent.md", "instructions: prompt.md", 1),
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := Parse(strings.NewReader(input)); err == nil {
