@@ -1,4 +1,4 @@
-# AI 教师黑板 0.2.1
+# AI 教师黑板 0.2.2
 
 AI 教师黑板把 Agent 写出的结构化教学内容变成可播放的板书课堂，同时持久保存课程蓝图、检查答案、概念掌握度、错题、练习、闪卡、学习计划与学员画像。当前版本对齐了 [dsh-aha-tutor](https://github.com/BaronCyrus/dsh-aha-tutor) 的核心学习路径，并保留 Syntropy Plugin Platform V2 的原生 ShadowRoot 客户端、能力网关和本地 SQLite 数据源。
 
@@ -18,9 +18,9 @@ AI 教师黑板把 Agent 写出的结构化教学内容变成可播放的板书�
 
 左侧导航包含首页、我的课程、练习与复习、学习计划、资料、我的画像和回到课堂。首页、课程详情、课堂和练习运行器都直接挂载到客户端 ShadowRoot，通过 `context.call(method, params)` 调用插件服务。
 
-页面请求会写入 `agent_requests`。首页“开始”、示例课程、课堂“举手提问”、“换个讲法”和“订正”都会显示待办状态。调用方需要在左侧 Agent 对话里要求老师继续处理待办。绑定 Agent 读取队列、完成写入后，将请求标记为完成。
+页面请求会写入 `agent_requests`。首页“开始”、示例课程、课堂“举手提问”、“换个讲法”和“订正”会先持久化请求，再通过任务绑定的 `context.agent.sendMessage()` 直接派发给当前 Agent。消息可以同时携带插件 UI 选择的文件作为原生任务附件。Agent 读取队列、完成写入后将请求标记为完成。
 
-Syntropy V2 的插件 UI 没有启动 Agent 的方法。本插件不伪造模型调用。实际备课、讲解、订正和复核由外部绑定 Agent 完成，UI 负责收集目标、展示状态和持久化学习结果。
+本插件不在进程内直接调用模型。实际备课、讲解、订正和复核由当前插件任务绑定的 Agent 完成，UI 负责收集目标与附件、派发请求并展示持久化结果。
 
 ## 数据与版本
 
@@ -78,7 +78,7 @@ node tools/plugins.mjs build
 构建产物位于：
 
 ```text
-dist/ai-teacher-board-0.2.1.syp
+dist/ai-teacher-board-0.2.2.syp
 ```
 
 ## Agent 方法
