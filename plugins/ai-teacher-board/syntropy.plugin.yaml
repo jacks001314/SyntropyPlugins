@@ -1,6 +1,6 @@
 schemaVersion: syntropy.plugin/v2
 id: syntropy.ai-teacher-board
-version: 0.1.0
+version: 0.1.1
 publisher: syntropy
 displayName: AI 教师黑板
 description: A durable personal classroom with structured lessons, narrated board playback, confidence-aware checks, mastery tracking, mistakes review and restart-safe progress.
@@ -32,10 +32,10 @@ agent:
       description: Idempotently create the built-in geometry lesson for an immediate classroom demonstration.
     - name: teacher-lesson-create
       method: teacher.lesson_create
-      description: Create a validated structured lesson from an Agent-authored outline, board operations and checks.
+      description: Create a validated structured lesson. Params root is {idempotencyKey, lesson:{title, steps:[{id, title, say, ops:[...]}]}}. Board teaching steps should include at least one ops item.
     - name: teacher-lesson-append
       method: teacher.lesson_append
-      description: Append validated teaching steps, answers or corrections without rewriting existing lesson content.
+      description: Append validated teaching steps or corrections. Params root is {lessonId, idempotencyKey, steps:[{id, title, say, ops:[...]}]}; board teaching steps should include at least one ops item.
     - name: teacher-lesson-list
       method: teacher.lesson_list
       description: List durable lessons and optional search results, including study state.
