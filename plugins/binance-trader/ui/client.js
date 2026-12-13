@@ -33,7 +33,7 @@ export function mount({ root, call, signal }) {
     h1 { margin: 0; font-size: 24px; }
     h2 { font-size: 15px; margin: 0 0 14px; }
     .metric { display: block; font-size: 22px; margin-top: 8px; }
-    .stack { display: grid; gap: 10px; }
+    .stack { display: grid; gap: 10px; align-content: start; grid-auto-rows: max-content; }
     label { display: grid; gap: 5px; color: #c3cad3; }
     input, select, button {
       font: inherit;
@@ -177,3 +177,4 @@ export function mount({ root, call, signal }) {
     root.replaceChildren();
   };
 }
+
