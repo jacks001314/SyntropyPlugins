@@ -576,8 +576,11 @@ export function mount(context) {
           row.appendChild(action)
           lectureBlock.appendChild(row)
         }
+        unitCard.appendChild(lectureBlock)
       }
-      unitCard.appendChild(lectureBlock)
+      if (!(unit.lectures || []).length) {
+        unitCard.appendChild(node('p', 'empty-inline', '老师正在准备这一单元的大纲。'))
+      }
       container.appendChild(unitCard)
     }
   }
