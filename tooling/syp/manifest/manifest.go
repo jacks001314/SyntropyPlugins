@@ -185,6 +185,8 @@ func (m Manifest) Validate() error {
 		}
 		if err := validateRelativePath(view.Entry); err != nil {
 			problems = append(problems, fmt.Sprintf("view %q entry: %v", view.ID, err))
+		} else if !strings.HasSuffix(view.Entry, ".js") && !strings.HasSuffix(view.Entry, ".mjs") {
+			problems = append(problems, fmt.Sprintf("view %q entry must be a .js or .mjs client module", view.ID))
 		}
 		if view.Kind == "widget" && strings.TrimSpace(view.Slot) == "" {
 			problems = append(problems, fmt.Sprintf("widget view %q slot is required", view.ID))

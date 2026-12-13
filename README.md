@@ -15,6 +15,12 @@ tools/plugins.mjs           统一验证与多平台构建入口
 
 Syntropy 的 Master、Node、Desktop 和安装时最终校验仍由核心仓库维护。本仓库只生产可以被核心平台验证和运行的插件制品。
 
+## 插件视图
+
+需要在 Desktop 标签页打开界面的插件，在 manifest 的 `views[].entry` 中声明相对插件包的 `.js` 或 `.mjs` 客户端模块。入口必须导出 `mount(context)`，并通过 `context.root`、`context.call(method, params)`、`context.assetUrl(path)` 与 `context.signal` 使用宿主提供的 ShadowRoot、能力调用、静态资源和生命周期。
+
+`mount` 可以返回同步或异步 cleanup。宿主关闭标签页、替换插件版本或释放视图时会调用 cleanup，插件应在这里停止计时器、语音、异步刷新并清理 `context.root`。HTML view entry 会被 manifest 校验器拒绝。
+
 ## 本地开发
 
 要求 Go 1.26.11+ 和 Node.js 22+。仓库根的 `go.work` 只用于联调各模块；插件源码不再依赖 Syntropy 核心仓库的相对路径。
@@ -66,4 +72,3 @@ go run ./tooling/syp/cmd/syntropy-plugin verify-signature --input dist/ai-teache
 ## 其他语言
 
 V2 运行协议是语言无关的。其他语言可以直接实现 [protocol-v1](docs/protocol-v1.md)，或在 `sdk/` 下增加自己的 SDK。制品仍必须提供 manifest、`agent.md`、SVG/PNG/WebP 图标、UI 和对应平台可执行入口。
-

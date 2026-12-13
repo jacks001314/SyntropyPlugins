@@ -107,7 +107,7 @@ func TestExtractVerifiedArchive(t *testing.T) {
 
 func TestVerifyRequiresDeclaredViewEntry(t *testing.T) {
 	root := t.TempDir()
-	manifest := fixtureManifest + "views:\n  - {id: workbench, kind: app, entry: ui/index.html}\n"
+	manifest := fixtureManifest + "views:\n  - {id: workbench, kind: app, entry: ui/client.js}\n"
 	write(t, filepath.Join(root, ManifestName), manifest)
 	write(t, filepath.Join(root, AgentInstructionsName), "# Plugin agent\n")
 	write(t, filepath.Join(root, "bin", "windows-amd64", "example.exe"), "binary")
