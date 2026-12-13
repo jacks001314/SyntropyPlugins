@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { agentRequestText, deliverAgentRequest } from './agent-handoff.js'
+import { agentRequestText, deliverAgentRequest } from '../ui/agent-handoff.js'
 
 test('agentRequestText identifies the queued request and attachment count', () => {
   const text = agentRequestText({ id: 'req-123' }, 2)
