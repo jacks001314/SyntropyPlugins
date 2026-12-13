@@ -43,6 +43,7 @@ Node 每次写入一个完整请求：
 - stdin 关闭时插件应结束进程。
 - 每条 stdout 消息必须是单行 UTF-8 JSON；不得向 stdout 写普通日志。
 - 单条请求上限由平台控制，SDK 当前按 1 MiB 输入帧处理。
+- 新安装的 manifest 声明包内相对 `icon`，格式为 SVG、PNG 或 WebP，最大 256 KiB；扩展名必须与文件内容一致。
 
 ## Packaging
 

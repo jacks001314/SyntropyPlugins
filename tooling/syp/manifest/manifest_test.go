@@ -10,6 +10,7 @@ id: syntropy.binance-trader
 version: 0.1.0
 publisher: syntropy
 displayName: Binance autonomous trader
+icon: assets/icon.svg
 artifacts:
   windows-amd64: {entry: bin/windows-amd64/binance-trader.exe}
 services:
@@ -33,7 +34,7 @@ func TestParseValid(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m.ID != "syntropy.binance-trader" || m.Agent.Instructions != "agent.md" || !m.Data.SingleWriter {
+	if m.ID != "syntropy.binance-trader" || m.Icon != "assets/icon.svg" || m.Agent.Instructions != "agent.md" || !m.Data.SingleWriter {
 		t.Fatalf("unexpected manifest: %#v", m)
 	}
 }
@@ -46,6 +47,7 @@ func TestParseRejectsUnknownAndUnsafeFields(t *testing.T) {
 		"view":           strings.Replace(valid, "ui/index.html", "../index.html", 1),
 		"lifecycle tool": strings.Replace(valid, "binance.status", "plugin.shutdown", 1),
 		"secret name":    strings.Replace(valid, "name: binance", "name: BINANCE", 1),
+		"icon escape":    strings.Replace(valid, "assets/icon.svg", "../icon.svg", 1),
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := Parse(strings.NewReader(input)); err == nil {

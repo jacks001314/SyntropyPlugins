@@ -1,8 +1,9 @@
 schemaVersion: syntropy.plugin/v2
 id: syntropy.binance-trader
-version: 0.1.0
+version: 0.1.1
 publisher: syntropy
 displayName: Binance autonomous trader
+icon: icon.svg
 description: A safety-first autonomous Binance Spot trading reference plugin.
 artifacts:
   windows-amd64:

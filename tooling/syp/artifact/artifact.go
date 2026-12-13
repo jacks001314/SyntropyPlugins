@@ -36,6 +36,7 @@ type Info struct {
 	Files    int
 	Bytes    int64
 	Manifest manifest.Manifest
+	Icon     Icon
 }
 
 type sourceFile struct {
@@ -246,8 +247,34 @@ func VerifyBytes(data []byte) (Info, error) {
 			return Info{}, fmt.Errorf("view %q entry %q is missing", view.ID, view.Entry)
 		}
 	}
+	icon := Icon{}
+	if parsed.Icon != "" {
+		var iconFile *zip.File
+		for _, file := range zr.File {
+			if strings.EqualFold(file.Name, parsed.Icon) {
+				iconFile = file
+				break
+			}
+		}
+		if iconFile == nil {
+			return Info{}, fmt.Errorf("icon %q is missing", parsed.Icon)
+		}
+		reader, openErr := iconFile.Open()
+		if openErr != nil {
+			return Info{}, openErr
+		}
+		iconData, readErr := io.ReadAll(io.LimitReader(reader, MaxIconSize+1))
+		closeErr := reader.Close()
+		if readErr != nil || closeErr != nil {
+			return Info{}, errors.Join(readErr, closeErr)
+		}
+		icon, err = readIcon(parsed.Icon, iconData)
+		if err != nil {
+			return Info{}, err
+		}
+	}
 	digest := sha256.Sum256(data)
-	return Info{Digest: "sha256:" + hex.EncodeToString(digest[:]), Files: len(zr.File), Bytes: expanded, Manifest: parsed}, nil
+	return Info{Digest: "sha256:" + hex.EncodeToString(digest[:]), Files: len(zr.File), Bytes: expanded, Manifest: parsed, Icon: icon}, nil
 }
 
 func collect(root string) ([]sourceFile, int64, error) {
