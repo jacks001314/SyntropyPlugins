@@ -1,6 +1,6 @@
 schemaVersion: syntropy.plugin/v2
 id: syntropy.ai-teacher-board
-version: 0.2.2
+version: 0.2.3
 publisher: syntropy
 displayName: AI 教师黑板
 icon: icon.svg

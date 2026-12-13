@@ -13,8 +13,6 @@ import (
 	pluginruntime "github.com/jacks001314/SyntropyPlugins/sdk/plugin-go/runtime"
 )
 
-const version = service.Version
-
 func main() {
 	if len(os.Args) > 1 && os.Args[1] != "serve" {
 		fmt.Fprintln(os.Stderr, "usage: ai-teacher-board [serve]")
@@ -25,7 +23,7 @@ func main() {
 		instanceID = "development"
 	}
 	server, err := pluginruntime.New(pluginruntime.Metadata{
-		PluginID: service.PluginID, Version: version, InstanceID: instanceID,
+		PluginID: service.PluginID, Version: service.Version, InstanceID: instanceID,
 	})
 	if err != nil {
 		fatal(err)

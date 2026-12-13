@@ -1,4 +1,4 @@
-# AI 教师黑板 0.2.2
+# AI 教师黑板 0.2.3
 
 AI 教师黑板把 Agent 写出的结构化教学内容变成可播放的板书课堂，同时持久保存课程蓝图、检查答案、概念掌握度、错题、练习、闪卡、学习计划与学员画像。当前版本对齐了 [dsh-aha-tutor](https://github.com/BaronCyrus/dsh-aha-tutor) 的核心学习路径，并保留 Syntropy Plugin Platform V2 的原生 ShadowRoot 客户端、能力网关和本地 SQLite 数据源。
 
@@ -78,7 +78,7 @@ node tools/plugins.mjs build
 构建产物位于：
 
 ```text
-dist/ai-teacher-board-0.2.2.syp
+dist/ai-teacher-board-0.2.3.syp
 ```
 
 ## Agent 方法

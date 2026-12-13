@@ -10,7 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-
+	"os"
 	"strings"
 	"time"
 
@@ -20,9 +20,18 @@ import (
 )
 
 const (
-	PluginID = "syntropy.ai-teacher-board"
-	Version  = "0.2.1"
+	PluginID       = "syntropy.ai-teacher-board"
+	DefaultVersion = "0.2.3"
 )
+
+var Version = runtimeVersion(os.Getenv("SYNTROPY_PLUGIN_VERSION"))
+
+func runtimeVersion(configured string) string {
+	if version := strings.TrimSpace(configured); version != "" {
+		return version
+	}
+	return DefaultVersion
+}
 
 var methods = []string{
 	"teacher.status",
