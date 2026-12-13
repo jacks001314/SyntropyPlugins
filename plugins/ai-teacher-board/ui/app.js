@@ -993,4 +993,3 @@ export function mount(context) {
     root.replaceChildren()
   }
 }
-

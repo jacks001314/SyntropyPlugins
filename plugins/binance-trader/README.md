@@ -62,4 +62,3 @@ SYNTROPY_BINANCE_TESTNET_LIVE=1 SYNTROPY_BINANCE_TESTNET_API_KEY=... SYNTROPY_BI
 
 `SYNTROPY_BINANCE_TESTNET_ORDER_USD` defaults to `10` and is capped at `100`.
 The test never prints credentials.
-

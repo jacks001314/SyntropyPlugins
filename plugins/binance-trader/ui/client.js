@@ -177,4 +177,3 @@ export function mount({ root, call, signal }) {
     root.replaceChildren();
   };
 }
-
