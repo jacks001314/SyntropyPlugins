@@ -70,7 +70,7 @@ node tools/plugins.mjs build
 输出为：
 
 ```powershell
-dist/ai-teacher-board-0.1.0.syp
+dist/ai-teacher-board-0.1.1.syp
 ```
 
 ## Agent 工具
@@ -91,6 +91,8 @@ dist/ai-teacher-board-0.1.0.syp
 | `teacher.lesson_export` | 导出 Markdown 讲义 |
 
 ### 创建课程
+
+`teacher.lesson_create` 的参数根对象包含 `lesson`，教学步骤位于 `lesson.steps`。板书课程应为每个步骤提供至少一个 `ops`，它们会按数组顺序逐项显示。纯讲述步骤可以省略 `ops` 或传空数组，工作台会显示纯讲解提示。
 
 ```json
 {

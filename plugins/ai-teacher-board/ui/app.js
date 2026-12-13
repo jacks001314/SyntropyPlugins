@@ -237,6 +237,10 @@ function currentGoalIndex(session) {
   return Math.max(0, Number(current.goal) || 0)
 }
 
+function stepOperations(step) {
+  return Array.isArray(step?.ops) ? step.ops : []
+}
+
 function renderBoard() {
   const board = $('#board-body')
   const goals = $('#goal-list')
@@ -276,12 +280,13 @@ function renderBoard() {
     board.appendChild(renderCompletion(session))
   } else if (step) {
     if (step.aside) board.appendChild(node('span', 'aside-badge', `${asideLabel(step.aside.kind)} · 延伸讲解`))
-    const visible = Number.isFinite(state.revealedOps) ? step.ops.slice(0, state.revealedOps) : step.ops
+    const ops = stepOperations(step)
+    const visible = Number.isFinite(state.revealedOps) ? ops.slice(0, state.revealedOps) : ops
     for (const op of visible) board.appendChild(renderOp(op))
     if (!visible.length) {
       const box = node('div', 'board-empty')
-      box.appendChild(node('strong', '', state.playing ? '老师正在起笔…' : '这一页没有板书'))
-      box.appendChild(node('p', '', state.playing ? '' : '按「开讲」可以重播讲解。'))
+      box.appendChild(node('strong', '', state.playing ? '老师正在讲解…' : '这一页没有板书'))
+      box.appendChild(node('p', '', state.playing ? '本步骤只有讲解文本。' : '本步骤只有讲解文本，按「开讲」播放，或直接点「下一步」。'))
       board.appendChild(box)
     }
   }
@@ -838,7 +843,7 @@ function beginPlayback(withVoice = true) {
   state.revealedOps = 0
   renderBoard()
   updatePlayButton()
-  const ops = step.ops || []
+  const ops = stepOperations(step)
   const speed = Number($('#speed').value) || 1
   const interval = Math.max(480, Math.min(2200, ((step.say?.length || 40) * 60) / Math.max(1, Math.min(ops.length, 8)) / speed))
   let revealed = 0
