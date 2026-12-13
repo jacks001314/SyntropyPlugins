@@ -351,6 +351,9 @@ func recordGradedEvidence(ctx context.Context, tx *sql.Tx, lessonID, stepID, che
 	if err := updateMasteryTx(ctx, tx, concepts, correct, confidence, hints, now); err != nil {
 		return err
 	}
+	if strings.TrimSpace(lessonID) == "" {
+		return nil
+	}
 	return updateMistakeTx(ctx, tx, lessonID, stepID, checkID, answerID, prompt, concepts, correct, now)
 }
 

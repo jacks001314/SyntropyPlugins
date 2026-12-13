@@ -21,7 +21,7 @@ import (
 
 const (
 	PluginID = "syntropy.ai-teacher-board"
-	Version  = "0.1.3"
+	Version  = "0.2.0"
 )
 
 var methods = []string{
@@ -41,6 +41,27 @@ var methods = []string{
 	"teacher.answer_review",
 	"teacher.mistakes_list",
 	"teacher.mastery_list",
+	"teacher.course_create",
+	"teacher.course_update",
+	"teacher.course_get",
+	"teacher.course_list",
+	"teacher.dashboard",
+	"teacher.practice_create",
+	"teacher.practice_list",
+	"teacher.practice_start",
+	"teacher.practice_attempt_list",
+	"teacher.practice_answer",
+	"teacher.practice_review",
+	"teacher.flashcard_create",
+	"teacher.flashcard_list",
+	"teacher.flashcard_review",
+	"teacher.profile_get",
+	"teacher.profile_update",
+	"teacher.plan_get",
+	"teacher.request_create",
+	"teacher.request_list",
+	"teacher.request_update",
+	"teacher.library_list",
 }
 
 type Service struct {
@@ -96,6 +117,48 @@ func (s *Service) Handle(ctx context.Context, method string, raw json.RawMessage
 		return s.listMistakes(ctx, raw)
 	case "teacher.mastery_list":
 		return s.listMastery(ctx)
+	case "teacher.course_create":
+		return s.createCourse(ctx, raw)
+	case "teacher.course_update":
+		return s.updateCourse(ctx, raw)
+	case "teacher.course_get":
+		return s.getCourse(ctx, raw)
+	case "teacher.course_list":
+		return s.listCourses(ctx)
+	case "teacher.dashboard":
+		return s.dashboard(ctx)
+	case "teacher.practice_create":
+		return s.createPracticeSet(ctx, raw)
+	case "teacher.practice_list":
+		return s.listPracticeSets(ctx)
+	case "teacher.practice_start":
+		return s.startPracticeSet(ctx, raw)
+	case "teacher.practice_attempt_list":
+		return s.listPracticeAttempts(ctx, raw)
+	case "teacher.practice_answer":
+		return s.answerPractice(ctx, raw)
+	case "teacher.practice_review":
+		return s.reviewPractice(ctx, raw)
+	case "teacher.flashcard_create":
+		return s.createFlashcards(ctx, raw)
+	case "teacher.flashcard_list":
+		return s.listFlashcards(ctx, raw)
+	case "teacher.flashcard_review":
+		return s.reviewFlashcard(ctx, raw)
+	case "teacher.profile_get":
+		return s.getProfile(ctx)
+	case "teacher.profile_update":
+		return s.updateProfile(ctx, raw)
+	case "teacher.plan_get":
+		return s.getPlan(ctx, raw)
+	case "teacher.request_create":
+		return s.createRequest(ctx, raw)
+	case "teacher.request_list":
+		return s.listRequests(ctx, raw)
+	case "teacher.request_update":
+		return s.updateRequest(ctx, raw)
+	case "teacher.library_list":
+		return s.library(ctx)
 	default:
 		return nil, fmt.Errorf("method not found: %s", method)
 	}
@@ -148,9 +211,21 @@ func (s *Service) createLesson(ctx context.Context, raw json.RawMessage) (any, e
 	if err := value.Normalize(); err != nil {
 		return nil, err
 	}
+	if err := s.validateLessonCourseLink(ctx, value); err != nil {
+		return nil, err
+	}
 	value.SourceFormat = "syntropy.ai-teacher-board/structured-v1"
 	key := s.idempotencyKey("lesson", request.IdempotencyKey)
-	return s.persistLesson(ctx, value, key)
+	created, err := s.persistLesson(ctx, value, key)
+	if err != nil {
+		return nil, err
+	}
+	if created.CourseID != "" && created.OutlineLessonID != "" {
+		if _, attachErr := s.store.AttachCourseLesson(ctx, created.CourseID, created.OutlineLessonID, created.ID, created.UpdatedAt); attachErr != nil {
+			return nil, fmt.Errorf("lesson saved but course outline was not linked: %w", attachErr)
+		}
+	}
+	return created, nil
 }
 
 func (s *Service) persistLesson(ctx context.Context, value lesson.Lesson, idempotencyKey string) (lesson.Lesson, error) {

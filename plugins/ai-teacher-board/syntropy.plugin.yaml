@@ -1,10 +1,10 @@
 schemaVersion: syntropy.plugin/v2
 id: syntropy.ai-teacher-board
-version: 0.1.3
+version: 0.2.0
 publisher: syntropy
 displayName: AI 教师黑板
 icon: icon.svg
-description: A durable personal classroom with structured lessons, narrated board playback, confidence-aware checks, mastery tracking, mistakes review and restart-safe progress.
+description: A durable personal learning workspace with course blueprints, narrated board lessons, confidence-aware checks, practice, spaced flashcards, learning plans, learner profile, mistakes review and Agent handoff requests.
 artifacts:
   windows-amd64:
     entry: bin/windows-amd64/ai-teacher-board.exe
@@ -73,6 +73,69 @@ agent:
     - name: teacher-mastery-list
       method: teacher.mastery_list
       description: Read confidence-aware concept mastery and the recommended next learning action.
+    - name: teacher-course-create
+      method: teacher.course_create
+      description: Create a durable course blueprint. Params root is {idempotencyKey, course:{title, goal, status, settings, units:[{title,lectures:[{title,lessons:[...]}]}]}}.
+    - name: teacher-course-update
+      method: teacher.course_update
+      description: Replace a course blueprint while preserving lesson progress. Params root is {course:{id,...}}.
+    - name: teacher-course-get
+      method: teacher.course_get
+      description: Read one course blueprint with merged classroom progress.
+    - name: teacher-course-list
+      method: teacher.course_list
+      description: List stored courses and legacy lessons grouped into course views.
+    - name: teacher-dashboard
+      method: teacher.dashboard
+      description: Read the home dashboard, continue-learning courses, today's agenda, pending requests and learner state.
+    - name: teacher-practice-create
+      method: teacher.practice_create
+      description: Create a practice set. Params root is {idempotencyKey, practice:{courseId,lessonId,title,items:[...]}}.
+    - name: teacher-practice-list
+      method: teacher.practice_list
+      description: List practice sets with public questions and attempt totals.
+    - name: teacher-practice-start
+      method: teacher.practice_start
+      description: Load one practice set with public questions and prior answers.
+    - name: teacher-practice-attempt-list
+      method: teacher.practice_attempt_list
+      description: List practice attempts, optionally filtered by setId or needsReview, so the teacher Agent can find answers waiting for review.
+    - name: teacher-practice-answer
+      method: teacher.practice_answer
+      description: Submit an idempotent practice answer with confidence and hint evidence.
+    - name: teacher-practice-review
+      method: teacher.practice_review
+      description: Resolve a short-answer or worked practice attempt after teacher review.
+    - name: teacher-flashcard-create
+      method: teacher.flashcard_create
+      description: Create up to 120 spaced-repetition flashcards for a course or lesson.
+    - name: teacher-flashcard-list
+      method: teacher.flashcard_list
+      description: List flashcards, optionally only those due for review.
+    - name: teacher-flashcard-review
+      method: teacher.flashcard_review
+      description: Schedule a flashcard after review; rating is 0 again, 1 hard, 2 good or 3 easy.
+    - name: teacher-profile-get
+      method: teacher.profile_get
+      description: Read the durable learner profile.
+    - name: teacher-profile-update
+      method: teacher.profile_update
+      description: Update the durable learner profile.
+    - name: teacher-plan-get
+      method: teacher.plan_get
+      description: Read a seven-day schedule derived from course settings, incomplete lessons, mistakes and due flashcards.
+    - name: teacher-request-create
+      method: teacher.request_create
+      description: Queue a learner intake, question, re-explanation or correction request for the teacher Agent.
+    - name: teacher-request-list
+      method: teacher.request_list
+      description: Read queued teacher requests. Call this at the start of a plugin conversation turn.
+    - name: teacher-request-update
+      method: teacher.request_update
+      description: Mark a queued teacher request in progress, completed or dismissed.
+    - name: teacher-library-list
+      method: teacher.library_list
+      description: List course materials and lesson sources referenced by the learning library.
 views:
   - id: workbench
     kind: app
@@ -83,4 +146,4 @@ permissions:
 data:
   mode: node-local
   singleWriter: true
-  schemaVersion: 1
+  schemaVersion: 2
