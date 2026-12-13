@@ -48,7 +48,7 @@ export const template = String.raw`<div class="app">
               <div class="composer-tools">
                 <button class="btn small ghost" type="button" id="add-materials">＋ 添加资料</button>
                 <button class="btn small ghost research-button" type="button" id="research-materials" aria-pressed="false">⌕ 联网查资料</button>
-                <input id="home-files" type="file" hidden multiple accept=".txt,.md,.csv,.json,.html,.xml,.tex">
+                <input id="home-files" type="file" hidden multiple>
                 <span class="attachment-note" id="attachment-note">文本资料会随学习需求一起交给老师</span>
               </div>
               <div class="composer-actions">

@@ -1,7 +1,8 @@
 import { template } from './template.js'
+import { deliverAgentRequest } from './agent-handoff.js'
 
 export function mount(context) {
-  const { root, call: hostCall, signal } = context
+  const { root, call: hostCall, agent, signal } = context
   const $ = (selector) => root.querySelector(selector)
   const $all = (selector) => root.querySelectorAll(selector)
 
@@ -19,6 +20,9 @@ export function mount(context) {
     session: null,
     mode: 'course',
     attachments: [],
+    attachmentFiles: [],
+    dispatchedRequests: new Set(),
+    requestFiles: new Map(),
     requestKind: 'question',
     webResearch: false,
     choice: null,
@@ -398,6 +402,20 @@ export function mount(context) {
     }
   }
 
+  async function deliverRequest(request, files = []) {
+    const result = await deliverAgentRequest({
+      agent,
+      files,
+      request,
+      onDelivered: () => {
+        state.dispatchedRequests.add(request.id)
+        state.requestFiles.set(request.id, files)
+        renderPending()
+      },
+    })
+    return result
+  }
+
   async function queueSample(title) {
     const request = await call('teacher.request_create', {
       kind: 'intake',
@@ -406,11 +424,20 @@ export function mount(context) {
     })
     if (signal.aborted) return
     state.pending.unshift(request)
+    state.requestFiles.set(request.id, [])
     renderPending()
-    const note = $('#handoff-note')
-    note.hidden = false
-    note.textContent = '示例课程需求已保存。请在左侧对话里告诉老师「继续处理待办」。'
-    showToast('示例课程需求已交给老师')
+    try {
+      await deliverRequest(request)
+      const note = $('#handoff-note')
+      note.hidden = false
+      note.textContent = '示例课程已交给老师。老师正在读取目标并准备课程，完成后刷新即可查看。'
+      showToast('示例课程已交给老师')
+    } catch (error) {
+      const note = $('#handoff-note')
+      note.hidden = false
+      note.textContent = '示例课程已保存，但启动老师失败。可在下方待处理项里重试。'
+      showToast(error.message)
+    }
   }
 
   function renderPending() {
@@ -421,10 +448,23 @@ export function mount(context) {
     for (const request of state.pending) {
       const row = node('div', 'request-row')
       const copy = node('div')
+      const delivered = state.dispatchedRequests.has(request.id)
       copy.appendChild(node('strong', '', requestKindLabel(request.kind)))
       copy.appendChild(node('p', '', request.prompt || '等待老师继续'))
-      copy.appendChild(node('span', 'muted tiny', '已排队，在对话里告诉老师「继续处理待办」'))
+      copy.appendChild(node('span', 'muted tiny', delivered ? '已交给老师，正在处理' : '已保存，等待派发'))
       row.appendChild(copy)
+      if (!delivered) {
+        const retry = node('button', 'btn small ghost', '交给老师')
+        retry.addEventListener('click', () => withBusy(retry, async () => {
+          try {
+            await deliverRequest(request, state.requestFiles.get(request.id) || [])
+            showToast('请求已交给老师')
+          } catch (error) {
+            showToast(`派发失败：${error.message}`)
+          }
+        }))
+        row.appendChild(retry)
+      }
       list.appendChild(row)
     }
   }
@@ -601,8 +641,14 @@ export function mount(context) {
     })
     if (signal.aborted) return
     state.pending.unshift(request)
+    state.requestFiles.set(request.id, [])
     renderPending()
-    showToast('已交给老师。在左侧对话里让老师继续处理待办即可备课。')
+    try {
+      await deliverRequest(request)
+      showToast('讲次准备请求已交给老师')
+    } catch (error) {
+      showToast(`请求已保存，但派发失败：${error.message}`)
+    }
     switchView('home')
   }
 
@@ -1535,8 +1581,9 @@ export function mount(context) {
   }
 
   async function readAttachmentFiles(files) {
+    const rawFiles = Array.from(files || []).slice(0, 10)
     const selected = []
-    for (const file of files || []) {
+    for (const file of rawFiles) {
       const entry = { name: file.name, size: file.size, type: file.type || 'text/plain', text: '' }
       if (file.size <= 250000 && (/^text\//.test(file.type) || /\.(txt|md|csv|json|html|xml|tex)$/i.test(file.name))) {
         try { entry.text = (await file.text()).slice(0, 200000) } catch { entry.text = '' }
@@ -1544,6 +1591,7 @@ export function mount(context) {
       selected.push(entry)
     }
     state.attachments = selected
+    state.attachmentFiles = rawFiles
     const note = $('#attachment-note')
     note.textContent = selected.length ? selected.map((file) => file.name).join('、') : '文本资料会随学习需求一起交给老师'
   }
@@ -1554,6 +1602,7 @@ export function mount(context) {
       $('#home-goal').focus()
       return showToast('先写下你想学的内容')
     }
+    const files = [...state.attachmentFiles]
     const request = await call('teacher.request_create', {
       kind: 'intake',
       prompt: goal,
@@ -1567,11 +1616,23 @@ export function mount(context) {
     })
     if (signal.aborted) return
     state.pending.unshift(request)
+    state.requestFiles.set(request.id, files)
     renderPending()
     const note = $('#handoff-note')
     note.hidden = false
-    note.textContent = '学习需求已保存。请在左侧对话里告诉老师「继续处理待办」，老师会读取目标、模式与附带文本，然后开始备课。'
-    showToast('学习需求已交给老师')
+    try {
+      await deliverRequest(request, files)
+      note.textContent = '学习需求已交给老师。老师正在读取目标、模式和附件，完成后刷新即可查看。'
+      $('#home-goal').value = ''
+      state.attachments = []
+      state.attachmentFiles = []
+      $('#home-files').value = ''
+      $('#attachment-note').textContent = '文本资料会随学习需求一起交给老师'
+      showToast('学习需求已交给老师')
+    } catch (error) {
+      note.textContent = '学习需求已保存，但启动老师失败。可在下方待处理项里重试。'
+      showToast(`需求已保存，但派发失败：${error.message}`)
+    }
   }
 
   async function submitClassroomRequest() {
@@ -1591,9 +1652,15 @@ export function mount(context) {
     })
     if (signal.aborted) return
     state.pending.unshift(request)
+    state.requestFiles.set(request.id, [])
     $('#classroom-question').value = ''
     renderPending()
-    showToast('问题已交给老师。在左侧对话里让老师继续处理待办。')
+    try {
+      await deliverRequest(request)
+      showToast('问题已交给老师')
+    } catch (error) {
+      showToast(`问题已保存，但派发失败：${error.message}`)
+    }
   }
 
   function bindEvents() {
