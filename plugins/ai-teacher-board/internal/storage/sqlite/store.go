@@ -16,7 +16,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const SchemaVersion = 1
+const SchemaVersion = 2
 
 var (
 	ErrNotFound            = errors.New("record not found")
@@ -37,6 +37,10 @@ type queryer interface {
 type LessonSummary struct {
 	ID                string    `json:"id"`
 	Title             string    `json:"title"`
+	CourseID          string    `json:"courseId,omitempty"`
+	UnitID            string    `json:"unitId,omitempty"`
+	LectureID         string    `json:"lectureId,omitempty"`
+	OutlineLessonID   string    `json:"outlineLessonId,omitempty"`
 	CourseTitle       string    `json:"courseTitle,omitempty"`
 	UnitTitle         string    `json:"unitTitle,omitempty"`
 	Summary           string    `json:"summary,omitempty"`
@@ -242,6 +246,114 @@ func (s *Store) migrate(ctx context.Context) error {
 			return err
 		}
 	}
+	if version < 2 {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		statements := []string{
+			`ALTER TABLE lessons ADD COLUMN course_id TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE lessons ADD COLUMN unit_id TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE lessons ADD COLUMN lecture_id TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE lessons ADD COLUMN outline_lesson_id TEXT NOT NULL DEFAULT ''`,
+			`CREATE INDEX lessons_course_order ON lessons(course_id, unit_id, lecture_id, created_at_ns)`,
+			`CREATE TABLE courses (
+				id TEXT PRIMARY KEY,
+				idempotency_key TEXT NOT NULL UNIQUE,
+				request_hash TEXT NOT NULL,
+				title TEXT NOT NULL,
+				goal TEXT NOT NULL,
+				status TEXT NOT NULL,
+				language TEXT NOT NULL,
+				document_json BLOB NOT NULL,
+				created_at_ns INTEGER NOT NULL,
+				updated_at_ns INTEGER NOT NULL
+			)`,
+			`CREATE INDEX courses_activity ON courses(updated_at_ns DESC)`,
+			`CREATE TABLE practice_sets (
+				id TEXT PRIMARY KEY,
+				idempotency_key TEXT NOT NULL UNIQUE,
+				request_hash TEXT NOT NULL,
+				course_id TEXT NOT NULL,
+				lesson_id TEXT NOT NULL,
+				title TEXT NOT NULL,
+				items_json BLOB NOT NULL,
+				created_at_ns INTEGER NOT NULL,
+				updated_at_ns INTEGER NOT NULL
+			)`,
+			`CREATE INDEX practice_sets_activity ON practice_sets(updated_at_ns DESC)`,
+			`CREATE TABLE practice_attempts (
+				id TEXT PRIMARY KEY,
+				set_id TEXT NOT NULL REFERENCES practice_sets(id) ON DELETE CASCADE,
+				item_id TEXT NOT NULL,
+				lesson_id TEXT NOT NULL,
+				answer_key TEXT NOT NULL,
+				answer_json BLOB NOT NULL,
+				confidence TEXT NOT NULL,
+				hints_used INTEGER NOT NULL,
+				correct INTEGER NOT NULL,
+				needs_review INTEGER NOT NULL,
+				feedback TEXT NOT NULL,
+				reviewed_at_ns INTEGER,
+				created_at_ns INTEGER NOT NULL,
+				UNIQUE(set_id,item_id,answer_key)
+			)`,
+			`CREATE INDEX practice_attempts_set ON practice_attempts(set_id,created_at_ns,id)`,
+			`CREATE TABLE flashcards (
+				id TEXT PRIMARY KEY,
+				idempotency_key TEXT NOT NULL UNIQUE,
+				request_hash TEXT NOT NULL,
+				course_id TEXT NOT NULL,
+				lesson_id TEXT NOT NULL,
+				concept_id TEXT NOT NULL,
+				front TEXT NOT NULL,
+				back TEXT NOT NULL,
+				ease REAL NOT NULL,
+				interval_days INTEGER NOT NULL,
+				reps INTEGER NOT NULL,
+				lapses INTEGER NOT NULL,
+				due_at_ns INTEGER NOT NULL,
+				created_at_ns INTEGER NOT NULL,
+				updated_at_ns INTEGER NOT NULL
+			)`,
+			`CREATE INDEX flashcards_due ON flashcards(due_at_ns)`,
+			`CREATE TABLE learner_profile (
+				singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+				display_name TEXT NOT NULL,
+				goals_json BLOB NOT NULL,
+				strengths_json BLOB NOT NULL,
+				weaknesses_json BLOB NOT NULL,
+				preferences_json BLOB NOT NULL,
+				notes TEXT NOT NULL,
+				updated_at_ns INTEGER NOT NULL
+			)`,
+			`CREATE TABLE agent_requests (
+				id TEXT PRIMARY KEY,
+				kind TEXT NOT NULL,
+				status TEXT NOT NULL,
+				course_id TEXT NOT NULL,
+				lesson_id TEXT NOT NULL,
+				session_id TEXT NOT NULL,
+				step_id TEXT NOT NULL,
+				check_id TEXT NOT NULL,
+				prompt TEXT NOT NULL,
+				payload_json BLOB NOT NULL,
+				created_at_ns INTEGER NOT NULL,
+				updated_at_ns INTEGER NOT NULL
+			)`,
+			`CREATE INDEX agent_requests_status ON agent_requests(status,created_at_ns)`,
+			`UPDATE schema_meta SET version=2 WHERE singleton=1`,
+		}
+		for _, statement := range statements {
+			if _, err := tx.ExecContext(ctx, statement); err != nil {
+				return fmt.Errorf("migrate teacher database to version 2: %w", err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -269,13 +381,14 @@ func (s *Store) CreateLesson(ctx context.Context, value lesson.Lesson, idempoten
 		return lesson.Lesson{}, err
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO lessons(
-		id,idempotency_key,request_hash,title,course_title,unit_title,summary,language,level,kind,depth,
+		id,idempotency_key,request_hash,title,course_id,unit_id,lecture_id,outline_lesson_id,
+		course_title,unit_title,summary,language,level,kind,depth,
 		estimated_minutes,tags_json,objectives_json,concepts_json,sources_json,source_format,created_at_ns,updated_at_ns
-	) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		value.ID, idempotencyKey, requestHash, value.Title, value.CourseTitle, value.UnitTitle,
-		value.Summary, value.Language, value.Level, value.Kind, value.Depth, value.EstimatedMinutes,
-		encoded.tags, encoded.objectives, encoded.concepts, encoded.sources, value.SourceFormat,
-		value.CreatedAt.UnixNano(), value.UpdatedAt.UnixNano())
+	) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		value.ID, idempotencyKey, requestHash, value.Title, value.CourseID, value.UnitID, value.LectureID,
+		value.OutlineLessonID, value.CourseTitle, value.UnitTitle, value.Summary, value.Language, value.Level,
+		value.Kind, value.Depth, value.EstimatedMinutes, encoded.tags, encoded.objectives, encoded.concepts,
+		encoded.sources, value.SourceFormat, value.CreatedAt.UnixNano(), value.UpdatedAt.UnixNano())
 	if err != nil {
 		_ = tx.Rollback()
 		existingID, existingHash, lookupErr := s.lessonIdentityByKey(ctx, idempotencyKey)
@@ -371,11 +484,13 @@ func loadLesson(ctx context.Context, q queryer, id string) (lesson.Lesson, error
 	var value lesson.Lesson
 	var tags, objectives, concepts, sources []byte
 	var created, updated int64
-	err := q.QueryRowContext(ctx, `SELECT id,title,course_title,unit_title,summary,language,level,kind,depth,
+	err := q.QueryRowContext(ctx, `SELECT id,title,course_id,unit_id,lecture_id,outline_lesson_id,
+		course_title,unit_title,summary,language,level,kind,depth,
 		estimated_minutes,tags_json,objectives_json,concepts_json,sources_json,source_format,created_at_ns,updated_at_ns
 		FROM lessons WHERE id=?`, id).Scan(
-		&value.ID, &value.Title, &value.CourseTitle, &value.UnitTitle, &value.Summary,
-		&value.Language, &value.Level, &value.Kind, &value.Depth, &value.EstimatedMinutes,
+		&value.ID, &value.Title, &value.CourseID, &value.UnitID, &value.LectureID, &value.OutlineLessonID,
+		&value.CourseTitle, &value.UnitTitle, &value.Summary, &value.Language, &value.Level,
+		&value.Kind, &value.Depth, &value.EstimatedMinutes,
 		&tags, &objectives, &concepts, &sources, &value.SourceFormat, &created, &updated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return lesson.Lesson{}, ErrNotFound
@@ -436,7 +551,8 @@ func loadLesson(ctx context.Context, q queryer, id string) (lesson.Lesson, error
 }
 
 func (s *Store) ListLessons(ctx context.Context, search string) ([]LessonSummary, error) {
-	query := `SELECT l.id,l.title,l.course_title,l.unit_title,l.summary,l.language,l.level,l.kind,
+	query := `SELECT l.id,l.title,l.course_id,l.unit_id,l.lecture_id,l.outline_lesson_id,
+		l.course_title,l.unit_title,l.summary,l.language,l.level,l.kind,
 		l.estimated_minutes,l.tags_json,l.source_format,l.created_at_ns,l.updated_at_ns,
 		(SELECT COUNT(*) FROM lesson_steps st WHERE st.lesson_id=l.id),
 		(SELECT COUNT(*) FROM lesson_steps st WHERE st.lesson_id=l.id AND st.check_json IS NOT NULL),
@@ -462,7 +578,8 @@ func (s *Store) ListLessons(ctx context.Context, search string) ([]LessonSummary
 		var item LessonSummary
 		var tags []byte
 		var created, updated, lastStudied int64
-		if err := rows.Scan(&item.ID, &item.Title, &item.CourseTitle, &item.UnitTitle, &item.Summary,
+		if err := rows.Scan(&item.ID, &item.Title, &item.CourseID, &item.UnitID, &item.LectureID,
+			&item.OutlineLessonID, &item.CourseTitle, &item.UnitTitle, &item.Summary,
 			&item.Language, &item.Level, &item.Kind, &item.EstimatedMinutes, &tags, &item.SourceFormat,
 			&created, &updated, &item.TotalSteps, &item.TotalChecks, &item.CompletedSessions,
 			&item.ActiveSessionID, &lastStudied); err != nil {
@@ -549,7 +666,7 @@ func (s *Store) Stats(ctx context.Context) (Stats, error) {
 		(SELECT COUNT(*) FROM sessions),
 		(SELECT COUNT(*) FROM sessions WHERE state='active'),
 		(SELECT COUNT(*) FROM session_answers),
-		(SELECT COUNT(*) FROM session_answers WHERE needs_review=1),
+		(SELECT COUNT(*) FROM session_answers WHERE needs_review=1) + (SELECT COUNT(*) FROM practice_attempts WHERE needs_review=1),
 		(SELECT COUNT(*) FROM mistakes WHERE resolved_at_ns IS NULL),
 		(SELECT COUNT(*) FROM concept_mastery),
 		(SELECT COUNT(*) FROM concept_mastery WHERE p_known>=0.9)`).Scan(

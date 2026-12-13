@@ -99,6 +99,10 @@ type Lesson struct {
 	ID               string    `json:"id,omitempty"`
 	IdempotencyKey   string    `json:"idempotencyKey,omitempty"`
 	Title            string    `json:"title"`
+	CourseID         string    `json:"courseId,omitempty"`
+	UnitID           string    `json:"unitId,omitempty"`
+	LectureID        string    `json:"lectureId,omitempty"`
+	OutlineLessonID  string    `json:"outlineLessonId,omitempty"`
 	CourseTitle      string    `json:"courseTitle,omitempty"`
 	UnitTitle        string    `json:"unitTitle,omitempty"`
 	Summary          string    `json:"summary,omitempty"`
@@ -131,6 +135,10 @@ func (l *Lesson) Normalize() error {
 	if l.Title == "" {
 		return errors.New("lesson title is required")
 	}
+	l.CourseID = clean(l.CourseID, 120)
+	l.UnitID = clean(l.UnitID, 120)
+	l.LectureID = clean(l.LectureID, 120)
+	l.OutlineLessonID = clean(l.OutlineLessonID, 120)
 	l.CourseTitle = clean(l.CourseTitle, 300)
 	l.UnitTitle = clean(l.UnitTitle, 300)
 	l.Summary = clean(l.Summary, 1600)
