@@ -1,6 +1,6 @@
 schemaVersion: syntropy.plugin/v2
 id: syntropy.binance-trader
-version: 0.1.1
+version: 0.1.2
 publisher: syntropy
 displayName: Binance autonomous trader
 icon: icon.svg
@@ -52,7 +52,7 @@ agent:
 views:
   - id: workbench
     kind: app
-    entry: ui/index.html
+    entry: ui/client.js
 permissions:
   required:
     - plugin.data.write

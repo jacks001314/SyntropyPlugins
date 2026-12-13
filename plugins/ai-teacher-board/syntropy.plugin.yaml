@@ -1,6 +1,6 @@
 schemaVersion: syntropy.plugin/v2
 id: syntropy.ai-teacher-board
-version: 0.1.2
+version: 0.1.3
 publisher: syntropy
 displayName: AI 教师黑板
 icon: icon.svg
@@ -76,7 +76,7 @@ agent:
 views:
   - id: workbench
     kind: app
-    entry: ui/index.html
+    entry: ui/client.js
 permissions:
   required:
     - plugin.data.write

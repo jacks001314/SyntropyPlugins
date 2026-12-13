@@ -30,7 +30,7 @@ plugins/ai-teacher-board/
   internal/mastery/               # Bayesian Knowledge Tracing
   internal/service/               # 稳定的 teacher.* 方法
   internal/storage/sqlite/        # 单写者持久化与事务
-  ui/                             # 静态沙箱工作台
+  ui/                             # 标签页内客户端模块与静态资源
   syntropy.plugin.yaml
 ```
 
@@ -70,7 +70,7 @@ node tools/plugins.mjs build
 输出为：
 
 ```powershell
-dist/ai-teacher-board-0.1.2.syp
+dist/ai-teacher-board-0.1.3.syp
 ```
 
 ## Agent 工具
@@ -178,7 +178,7 @@ dist/ai-teacher-board-0.1.2.syp
 - `blank` 的答案可为字符串数组，表示可接受的多个写法。
 - `short` 与 `work` 不向学生页面泄露参考答案和解析，提交后进入复核队列。
 
-- V2 工作台通过 `app://plugin-v2-view` 提供页面，Chromium 不支持该自定义协议加载 ES module。`ui/app.js` 必须保持为带 `defer` 的经典脚本；需要拆分的代码应打包成单个经典脚本。
+- V2 工作台通过 `ui/client.js` 的 `mount(context)` 直接挂载到 Desktop 标签页内的 ShadowRoot。客户端使用 `context.call(method, params)` 调用插件能力，并通过 `context.assetUrl()` 加载相对静态资源；不再创建 iframe。
 
 ## 设计参考
 
