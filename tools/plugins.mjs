@@ -135,6 +135,7 @@ function build() {
     mkdirSync(staging, { recursive: true });
     cpSync(join(source, "syntropy.plugin.yaml"), join(staging, "syntropy.plugin.yaml"));
     cpSync(join(source, "agent.md"), join(staging, "agent.md"));
+    cpSync(join(source, "icon.svg"), join(staging, "icon.svg"));
     cpSync(join(source, "ui"), join(staging, "ui"), { recursive: true });
     for (const target of targets) {
       const name = target.goos === "windows" ? `${plugin.binary}.exe` : plugin.binary;

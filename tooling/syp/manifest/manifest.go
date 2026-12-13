@@ -26,6 +26,7 @@ type Manifest struct {
 	Version       string              `yaml:"version" json:"version"`
 	Publisher     string              `yaml:"publisher" json:"publisher"`
 	DisplayName   string              `yaml:"displayName" json:"displayName"`
+	Icon          string              `yaml:"icon,omitempty" json:"icon,omitempty"`
 	Description   string              `yaml:"description,omitempty" json:"description,omitempty"`
 	Artifacts     map[string]Artifact `yaml:"artifacts" json:"artifacts"`
 	Services      []Service           `yaml:"services" json:"services"`
@@ -119,6 +120,11 @@ func (m Manifest) Validate() error {
 	}
 	if strings.TrimSpace(m.DisplayName) == "" || len(m.DisplayName) > 120 {
 		problems = append(problems, "displayName is required and must be at most 120 characters")
+	}
+	if m.Icon != "" {
+		if err := validateRelativePath(m.Icon); err != nil {
+			problems = append(problems, fmt.Sprintf("icon: %v", err))
+		}
 	}
 	if len(m.Artifacts) == 0 {
 		problems = append(problems, "at least one artifact is required")
