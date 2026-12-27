@@ -6,6 +6,8 @@ import (
 	"errors"
 	"strings"
 
+	"ai_teacher_board/internal/workbench"
+
 	pluginruntime "github.com/jacks001314/SyntropyPlugins/sdk/plugin-go/runtime"
 )
 
@@ -59,6 +61,11 @@ func (s *Service) clearChat(ctx context.Context) (any, error) {
 // teacher.chat_send appends the learner's message, asks the Master model
 // capability for a reply, and persists the assistant turn. The conversation
 // belongs entirely to this plugin: it never touches task or desktop messages.
+//
+// The reply is streamed: model.stream events are forwarded to the UI as
+// "delta" frames through the app runtime, and a final "done" frame carries the
+// persisted messages. If the caller cancels, the upstream stream is aborted
+// and any partial reply is still persisted so the conversation stays honest.
 func (s *Service) chatSend(ctx context.Context, raw json.RawMessage) (any, error) {
 	var request struct {
 		Content string `json:"content"`
@@ -98,34 +105,79 @@ func (s *Service) chatSend(ctx context.Context, raw json.RawMessage) (any, error
 	if s.hostCaller != nil {
 		ctx = pluginruntime.WithHostCaller(ctx, s.hostCaller)
 	}
+
+	var streamed strings.Builder
+	seq := uint64(0)
 	result, err := pluginruntime.CallHost(ctx, pluginruntime.HostRequest{
 		Capability: "model",
-		Method:     "complete",
+		Method:     "stream",
 		Params: map[string]any{
 			"messages":        messages,
 			"maxOutputTokens": 1200,
 		},
-	}, nil)
+	}, func(event pluginruntime.HostEvent) {
+		if event.Event != "delta" {
+			return
+		}
+		var delta struct {
+			Text string `json:"text"`
+		}
+		if json.Unmarshal(event.Data, &delta) != nil || delta.Text == "" {
+			return
+		}
+		streamed.WriteString(delta.Text)
+		seq++
+		// Forward to the UI as an app-level "delta" frame. Emission is
+		// best-effort: a missing runtime (unit tests) must not break the reply.
+		_ = pluginruntime.Emit(ctx, "delta", seq, map[string]any{"text": delta.Text}, false)
+	})
+
+	partial := streamed.String()
+	// A user abort arrives either as a canceled request context (the plugin
+	// runtime cancels ctx on a cancel frame) or as context.Canceled from the
+	// host call. Upstream errors whose message merely mentions cancellation
+	// stay ordinary failures.
+	canceled := errors.Is(err, context.Canceled) || ctx.Err() != nil
 	if err != nil {
+		if canceled {
+			assistant, persistErr := s.persistPartialReply(ctx, partial)
+			if persistErr != nil {
+				return nil, persistErr
+			}
+			response := map[string]any{
+				"ok":        false,
+				"cancelled": true,
+				"user":      userMessage,
+				"error":     "已停止回答",
+			}
+			if assistant.ID != "" {
+				response["assistant"] = assistant
+			}
+			return response, nil
+		}
 		return map[string]any{
 			"ok":    false,
 			"user":  userMessage,
 			"error": err.Error(),
 		}, nil
 	}
-	var text string
-	var model string
-	var usage map[string]any
+
 	var payload struct {
 		Text  string         `json:"text"`
 		Model string         `json:"model"`
 		Usage map[string]any `json:"usage"`
 	}
+	text := partial
+	model := ""
+	var usage map[string]any
 	if json.Unmarshal(result, &payload) == nil {
-		text = strings.TrimSpace(payload.Text)
+		if trimmed := strings.TrimSpace(payload.Text); trimmed != "" {
+			text = trimmed
+		}
 		model = payload.Model
 		usage = payload.Usage
 	}
+	text = strings.TrimSpace(text)
 	if text == "" {
 		return map[string]any{
 			"ok":    false,
@@ -137,6 +189,13 @@ func (s *Service) chatSend(ctx context.Context, raw json.RawMessage) (any, error
 	if err != nil {
 		return nil, err
 	}
+	seq++
+	_ = pluginruntime.Emit(ctx, "done", seq, map[string]any{
+		"ok":        true,
+		"user":      userMessage,
+		"assistant": assistantMessage,
+		"model":     model,
+	}, true)
 	return map[string]any{
 		"ok":        true,
 		"user":      userMessage,
@@ -144,4 +203,15 @@ func (s *Service) chatSend(ctx context.Context, raw json.RawMessage) (any, error
 		"model":     model,
 		"usage":     usage,
 	}, nil
+}
+
+// persistPartialReply stores whatever the model produced before cancellation.
+// Canceled requests may already carry a detached context; persistence uses a
+// fresh background context so the plugin's own history stays consistent.
+func (s *Service) persistPartialReply(ctx context.Context, partial string) (workbench.ChatMessage, error) {
+	partial = strings.TrimSpace(partial)
+	if partial == "" {
+		return workbench.ChatMessage{}, nil
+	}
+	return s.store.AppendChatMessage(context.WithoutCancel(ctx), "assistant", partial, s.now())
 }

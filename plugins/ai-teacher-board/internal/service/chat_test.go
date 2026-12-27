@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -20,16 +21,21 @@ type chatHostCall struct {
 
 type chatSendResult struct {
 	OK        bool                  `json:"ok"`
+	Cancelled bool                  `json:"cancelled"`
 	User      workbench.ChatMessage `json:"user"`
 	Assistant workbench.ChatMessage `json:"assistant"`
 	Model     string                `json:"model"`
 	Error     string                `json:"error"`
 }
 
-// newChatService returns a service whose model.complete host capability is a
+// chatHostReply is a fake host capability. It receives an emit callback so a
+// test can drive model.stream delta events exactly as the Node does.
+type chatHostReply func(call chatHostCall, emit func(pluginruntime.HostEvent)) (json.RawMessage, error)
+
+// newChatService returns a service whose model.stream host capability is a
 // test double. The caller is attached with pluginruntime.WithHostCaller, the
 // same way the runtime binds a host caller to an incoming app request.
-func newChatService(t *testing.T, reply func(chatHostCall) (json.RawMessage, error)) (*Service, string, *[]chatHostCall) {
+func newChatService(t *testing.T, reply chatHostReply) (*Service, string, *[]chatHostCall) {
 	t.Helper()
 	service, path := newTestService(t)
 	clock := time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
@@ -38,7 +44,7 @@ func newChatService(t *testing.T, reply func(chatHostCall) (json.RawMessage, err
 		return clock
 	}
 	calls := &[]chatHostCall{}
-	service.hostCaller = func(_ context.Context, request pluginruntime.HostRequest, _ func(pluginruntime.HostEvent)) (json.RawMessage, error) {
+	service.hostCaller = func(_ context.Context, request pluginruntime.HostRequest, emit func(pluginruntime.HostEvent)) (json.RawMessage, error) {
 		encoded, err := json.Marshal(request.Params)
 		if err != nil {
 			t.Errorf("encode host params: %v", err)
@@ -48,17 +54,20 @@ func newChatService(t *testing.T, reply func(chatHostCall) (json.RawMessage, err
 		if reply == nil {
 			return nil, nil
 		}
-		return reply(call)
+		return reply(call, emit)
 	}
 	return service, path, calls
 }
 
-func TestChatSendPersistsConversationAndCallsModelCapability(t *testing.T) {
-	service, _, calls := newChatService(t, func(call chatHostCall) (json.RawMessage, error) {
-		if call.Capability != "model" || call.Method != "complete" {
+func TestChatSendPersistsConversationAndCallsModelStream(t *testing.T) {
+	service, _, calls := newChatService(t, func(call chatHostCall, emit func(pluginruntime.HostEvent)) (json.RawMessage, error) {
+		if call.Capability != "model" || call.Method != "stream" {
 			t.Fatalf("unexpected host call %s.%s", call.Capability, call.Method)
 		}
-		return json.RawMessage(`{"text":"特征值就是变换后方向不变的向量","model":"demo-model"}`), nil
+		emit(pluginruntime.HostEvent{Event: "delta", Seq: 1, Data: json.RawMessage(`{"text":"特征值就是"}`)})
+		emit(pluginruntime.HostEvent{Event: "delta", Seq: 2, Data: json.RawMessage(`{"text":"变换后方向不变的向量"}`)})
+		emit(pluginruntime.HostEvent{Event: "done", Seq: 3, Done: true})
+		return json.RawMessage(`{"text":"特征值就是变换后方向不变的向量","model":"demo-model","streamed":true}`), nil
 	})
 	var payload struct {
 		Messages []struct {
@@ -133,7 +142,7 @@ func TestChatSendPersistsConversationAndCallsModelCapability(t *testing.T) {
 }
 
 func TestChatSendKeepsUserMessageWhenModelFails(t *testing.T) {
-	service, _, _ := newChatService(t, func(chatHostCall) (json.RawMessage, error) {
+	service, _, _ := newChatService(t, func(chatHostCall, func(pluginruntime.HostEvent)) (json.RawMessage, error) {
 		return nil, context.DeadlineExceeded
 	})
 	result := callValue[chatSendResult](t, service, "teacher.chat_send", map[string]any{"content": "还在吗"})
@@ -152,7 +161,7 @@ func TestChatSendKeepsUserMessageWhenModelFails(t *testing.T) {
 }
 
 func TestChatSendTreatsEmptyModelReplyAsFailure(t *testing.T) {
-	service, _, _ := newChatService(t, func(chatHostCall) (json.RawMessage, error) {
+	service, _, _ := newChatService(t, func(chatHostCall, func(pluginruntime.HostEvent)) (json.RawMessage, error) {
 		return json.RawMessage(`{"text":"  "}`), nil
 	})
 	result := callValue[chatSendResult](t, service, "teacher.chat_send", map[string]any{"content": "问题"})
@@ -193,8 +202,9 @@ func TestChatClearAndAppendValidation(t *testing.T) {
 }
 
 func TestChatHistoryPersistsAcrossServiceRestart(t *testing.T) {
-	service, path, _ := newChatService(t, func(chatHostCall) (json.RawMessage, error) {
-		return json.RawMessage(`{"text":"回复"}`), nil
+	service, path, _ := newChatService(t, func(call chatHostCall, emit func(pluginruntime.HostEvent)) (json.RawMessage, error) {
+		emit(pluginruntime.HostEvent{Event: "delta", Seq: 1, Data: json.RawMessage(`{"text":"回复"}`)})
+		return json.RawMessage(`{"text":"回复","model":"demo-model","streamed":true}`), nil
 	})
 	callValue[chatSendResult](t, service, "teacher.chat_send", map[string]any{"content": "重启前的问题"})
 
@@ -211,6 +221,83 @@ func TestChatHistoryPersistsAcrossServiceRestart(t *testing.T) {
 	}](t, reopened, "teacher.chat_list", map[string]any{"limit": 100})
 	if len(history.Messages) != 2 || history.Messages[0].Content != "重启前的问题" || history.Messages[1].Content != "回复" {
 		t.Fatalf("history after reopen = %+v", history.Messages)
+	}
+}
+
+func TestChatSendCancellationPersistsPartialReply(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	service, _ := newTestService(t)
+	service.hostCaller = func(_ context.Context, request pluginruntime.HostRequest, emit func(pluginruntime.HostEvent)) (json.RawMessage, error) {
+		if request.Capability != "model" || request.Method != "stream" {
+			t.Fatalf("unexpected host call %s.%s", request.Capability, request.Method)
+		}
+		emit(pluginruntime.HostEvent{Event: "delta", Seq: 1, Data: json.RawMessage(`{"text":"特征值"}`)})
+		emit(pluginruntime.HostEvent{Event: "delta", Seq: 2, Data: json.RawMessage(`{"text":"就是"}`)})
+		cancel()
+		return nil, context.Canceled
+	}
+	value, err := service.Handle(ctx, "teacher.chat_send", json.RawMessage(`{"content":"讲讲特征值"}`))
+	if err != nil {
+		t.Fatalf("cancelled chat_send: %v", err)
+	}
+	encoded, _ := json.Marshal(value)
+	var result chatSendResult
+	if err := json.Unmarshal(encoded, &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.OK || !result.Cancelled || result.Error == "" {
+		t.Fatalf("cancelled result = %s", encoded)
+	}
+	if result.User.Role != "user" || result.User.Content != "讲讲特征值" {
+		t.Fatalf("cancelled user message = %#v", result.User)
+	}
+	if result.Assistant.ID == "" || result.Assistant.Role != "assistant" || result.Assistant.Content != "特征值就是" {
+		t.Fatalf("cancelled partial assistant = %#v", result.Assistant)
+	}
+	history := callValue[struct {
+		Messages []workbench.ChatMessage `json:"messages"`
+	}](t, service, "teacher.chat_list", map[string]any{"limit": 10})
+	if len(history.Messages) != 2 || history.Messages[0].Role != "user" || history.Messages[1].Role != "assistant" || history.Messages[1].Content != "特征值就是" {
+		t.Fatalf("history after cancellation = %+v", history.Messages)
+	}
+}
+
+func TestChatSendCancellationWithoutPartialKeepsOnlyUserMessage(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	service, _ := newTestService(t)
+	service.hostCaller = func(_ context.Context, _ pluginruntime.HostRequest, _ func(pluginruntime.HostEvent)) (json.RawMessage, error) {
+		cancel()
+		return nil, context.Canceled
+	}
+	value, err := service.Handle(ctx, "teacher.chat_send", json.RawMessage(`{"content":"问题"}`))
+	if err != nil {
+		t.Fatalf("cancelled chat_send: %v", err)
+	}
+	encoded, _ := json.Marshal(value)
+	var result chatSendResult
+	if err := json.Unmarshal(encoded, &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.OK || !result.Cancelled || result.Assistant.ID != "" {
+		t.Fatalf("cancelled result = %s", encoded)
+	}
+	history := callValue[struct {
+		Messages []workbench.ChatMessage `json:"messages"`
+	}](t, service, "teacher.chat_list", map[string]any{"limit": 10})
+	if len(history.Messages) != 1 || history.Messages[0].Role != "user" {
+		t.Fatalf("history after empty cancellation = %+v", history.Messages)
+	}
+}
+
+func TestChatSendDoesNotTreatLiveUpstreamErrorAsCancellation(t *testing.T) {
+	service, _, _ := newChatService(t, func(chatHostCall, func(pluginruntime.HostEvent)) (json.RawMessage, error) {
+		return nil, errors.New("plugin host request canceled by upstream")
+	})
+	result := callValue[chatSendResult](t, service, "teacher.chat_send", map[string]any{"content": "问题"})
+	if result.OK || result.Cancelled || !strings.Contains(result.Error, "canceled") {
+		t.Fatalf("live upstream error was misclassified as user cancellation: %#v", result)
 	}
 }
 

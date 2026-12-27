@@ -1,6 +1,6 @@
 schemaVersion: syntropy.plugin/v2
 id: syntropy.ai-teacher-board
-version: 0.3.1
+version: 0.3.2
 publisher: syntropy
 displayName: AI 教师黑板
 icon: icon.svg
@@ -195,7 +195,7 @@ app:
     - method: teacher.chat_list
       description: Read plugin-owned teacher conversation history.
     - method: teacher.chat_send
-      description: Send one learner message and receive the teacher reply.
+      description: Send one learner message and stream the teacher reply as delta events.
     - method: teacher.chat_clear
       description: Clear plugin-owned teacher conversation history.
 views:
@@ -205,7 +205,7 @@ views:
 permissions:
   required:
     - plugin.data.write
-    - model.complete
+    - model.stream
 data:
   mode: node-local
   singleWriter: true

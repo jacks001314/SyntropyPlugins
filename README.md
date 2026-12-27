@@ -27,7 +27,7 @@ await window.syntropyPluginApp.invoke("teacher.chat_send", { content: "..." }, {
 
 `invoke` 支持 `signal`、`onEvent` 与显式 `requestId`。插件页面不接触 App Server token、安装密钥或任务上下文。界面可调用哪些方法由 manifest 的 `app.api` 声明，运行时仍由平台按主键与显式授权校验。
 
-插件自有对话（例如 AI 教师黑板的“和老师对话”）保存到插件自己的 SQLite，再由插件进程调用 `host_request` 的 `model.complete` 能力取得回复。该链路不经过 Composer、任务对话区或任何绑定的 Agent 任务。
+插件自有对话（例如 AI 教师黑板的“和老师对话”）保存到插件自己的 SQLite，再由插件进程调用 `host_request` 的 `model.stream` 能力增量取得回复，并通过 `event` 帧把 `delta` 推给页面。停止按钮会沿 `cancel` 帧取消本次模型调用，已生成的部分回复仍会落库。该链路不经过 Composer、任务对话区或任何绑定的 Agent 任务。
 
 ## 本地开发
 
@@ -50,7 +50,7 @@ npm run build
 
 ```text
 dist/
-  ai-teacher-board-0.3.1.syp
+  ai-teacher-board-0.3.2.syp
   binance-trader-0.2.0.syp
   catalog.json
   staging/...
@@ -64,8 +64,8 @@ dist/
 
 ```powershell
 go run ./tooling/syp/cmd/syntropy-plugin keygen --private publisher-private.pem --public publisher-public.pem
-go run ./tooling/syp/cmd/syntropy-plugin sign --input dist/ai-teacher-board-0.3.1.syp --key publisher-private.pem --output dist/ai-teacher-board-0.3.1.syp.sig.json
-go run ./tooling/syp/cmd/syntropy-plugin verify-signature --input dist/ai-teacher-board-0.3.1.syp --signature dist/ai-teacher-board-0.3.1.syp.sig.json --key publisher-public.pem
+go run ./tooling/syp/cmd/syntropy-plugin sign --input dist/ai-teacher-board-0.3.2.syp --key publisher-private.pem --output dist/ai-teacher-board-0.3.2.syp.sig.json
+go run ./tooling/syp/cmd/syntropy-plugin verify-signature --input dist/ai-teacher-board-0.3.2.syp --signature dist/ai-teacher-board-0.3.2.syp.sig.json --key publisher-public.pem
 ```
 
 不要把私钥提交进 Git。
