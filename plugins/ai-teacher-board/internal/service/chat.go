@@ -95,6 +95,9 @@ func (s *Service) chatSend(ctx context.Context, raw json.RawMessage) (any, error
 		messages = append(messages, map[string]string{"role": role, "content": item.Content})
 	}
 	messages = append(messages, map[string]string{"role": "user", "content": content})
+	if s.hostCaller != nil {
+		ctx = pluginruntime.WithHostCaller(ctx, s.hostCaller)
+	}
 	result, err := pluginruntime.CallHost(ctx, pluginruntime.HostRequest{
 		Capability: "model",
 		Method:     "complete",

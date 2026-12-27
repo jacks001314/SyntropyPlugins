@@ -16,7 +16,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const SchemaVersion = 3
+const SchemaVersion = 4
 
 var (
 	ErrNotFound            = errors.New("record not found")
@@ -373,6 +373,39 @@ func (s *Store) migrate(ctx context.Context) error {
 		for _, statement := range statements {
 			if _, err := tx.ExecContext(ctx, statement); err != nil {
 				return fmt.Errorf("migrate teacher database to version 3: %w", err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	if version < 4 {
+		// v3 stored chat messages with only a random id, so two turns written in
+		// the same nanosecond could sort in either order. v4 adds a monotonic
+		// insertion sequence and rebuilds the table preserving row order.
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		statements := []string{
+			`ALTER TABLE chat_messages RENAME TO chat_messages_v3`,
+			`CREATE TABLE chat_messages (
+				seq INTEGER PRIMARY KEY AUTOINCREMENT,
+				id TEXT NOT NULL UNIQUE,
+				role TEXT NOT NULL,
+				content TEXT NOT NULL,
+				created_at_ns INTEGER NOT NULL
+			)`,
+			`INSERT INTO chat_messages(id, role, content, created_at_ns)
+				SELECT id, role, content, created_at_ns FROM chat_messages_v3 ORDER BY created_at_ns, rowid`,
+			`DROP TABLE chat_messages_v3`,
+			`CREATE INDEX chat_messages_created ON chat_messages(created_at_ns, seq)`,
+			`UPDATE schema_meta SET version=4 WHERE singleton=1`,
+		}
+		for _, statement := range statements {
+			if _, err := tx.ExecContext(ctx, statement); err != nil {
+				return fmt.Errorf("migrate teacher database to version 4: %w", err)
 			}
 		}
 		if err := tx.Commit(); err != nil {

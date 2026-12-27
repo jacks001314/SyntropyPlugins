@@ -1,4 +1,4 @@
-# AI 教师黑板 0.3.0
+# AI 教师黑板 0.3.1
 
 AI 教师黑板是一款独立长期运行的 V2 插件应用。它把结构化教学内容变成可播放的板书课堂，并持久保存课程蓝图、检查答案、概念掌握度、错题、练习、闪卡、学习计划与学员画像。当前版本对齐 [dsh-aha-tutor](https://github.com/BaronCyrus/dsh-aha-tutor) 的核心学习路径。
 
@@ -31,7 +31,7 @@ V0.3.0 起，插件拥有自己的 HTML 应用页面、自己的对话区、自�
 SYNTROPY_PLUGIN_DATA_DIR/teacher.db
 ```
 
-数据库 schema 为 3。从 0.1.x/0.2.x 打开旧数据库时会自动添加课程、练习、闪卡、画像、请求表与 `chat_messages` 表，并为既有讲次补上课程关联字段。
+数据库 schema 为 4。从 0.1.x/0.2.x 打开旧数据库时会自动添加课程、练习、闪卡、画像、请求表与 `chat_messages` 表；0.3.0 的 schema 3 会原地升级到 4，为对话消息补上单调插入序号，并为既有讲次补上课程关联字段。
 
 插件使用 WAL、外键、busy timeout 和单写者约束。课程、练习、闪卡、课堂数据与插件对话写入同一个长期保存的数据目录。
 
@@ -79,7 +79,7 @@ node tools/plugins.mjs build
 构建产物位于：
 
 ```text
-dist/ai-teacher-board-0.3.0.syp
+dist/ai-teacher-board-0.3.1.syp
 ```
 
 ## 方法
