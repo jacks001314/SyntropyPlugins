@@ -70,6 +70,8 @@ Node 每次写入一个完整请求：
 
 Master 对每个 `model.*`、`files.*`、`notify.*`、`schedule.*` 调用按 manifest 权限与 principal 授权校验；`host.*` 是节点本地能力，不能经 Master 代理。
 
+取消所属 app 请求时，Node 可能先返回错误为 `plugin host request canceled` 的 `host_response`，再（或同时）发送应用级 `cancel` 帧。插件实现应把该错误视为取消，并自行决定是否保存取消前已经产生的部分结果；Go SDK 会把这种响应归一为 `context.Canceled`。
+
 ## Lifecycle
 
 - `plugin.health` 必须返回可序列化的健康状态。

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 
 	"ai_teacher_board/internal/workbench"
 
@@ -106,6 +107,10 @@ func (s *Service) chatSend(ctx context.Context, raw json.RawMessage) (any, error
 		ctx = pluginruntime.WithHostCaller(ctx, s.hostCaller)
 	}
 
+	// The SDK read loop may invoke the delta callback while this handler is
+	// already unwinding after a cancel, so the accumulated reply and sequence
+	// must be guarded.
+	var streamedMu sync.Mutex
 	var streamed strings.Builder
 	seq := uint64(0)
 	result, err := pluginruntime.CallHost(ctx, pluginruntime.HostRequest{
@@ -125,14 +130,19 @@ func (s *Service) chatSend(ctx context.Context, raw json.RawMessage) (any, error
 		if json.Unmarshal(event.Data, &delta) != nil || delta.Text == "" {
 			return
 		}
+		streamedMu.Lock()
 		streamed.WriteString(delta.Text)
 		seq++
+		seqNow := seq
+		streamedMu.Unlock()
 		// Forward to the UI as an app-level "delta" frame. Emission is
 		// best-effort: a missing runtime (unit tests) must not break the reply.
-		_ = pluginruntime.Emit(ctx, "delta", seq, map[string]any{"text": delta.Text}, false)
+		_ = pluginruntime.Emit(ctx, "delta", seqNow, map[string]any{"text": delta.Text}, false)
 	})
 
+	streamedMu.Lock()
 	partial := streamed.String()
+	streamedMu.Unlock()
 	// A user abort arrives either as a canceled request context (the plugin
 	// runtime cancels ctx on a cancel frame) or as context.Canceled from the
 	// host call. Upstream errors whose message merely mentions cancellation
@@ -189,8 +199,11 @@ func (s *Service) chatSend(ctx context.Context, raw json.RawMessage) (any, error
 	if err != nil {
 		return nil, err
 	}
+	streamedMu.Lock()
 	seq++
-	_ = pluginruntime.Emit(ctx, "done", seq, map[string]any{
+	seqDone := seq
+	streamedMu.Unlock()
+	_ = pluginruntime.Emit(ctx, "done", seqDone, map[string]any{
 		"ok":        true,
 		"user":      userMessage,
 		"assistant": assistantMessage,
