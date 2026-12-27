@@ -1,4 +1,4 @@
-# AI 教师黑板 0.3.1
+# AI 教师黑板 0.3.2
 
 AI 教师黑板是一款独立长期运行的 V2 插件应用。它把结构化教学内容变成可播放的板书课堂，并持久保存课程蓝图、检查答案、概念掌握度、错题、练习、闪卡、学习计划与学员画像。当前版本对齐 [dsh-aha-tutor](https://github.com/BaronCyrus/dsh-aha-tutor) 的核心学习路径。
 
@@ -15,7 +15,7 @@ V0.3.0 起，插件拥有自己的 HTML 应用页面、自己的对话区、自�
 - 间隔复习。闪卡使用复习评级安排下一次到期日。
 - 学习计划。按课程截止日期、每周学习时间、学习日、未完成讲次、错题和到期闪卡生成日程。
 - 资料与画像。课程材料和讲次来源汇总到资料页，学习目标、偏好、优势与待加强项持久保存在画像页。
-- 和老师对话。插件自有对话页与侧边对话都读写插件自己的 `chat_messages` 表，发送后由插件进程调用 `model.complete` 能力生成回复。
+- 和老师对话。插件自有对话页与侧边对话都读写插件自己的 `chat_messages` 表，发送后由插件进程调用 `model.stream` 能力边生成边显示，停止后保留已经生成的部分回复。
 
 ## 界面与通信
 
@@ -79,7 +79,7 @@ node tools/plugins.mjs build
 构建产物位于：
 
 ```text
-dist/ai-teacher-board-0.3.1.syp
+dist/ai-teacher-board-0.3.2.syp
 ```
 
 ## 方法
@@ -105,7 +105,7 @@ dist/ai-teacher-board-0.3.1.syp
 
 ## 当前边界
 
-- `teacher.chat_send` 使用 Master 的 `model.complete` 能力。模型不可用时返回 `ok:false` 与错误原因，不会把消息写进宿主任务。
+- `teacher.chat_send` 使用 Master 的 `model.stream` 能力，把 `delta` 事件转发给页面；页面停止时通过 `cancel` 帧中断上游模型调用，已生成的部分回复以 `cancelled:true` 返回并落库。模型不可用时返回 `ok:false` 与错误原因，不会把消息写进宿主任务。
 - 备课与复核既可由插件对话页触发模型，也可由具备授权工具的 Agent 通过 `agent.tools` 调用。
 - 本地语音朗读使用系统 `SpeechSynthesis`。环境不支持语音时仍可播放板书并阅读字幕。
 - 首页附件读取上限为 250 KB 的单文件，文本内容最多保留 200 KB。二进制文件只保存名称、类型和大小，不做 OCR。

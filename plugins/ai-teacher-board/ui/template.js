@@ -181,7 +181,7 @@ export const template = String.raw`<div class="app">
             <textarea id="chat-input" rows="3" placeholder="问老师一个正在卡住的问题…" maxlength="8000"></textarea>
             <div class="composer-actions">
               <span class="muted tiny" id="chat-state">消息保存在插件自己的数据库</span>
-              <button class="btn primary" id="chat-send" type="submit">发送</button>
+              <span class="chat-actions"><button class="btn ghost" id="chat-stop" type="button" hidden>停止</button><button class="btn primary" id="chat-send" type="submit">发送</button></span>
             </div>
           </form>
         </section>

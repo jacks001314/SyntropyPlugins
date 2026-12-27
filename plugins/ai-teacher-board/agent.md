@@ -12,7 +12,7 @@
 
 先处理最早的 pending 请求。处理耗时较长时调用 `teacher.request_update` 标记为 `in_progress`，完成课程、讲次和相关学习材料后标记为 `completed`。
 
-界面里的“开始”“交给老师”“举手提问”“换个讲法”和“订正”会先把请求写入队列，再把对应提示发进插件自有对话页，由 `teacher.chat_send` 调用模型处理。请求对应附件已保存在 `payload.attachments`，读取即可；插件对话历史由 `teacher.chat_list` / `teacher.chat_clear` 管理。
+界面里的“开始”“交给老师”“举手提问”“换个讲法”和“订正”会先把请求写入队列，再把对应提示发进插件自有对话页，由 `teacher.chat_send` 通过 `model.stream` 流式调用模型处理。请求对应附件已保存在 `payload.attachments`，读取即可；插件对话历史由 `teacher.chat_list` / `teacher.chat_clear` 管理。
 
 ## 备课与课程蓝图
 

@@ -44,6 +44,7 @@ const $all = (selector) => root.querySelectorAll(selector)
     cardRevealed: false,
     chatMessages: [],
     chatBusy: false,
+    chatAbort: null,
     chatDraft: '',
     sideChatDraft: '',
     refreshToken: 0,
@@ -68,7 +69,7 @@ const $all = (selector) => root.querySelectorAll(selector)
   async function call(method, params = {}, options = {}) {
     if (signal.aborted) throw new DOMException('插件界面已关闭', 'AbortError')
     return await hostBridge().invoke(method, params, {
-      signal,
+      signal: options.signal || signal,
       ...(options.onEvent ? { onEvent: options.onEvent } : {}),
     })
   }
@@ -416,6 +417,7 @@ const $all = (selector) => root.querySelectorAll(selector)
         list: mainList,
         input: mainInput,
         send: $('#chat-send'),
+        stop: $('#chat-stop'),
         clearButton: $('#chat-clear'),
         draftKey: 'chatDraft',
       })
@@ -427,6 +429,7 @@ const $all = (selector) => root.querySelectorAll(selector)
         list: side.querySelector('#side-chat-messages'),
         input: side.querySelector('#side-chat-input'),
         send: side.querySelector('#side-chat-send'),
+        stop: side.querySelector('#side-chat-stop'),
         clearButton: null,
         draftKey: 'sideChatDraft',
       })
@@ -441,7 +444,7 @@ const $all = (selector) => root.querySelectorAll(selector)
       list.appendChild(node('p', 'muted tiny', '还没有消息。问老师一个具体问题，消息会保存在本插件自己的数据库里。'))
     }
     for (const message of state.chatMessages) {
-      const row = node('div', `chat-message ${message.role}`)
+      const row = node('div', `chat-message ${message.role}${message.streaming ? ' streaming' : ''}`)
       row.appendChild(node('span', 'chat-role', message.role === 'user' ? '我' : '老师'))
       const body = node('div', 'chat-content')
       appendRich(body, message.content)
@@ -459,15 +462,24 @@ const $all = (selector) => root.querySelectorAll(selector)
     for (const view of chatViews()) {
       renderChatList(view.list, view.draftKey)
       if (view.send) view.send.disabled = state.chatBusy
+      if (view.stop) view.stop.hidden = !state.chatBusy
     }
   }
 
   function setChatBusy(busy) {
     state.chatBusy = busy
+    if (!busy) state.chatAbort = null
     for (const view of chatViews()) {
       if (view.send) view.send.disabled = busy
       if (view.input) view.input.disabled = busy
+      if (view.stop) view.stop.hidden = !busy
     }
+  }
+
+  function stopChatMessage() {
+    const controller = state.chatAbort
+    if (!controller || controller.signal.aborted) return
+    controller.abort()
   }
 
   async function loadChat() {
@@ -488,25 +500,61 @@ const $all = (selector) => root.querySelectorAll(selector)
       view.input.value = ''
     }
     const optimistic = { id: 'pending-' + Date.now(), role: 'user', content: text, createdAt: new Date().toISOString() }
-    state.chatMessages = [...state.chatMessages, optimistic]
+    const streaming = { id: 'stream-' + Date.now(), role: 'assistant', content: '', streaming: true, createdAt: new Date().toISOString() }
+    state.chatMessages = [...state.chatMessages, optimistic, streaming]
+    const controller = new AbortController()
+    state.chatAbort = controller
     setChatBusy(true)
     renderChat()
+    const replaceStreaming = (updater) => {
+      state.chatMessages = state.chatMessages.map((message) => (message.id === streaming.id ? updater(message) : message))
+      renderChat()
+    }
     try {
-      const result = await call('teacher.chat_send', { content: text })
+      const result = await call('teacher.chat_send', { content: text }, {
+        signal: controller.signal,
+        onEvent: (event) => {
+          if (!event || event.event !== 'delta' || !event.data || typeof event.data.text !== 'string') return
+          replaceStreaming((message) => ({ ...message, content: message.content + event.data.text }))
+        },
+      })
       if (signal.aborted) return
       if (result && result.ok) {
         state.chatMessages = [
-          ...state.chatMessages.filter((message) => message.id !== optimistic.id),
+          ...state.chatMessages.filter((message) => message.id !== optimistic.id && message.id !== streaming.id),
           result.user,
           result.assistant,
         ].filter(Boolean)
+      } else if (result && result.cancelled) {
+        state.chatMessages = [
+          ...state.chatMessages.filter((message) => message.id !== optimistic.id && message.id !== streaming.id),
+          result.user,
+          result.assistant,
+        ].filter(Boolean)
+        showToast(result.error || '已停止回答')
       } else {
-        state.chatMessages = state.chatMessages.filter((message) => message.id !== optimistic.id)
+        state.chatMessages = state.chatMessages.filter((message) => message.id !== optimistic.id && message.id !== streaming.id)
         showToast((result && result.error) || '老师暂时没有回复')
       }
     } catch (error) {
-      state.chatMessages = state.chatMessages.filter((message) => message.id !== optimistic.id)
-      if (!signal.aborted) showToast(error.message)
+      // The preload rejects the moment the user aborts, before the plugin has
+      // finished persisting the canceled turn. Keep the already streamed text
+      // on screen; the next chat_list refresh reconciles with plugin storage.
+      const partial = state.chatMessages.find((message) => message.id === streaming.id)?.content || ''
+      const stoppedByUser = controller.signal.aborted || error?.name === 'AbortError'
+      state.chatMessages = state.chatMessages.filter((message) => message.id !== streaming.id)
+      if (stoppedByUser) {
+        state.chatMessages = [
+          ...state.chatMessages,
+          { ...streaming, content: partial, streaming: false },
+        ]
+        if (!partial) state.chatMessages = state.chatMessages.filter((message) => message.id !== optimistic.id)
+        showToast('已停止回答')
+      } else {
+        state.chatMessages = state.chatMessages.filter((message) => message.id !== optimistic.id)
+        if (partial) state.chatMessages = [...state.chatMessages, { ...streaming, content: partial, streaming: false }]
+        if (!signal.aborted) showToast(error.message)
+      }
     } finally {
       setChatBusy(false)
       renderChat()
@@ -520,13 +568,14 @@ const $all = (selector) => root.querySelectorAll(selector)
       <div class="panel-heading"><h3>和老师对话</h3><span class="muted tiny">插件自有</span></div>
       <div class="chat-messages" id="side-chat-messages" aria-live="polite"></div>
       <textarea id="side-chat-input" rows="3" placeholder="问老师一个正在卡住的问题…" maxlength="8000"></textarea>
-      <div class="composer-actions"><span class="muted tiny" id="chat-state">保存在插件数据库</span><button class="btn small primary" id="side-chat-send" type="button">发送</button></div>
+      <div class="composer-actions"><span class="muted tiny" id="chat-state">保存在插件数据库</span><span class="chat-actions"><button class="btn small ghost" id="side-chat-stop" type="button" hidden>停止</button><button class="btn small primary" id="side-chat-send" type="button">发送</button></span></div>
     `
     const host = $('.content') || root
     host.appendChild(container)
     const input = container.querySelector('#side-chat-input')
     const send = container.querySelector('#side-chat-send')
     send.addEventListener('click', () => sendChatMessage(input.value, 'side'))
+    container.querySelector('#side-chat-stop').addEventListener('click', stopChatMessage)
     input.addEventListener('keydown', (event) => {
       if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) sendChatMessage(input.value, 'side')
     })
@@ -1849,6 +1898,7 @@ const $all = (selector) => root.querySelectorAll(selector)
     if (view.input) view.input.addEventListener('input', () => {
       state[view.draftKey] = view.input.value
     })
+    if (view.stop) view.stop.addEventListener('click', stopChatMessage)
     if (view.clearButton) view.clearButton.addEventListener('click', () => withBusy(view.clearButton, async () => {
       await call('teacher.chat_clear')
       state.chatMessages = []
