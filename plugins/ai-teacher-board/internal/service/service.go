@@ -21,7 +21,7 @@ import (
 
 const (
 	PluginID       = "syntropy.ai-teacher-board"
-	DefaultVersion = "0.2.3"
+	DefaultVersion = "0.3.0"
 )
 
 var Version = runtimeVersion(os.Getenv("SYNTROPY_PLUGIN_VERSION"))
@@ -71,6 +71,10 @@ var methods = []string{
 	"teacher.request_list",
 	"teacher.request_update",
 	"teacher.library_list",
+	"teacher.chat_list",
+	"teacher.chat_append",
+	"teacher.chat_clear",
+	"teacher.chat_send",
 }
 
 type Service struct {
@@ -168,6 +172,14 @@ func (s *Service) Handle(ctx context.Context, method string, raw json.RawMessage
 		return s.updateRequest(ctx, raw)
 	case "teacher.library_list":
 		return s.library(ctx)
+	case "teacher.chat_list":
+		return s.listChat(ctx, raw)
+	case "teacher.chat_append":
+		return s.appendChat(ctx, raw)
+	case "teacher.chat_clear":
+		return s.clearChat(ctx)
+	case "teacher.chat_send":
+		return s.chatSend(ctx, raw)
 	default:
 		return nil, fmt.Errorf("method not found: %s", method)
 	}

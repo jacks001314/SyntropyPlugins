@@ -11,6 +11,7 @@ export const template = String.raw`<div class="app">
       <button class="nav-item" type="button" data-view="plan"><span class="nav-icon">▦</span><span>学习计划</span></button>
       <button class="nav-item" type="button" data-view="library"><span class="nav-icon">▥</span><span>资料</span></button>
       <button class="nav-item" type="button" data-view="profile"><span class="nav-icon">◉</span><span>我的画像</span></button>
+      <button class="nav-item" type="button" data-view="chat"><span class="nav-icon">✦</span><span>和老师对话</span></button>
     </nav>
     <div class="sidebar-note">
       <span>本机持久保存</span>
@@ -92,7 +93,7 @@ export const template = String.raw`<div class="app">
         </section>
 
         <section class="section-block" id="pending-section" hidden>
-          <div class="section-heading"><div><h2>等待老师处理</h2><p>在左侧对话里告诉老师继续，Agent 会读取这些请求</p></div></div>
+          <div class="section-heading"><div><h2>等待老师处理</h2><p>已同步到插件内的老师对话，可直接发给模型继续处理</p></div></div>
           <div class="request-list" id="pending-list"></div>
         </section>
       </section>
@@ -148,7 +149,7 @@ export const template = String.raw`<div class="app">
       </section>
 
       <section class="view" id="view-library" aria-label="资料">
-        <div class="section-heading page-heading"><div><p class="eyebrow accent">参考来源</p><h2>资料</h2><p>课程资料和 Agent 在讲次中引用的来源集中在这里。</p></div></div>
+        <div class="section-heading page-heading"><div><p class="eyebrow accent">参考来源</p><h2>资料</h2><p>课程资料和讲次中引用的来源集中在这里。</p></div></div>
         <div class="library-grid" id="library-list"></div>
       </section>
 
@@ -168,6 +169,24 @@ export const template = String.raw`<div class="app">
           <div class="form-actions"><button class="btn primary" type="submit">保存画像</button></div>
         </form>
       </section>
+
+      <section class="view chat-view" id="view-chat" aria-label="和老师对话">
+        <div class="section-heading page-heading">
+          <div><p class="eyebrow accent">插件自有对话</p><h2>和老师聊聊</h2><p>这里的消息只保存在本插件的数据库里，由插件自己的处理器转发给模型，不进入任务的对话区。</p></div>
+          <button class="btn small ghost" id="chat-clear" type="button">清空记录</button>
+        </div>
+        <section class="panel chat-panel">
+          <div class="chat-messages" id="chat-messages" aria-live="polite"></div>
+          <form class="chat-composer" id="chat-form">
+            <textarea id="chat-input" rows="3" placeholder="问老师一个正在卡住的问题…" maxlength="8000"></textarea>
+            <div class="composer-actions">
+              <span class="muted tiny" id="chat-state">消息保存在插件自己的数据库</span>
+              <button class="btn primary" id="chat-send" type="submit">发送</button>
+            </div>
+          </form>
+        </section>
+      </section>
+
       <section class="view classroom-view" id="view-classroom" aria-label="课堂">
         <div class="classroom-top">
           <button class="btn small ghost" type="button" data-view="courses">← 返回课程</button>

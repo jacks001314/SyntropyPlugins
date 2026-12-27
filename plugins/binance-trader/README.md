@@ -1,11 +1,16 @@
 # Binance autonomous trader reference plugin
 
-This package is the first Syntropy Plugin Platform v2 reference plugin. The
-reference exposes lifecycle health, public Spot REST connectivity, and
-conditionally registered authenticated Testnet trading. The default endpoint is
-Binance Spot Testnet; production market data requires an explicit base URL.
-REST calls use Binance's official Go Spot connector behind the plugin-owned
-`MarketData` interface so connector upgrades do not leak into Agent contracts.
+This package is the Syntropy Plugin Platform v2 reference plugin for a
+long-running app-style product. It exposes lifecycle health, public Spot REST
+connectivity and conditionally registered authenticated Testnet trading. The
+default endpoint is Binance Spot Testnet; production market data requires an
+explicit base URL.
+
+The UI is a standalone HTML app under `ui/index.html` / `ui/app.js`. It calls
+`window.syntropyPluginApp.invoke` and never injects into a host dialog or task
+conversation. Visible entry points cover status, ticker price, deterministic
+backtests, Testnet MARKET orders, UNKNOWN order reconciliation and the kill
+switch.
 
 Run locally:
 
@@ -30,7 +35,7 @@ node tools/plugins.mjs verify
 node tools/plugins.mjs build
 ```
 
-The release artifact is written to `dist/binance-trader-0.1.2.syp`.
+The release artifact is written to `dist/binance-trader-0.2.0.syp`.
 
 Authenticated methods are registered only when the Node projects both
 `TRADING_AUTHORIZATION` and `BINANCE` secret files. The former contains the

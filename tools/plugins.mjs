@@ -86,6 +86,32 @@ function verify() {
     if (!/^\s{2}instructions:\s+agent\.md\s*$/mu.test(manifest)) {
       fail(`${plugin.slug} does not declare agent.md`);
     }
+    if (!/^schemaVersion:\s*syntropy\.plugin\/v2\s*$/mu.test(manifest)) {
+      fail(`${plugin.slug} does not declare schemaVersion syntropy.plugin/v2`);
+    }
+    const views = [...manifest.matchAll(/^  - id:\s*(\S+)\s*\n\s+kind:\s*app\s*\n\s+entry:\s*(\S+)\s*$/gmu)];
+    if (!views.length) fail(`${plugin.slug} must declare at least one kind: app HTML view`);
+    for (const [, viewId, entry] of views) {
+      if (!entry.endsWith(".html")) fail(`${plugin.slug} view ${viewId} must be a standalone HTML entry`);
+      const viewPath = join(directory, entry);
+      if (!existsSync(viewPath)) fail(`${plugin.slug} view ${viewId} entry ${entry} does not exist`);
+      const html = readFileSync(viewPath, "utf8");
+      if (!/<script[^>]+type=["']module["'][^>]+src=["']\.\/app\.js["']/u.test(html)) {
+        fail(`${plugin.slug} view ${entry} must load ./app.js as a module`);
+      }
+    }
+    const uiDirectory = join(directory, "ui");
+    if (existsSync(uiDirectory)) {
+      for (const file of walk(uiDirectory, ".js")) {
+        const source = readFileSync(file, "utf8");
+        const relativePath = relative(directory, file);
+        if (relativePath.endsWith("client.js")) fail(`${plugin.slug} still contains legacy ${relativePath}`);
+        if (relativePath.endsWith("agent-handoff.js")) fail(`${plugin.slug} still contains ${relativePath}`);
+        if (/export\s+(async\s+)?function\s+mount\s*\(/u.test(source)) {
+          fail(`${plugin.slug} ${relativePath} still exports mount(context); use standalone window.syntropyPluginApp.invoke instead`);
+        }
+      }
+    }
   }
 }
 

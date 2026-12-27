@@ -93,6 +93,8 @@ services:
     health: {method: plugin.health}
     placement: {mode: singleton}
 agent: {instructions: agent.md}
+views:
+  - {id: workbench, kind: app, entry: ui/index.html}
 `
 	if err := os.MkdirAll(filepath.Join(root, "bin", "windows-amd64"), 0o755); err != nil {
 		t.Fatal(err)
@@ -104,6 +106,12 @@ agent: {instructions: agent.md}
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(root, "bin", "windows-amd64", "example.exe"), []byte("binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "ui"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "ui", "index.html"), []byte("<!doctype html><html><body></body></html>"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	archive := filepath.Join(t.TempDir(), "plugin.syp")

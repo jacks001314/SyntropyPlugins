@@ -1,6 +1,8 @@
-# AI 教师黑板 0.2.3
+# AI 教师黑板 0.3.0
 
-AI 教师黑板把 Agent 写出的结构化教学内容变成可播放的板书课堂，同时持久保存课程蓝图、检查答案、概念掌握度、错题、练习、闪卡、学习计划与学员画像。当前版本对齐了 [dsh-aha-tutor](https://github.com/BaronCyrus/dsh-aha-tutor) 的核心学习路径，并保留 Syntropy Plugin Platform V2 的原生 ShadowRoot 客户端、能力网关和本地 SQLite 数据源。
+AI 教师黑板是一款独立长期运行的 V2 插件应用。它把结构化教学内容变成可播放的板书课堂，并持久保存课程蓝图、检查答案、概念掌握度、错题、练习、闪卡、学习计划与学员画像。当前版本对齐 [dsh-aha-tutor](https://github.com/BaronCyrus/dsh-aha-tutor) 的核心学习路径。
+
+V0.3.0 起，插件拥有自己的 HTML 应用页面、自己的对话区、自己的 SQLite 数据库与自己的消息处理。它不再注入宿主 ShadowRoot，不再导出 `mount(context)`，也不再向某个任务绑定的 Agent 派发消息。
 
 ## 学习闭环
 
@@ -13,14 +15,13 @@ AI 教师黑板把 Agent 写出的结构化教学内容变成可播放的板书�
 - 间隔复习。闪卡使用复习评级安排下一次到期日。
 - 学习计划。按课程截止日期、每周学习时间、学习日、未完成讲次、错题和到期闪卡生成日程。
 - 资料与画像。课程材料和讲次来源汇总到资料页，学习目标、偏好、优势与待加强项持久保存在画像页。
+- 和老师对话。插件自有对话页与侧边对话都读写插件自己的 `chat_messages` 表，发送后由插件进程调用 `model.complete` 能力生成回复。
 
-## 界面
+## 界面与通信
 
-左侧导航包含首页、我的课程、练习与复习、学习计划、资料、我的画像和回到课堂。首页、课程详情、课堂和练习运行器都直接挂载到客户端 ShadowRoot，通过 `context.call(method, params)` 调用插件服务。
+`ui/index.html` 是独立 HTML 入口，加载 `ui/app.js` 与 `ui/styles.css`。界面通过宿主窄 preload 暴露的 `window.syntropyPluginApp.invoke(method, params, { signal })` 调用 manifest `app.api` 中声明的方法。所有界面方法都走插件自己的服务与能力网关，不进入 Composer、任务对话区或任何 Agent 任务。
 
-页面请求会写入 `agent_requests`。首页“开始”、示例课程、课堂“举手提问”、“换个讲法”和“订正”会先持久化请求，再通过任务绑定的 `context.agent.sendMessage()` 直接派发给当前 Agent。消息可以同时携带插件 UI 选择的文件作为原生任务附件。Agent 读取队列、完成写入后将请求标记为完成。
-
-本插件不在进程内直接调用模型。实际备课、讲解、订正和复核由当前插件任务绑定的 Agent 完成，UI 负责收集目标与附件、派发请求并展示持久化结果。
+首页“开始”、示例课程、课堂“举手提问”“换个讲法”“订正”等操作先通过 `teacher.request_create` 持久化到 `agent_requests`，同时把对应提示发进插件自己的对话里由 `teacher.chat_send` 处理。不再存在“交给当前任务 Agent”的派发路径。
 
 ## 数据与版本
 
@@ -30,26 +31,29 @@ AI 教师黑板把 Agent 写出的结构化教学内容变成可播放的板书�
 SYNTROPY_PLUGIN_DATA_DIR/teacher.db
 ```
 
-数据库 schema 为 2。从 0.1.x 打开旧数据库时会自动添加课程、练习、闪卡、画像和请求表，并为既有讲次补上课程关联字段。旧版按 `courseTitle` 与 `unitTitle` 分组的讲次仍会显示在课程列表中。
+数据库 schema 为 3。从 0.1.x/0.2.x 打开旧数据库时会自动添加课程、练习、闪卡、画像、请求表与 `chat_messages` 表，并为既有讲次补上课程关联字段。
 
-插件使用 WAL、外键、busy timeout 和单写者约束。课程、练习、闪卡与课堂数据写入同一个长期保存的数据目录。
+插件使用 WAL、外键、busy timeout 和单写者约束。课程、练习、闪卡、课堂数据与插件对话写入同一个长期保存的数据目录。
 
 ## 目录
 
 ```text
 plugins/ai-teacher-board/
-  agent.md                       # 绑定 Agent 的操作规范与请求处理流程
-  cmd/ai-teacher-board/          # stdio JSONL 服务入口
+  agent.md                       # 可选 Agent 工具调用规范
+  cmd/ai-teacher-board/          # stdio JSONL v2 服务入口
   internal/course/               # 课程蓝图模型
   internal/practice/             # 练习集与公开题面
   internal/flashcard/            # 闪卡与间隔复习调度
-  internal/workbench/            # 学员画像与 Agent 请求
+  internal/workbench/            # 学员画像、Agent 请求与对话模型
   internal/lesson/               # 讲次、板书与评分
   internal/mastery/              # 概念掌握度更新
-  internal/service/              # teacher.* 方法
+  internal/service/              # teacher.* 方法与插件自有聊天处理
   internal/storage/sqlite/       # SQLite 持久化与迁移
-  ui/                            # ShadowRoot 客户区、模板与样式
-  syntropy.plugin.yaml           # V2 清单和 Agent 工具声明
+  ui/index.html                  # 独立 HTML 应用入口
+  ui/app.js                      # 页面状态、插件自有对话与能力调用
+  ui/template.js                 # 页面模板
+  ui/styles.css                  # 页面样式
+  syntropy.plugin.yaml           # V2 清单、app.api 与 Agent 工具声明
 ```
 
 ## 本地验证
@@ -59,10 +63,7 @@ plugins/ai-teacher-board/
 ```powershell
 node --check ui/template.js
 node --check ui/app.js
-node --check ui/client.js
 
-$env:GOTMPDIR = (Resolve-Path .tmp\go-build).Path
-$env:GOCACHE = (Resolve-Path .tmp\go-cache).Path
 gofmt -l .
 go vet ./...
 go test ./...
@@ -78,13 +79,14 @@ node tools/plugins.mjs build
 构建产物位于：
 
 ```text
-dist/ai-teacher-board-0.2.3.syp
+dist/ai-teacher-board-0.3.0.syp
 ```
 
-## Agent 方法
+## 方法
 
 | 方法 | 用途 |
 | --- | --- |
+| `teacher.chat_list` / `chat_send` / `chat_clear` | 插件自有对话历史、发送与清空 |
 | `teacher.status` | 数据库 schema、讲次、课堂、待复核和错题统计 |
 | `teacher.sample_create` | 创建内置勾股定理示例讲次 |
 | `teacher.course_create` / `course_update` / `course_get` / `course_list` | 课程蓝图与进度 |
@@ -101,15 +103,10 @@ dist/ai-teacher-board-0.2.3.syp
 | `teacher.request_create` / `request_list` / `request_update` | UI 学习请求队列 |
 | `teacher.library_list` | 课程材料与讲次来源 |
 
-## 请求示例
-
-创建课程、讲次、练习、闪卡和请求的完整字段见 [agent.md](agent.md)。所有批量写入支持 `idempotencyKey`，重复调用会返回同一份持久化结果。
-
-练习题面和讲次课堂视图不会向客户端返回私有答案或解析。老师 Agent 通过授权方法读取完整内容并在复核时提供反馈。
-
 ## 当前边界
 
-- 插件不内置模型、教材解析器或联网检索器。备课与复核依赖绑定 Agent，联网资料取决于该 Agent 可用的连接与工具。
+- `teacher.chat_send` 使用 Master 的 `model.complete` 能力。模型不可用时返回 `ok:false` 与错误原因，不会把消息写进宿主任务。
+- 备课与复核既可由插件对话页触发模型，也可由具备授权工具的 Agent 通过 `agent.tools` 调用。
 - 本地语音朗读使用系统 `SpeechSynthesis`。环境不支持语音时仍可播放板书并阅读字幕。
 - 首页附件读取上限为 250 KB 的单文件，文本内容最多保留 200 KB。二进制文件只保存名称、类型和大小，不做 OCR。
 - 当前没有课程删除、答案历史覆写或内置示例课程导入接口。新增内容通过追加和方法化写入保留既有学习证据。
