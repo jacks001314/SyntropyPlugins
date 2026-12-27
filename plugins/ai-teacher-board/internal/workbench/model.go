@@ -28,6 +28,15 @@ func (p *Profile) Normalize() {
 	p.Notes = clean(p.Notes, 8000)
 }
 
+// ChatMessage is one persisted turn of the plugin-owned teacher conversation.
+// It never flows through task or desktop conversation storage.
+type ChatMessage struct {
+	ID        string    `json:"id"`
+	Role      string    `json:"role"`
+	Content   string    `json:"content"`
+	CreatedAt time.Time `json:"createdAt"`
+}
+
 type Request struct {
 	ID        string         `json:"id"`
 	Kind      string         `json:"kind"`

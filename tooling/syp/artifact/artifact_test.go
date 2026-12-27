@@ -22,12 +22,15 @@ services:
     health: {method: plugin.health}
     placement: {mode: singleton}
 agent: {instructions: agent.md}
+views:
+  - {id: workbench, kind: app, entry: ui/index.html}
 `
 
 func TestPackIsDeterministicAndVerifiable(t *testing.T) {
 	root := t.TempDir()
 	write(t, filepath.Join(root, ManifestName), fixtureManifest)
 	write(t, filepath.Join(root, AgentInstructionsName), "# Plugin agent\n")
+	write(t, filepath.Join(root, "ui", "index.html"), "<!doctype html><html><body></body></html>")
 	write(t, filepath.Join(root, "bin", "windows-amd64", "example.exe"), "binary")
 	one := filepath.Join(t.TempDir(), "one.syp")
 	two := filepath.Join(t.TempDir(), "two.syp")
@@ -82,6 +85,7 @@ func TestExtractVerifiedArchive(t *testing.T) {
 	root := t.TempDir()
 	write(t, filepath.Join(root, ManifestName), fixtureManifest)
 	write(t, filepath.Join(root, AgentInstructionsName), "# Plugin agent\n")
+	write(t, filepath.Join(root, "ui", "index.html"), "<!doctype html><html><body></body></html>")
 	write(t, filepath.Join(root, "bin", "windows-amd64", "example.exe"), "binary")
 	archive := filepath.Join(t.TempDir(), "plugin.syp")
 	packed, err := PackDirectory(root, archive)
@@ -107,9 +111,10 @@ func TestExtractVerifiedArchive(t *testing.T) {
 
 func TestVerifyRequiresDeclaredViewEntry(t *testing.T) {
 	root := t.TempDir()
-	manifest := fixtureManifest + "views:\n  - {id: workbench, kind: app, entry: ui/client.js}\n"
+	manifest := strings.Replace(fixtureManifest, "ui/index.html", "ui/missing.html", 1)
 	write(t, filepath.Join(root, ManifestName), manifest)
 	write(t, filepath.Join(root, AgentInstructionsName), "# Plugin agent\n")
+	write(t, filepath.Join(root, "ui", "index.html"), "<!doctype html><html><body></body></html>")
 	write(t, filepath.Join(root, "bin", "windows-amd64", "example.exe"), "binary")
 	if _, err := PackDirectory(root, filepath.Join(t.TempDir(), "plugin.syp")); err == nil {
 		t.Fatal("expected missing declared UI entry rejection")
@@ -121,6 +126,7 @@ func TestVerifyReadsDeclaredIcon(t *testing.T) {
 	manifest := strings.Replace(fixtureManifest, "agent: {instructions: agent.md}", "icon: assets/icon.svg\nagent: {instructions: agent.md}", 1)
 	write(t, filepath.Join(root, ManifestName), manifest)
 	write(t, filepath.Join(root, AgentInstructionsName), "# Plugin agent\n")
+	write(t, filepath.Join(root, "ui", "index.html"), "<!doctype html><html><body></body></html>")
 	write(t, filepath.Join(root, "bin", "windows-amd64", "example.exe"), "binary")
 	icon := `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="8"/></svg>`
 	write(t, filepath.Join(root, "assets", "icon.svg"), icon)
@@ -168,6 +174,7 @@ func TestVerifyRejectsInvalidDeclaredIcon(t *testing.T) {
 			root := t.TempDir()
 			write(t, filepath.Join(root, ManifestName), test.manifest)
 			write(t, filepath.Join(root, AgentInstructionsName), "# Plugin agent\n")
+			write(t, filepath.Join(root, "ui", "index.html"), "<!doctype html><html><body></body></html>")
 			write(t, filepath.Join(root, "bin", "windows-amd64", "example.exe"), "binary")
 			if test.name != "" {
 				if err := os.MkdirAll(filepath.Dir(filepath.Join(root, test.name)), 0o755); err != nil {

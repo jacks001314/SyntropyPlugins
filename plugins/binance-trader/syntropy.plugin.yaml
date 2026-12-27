@@ -1,6 +1,6 @@
 schemaVersion: syntropy.plugin/v2
 id: syntropy.binance-trader
-version: 0.1.2
+version: 0.2.0
 publisher: syntropy
 displayName: Binance autonomous trader
 icon: icon.svg
@@ -49,10 +49,28 @@ agent:
     - name: binance-kill-switch-reset
       method: binance.kill_switch_reset
       description: Reset the persisted kill switch with explicit operator confirmation.
+app:
+  api:
+    - method: binance.status
+      description: Read environment, database and trading safety state.
+    - method: binance.ticker_price
+      description: Read the current public Spot price for one symbol.
+    - method: binance.backtest_start
+      description: Start a deterministic asynchronous price-series backtest.
+    - method: binance.job_get
+      description: Read one plugin-owned asynchronous job resource.
+    - method: binance.submit_order
+      description: Submit one risk-checked idempotent MARKET order when Testnet trading is authorized.
+    - method: binance.reconcile_order
+      description: Reconcile an UNKNOWN order by client order ID without resubmission.
+    - method: binance.kill_switch
+      description: Persistently stop new trading operations.
+    - method: binance.kill_switch_reset
+      description: Reset the persisted kill switch with explicit operator confirmation.
 views:
   - id: workbench
     kind: app
-    entry: ui/client.js
+    entry: ui/index.html
 permissions:
   required:
     - plugin.data.write

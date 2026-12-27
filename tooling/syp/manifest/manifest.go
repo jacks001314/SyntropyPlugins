@@ -31,6 +31,7 @@ type Manifest struct {
 	Artifacts     map[string]Artifact `yaml:"artifacts" json:"artifacts"`
 	Services      []Service           `yaml:"services" json:"services"`
 	Agent         Agent               `yaml:"agent,omitempty" json:"agent,omitempty"`
+	App           App                 `yaml:"app,omitempty" json:"app,omitempty"`
 	Views         []View              `yaml:"views,omitempty" json:"views,omitempty"`
 	Permissions   Permissions         `yaml:"permissions,omitempty" json:"permissions,omitempty"`
 	Secrets       []Secret            `yaml:"secrets,omitempty" json:"secrets,omitempty"`
@@ -79,6 +80,14 @@ type Agent struct {
 	Instructions string `yaml:"instructions" json:"instructions"`
 	Tools        []Tool `yaml:"tools,omitempty" json:"tools,omitempty"`
 }
+
+// App declares the API surface the interactive plugin UI may invoke. App
+// methods are exposed to the user principal only; Agents cannot reach them
+// unless the same method is also listed under Agent.Tools.
+type App struct {
+	API []Tool `yaml:"api,omitempty" json:"api,omitempty"`
+}
+
 type Tool struct {
 	Name        string `yaml:"name" json:"name"`
 	Method      string `yaml:"method" json:"method"`
@@ -175,21 +184,34 @@ func (m Manifest) Validate() error {
 		}
 		seenTools[tool.Name] = struct{}{}
 	}
+	seenAppMethods := map[string]struct{}{}
+	for _, api := range m.App.API {
+		if !methodPattern.MatchString(api.Method) || strings.HasPrefix(api.Method, "plugin.") {
+			problems = append(problems, fmt.Sprintf("app api method %q is invalid", api.Method))
+		}
+		if api.Name != "" && !idPattern.MatchString(api.Name) {
+			problems = append(problems, fmt.Sprintf("app api name %q is invalid", api.Name))
+		}
+		if _, exists := seenAppMethods[api.Method]; exists {
+			problems = append(problems, fmt.Sprintf("app api method %q is duplicated", api.Method))
+		}
+		seenAppMethods[api.Method] = struct{}{}
+	}
+	if len(m.Views) == 0 {
+		problems = append(problems, "at least one app view is required")
+	}
 	seenViews := map[string]struct{}{}
 	for _, view := range m.Views {
 		if !idPattern.MatchString(view.ID) {
 			problems = append(problems, fmt.Sprintf("view id %q is invalid", view.ID))
 		}
-		if view.Kind != "app" && view.Kind != "panel" && view.Kind != "widget" {
-			problems = append(problems, fmt.Sprintf("view %q kind is unsupported", view.ID))
+		if view.Kind != "app" {
+			problems = append(problems, fmt.Sprintf("view %q kind must be app", view.ID))
 		}
 		if err := validateRelativePath(view.Entry); err != nil {
 			problems = append(problems, fmt.Sprintf("view %q entry: %v", view.ID, err))
-		} else if !strings.HasSuffix(view.Entry, ".js") && !strings.HasSuffix(view.Entry, ".mjs") {
-			problems = append(problems, fmt.Sprintf("view %q entry must be a .js or .mjs client module", view.ID))
-		}
-		if view.Kind == "widget" && strings.TrimSpace(view.Slot) == "" {
-			problems = append(problems, fmt.Sprintf("widget view %q slot is required", view.ID))
+		} else if !strings.HasSuffix(strings.ToLower(view.Entry), ".html") {
+			problems = append(problems, fmt.Sprintf("view %q entry must be an HTML document", view.ID))
 		}
 		if _, exists := seenViews[view.ID]; exists {
 			problems = append(problems, fmt.Sprintf("view id %q is duplicated", view.ID))

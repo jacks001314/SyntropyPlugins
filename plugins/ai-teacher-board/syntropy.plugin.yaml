@@ -1,6 +1,6 @@
 schemaVersion: syntropy.plugin/v2
 id: syntropy.ai-teacher-board
-version: 0.2.3
+version: 0.3.0
 publisher: syntropy
 displayName: AI 教师黑板
 icon: icon.svg
@@ -136,14 +136,77 @@ agent:
     - name: teacher-library-list
       method: teacher.library_list
       description: List course materials and lesson sources referenced by the learning library.
+app:
+  api:
+    - method: teacher.status
+      description: Read plugin health, database schema and learner totals.
+    - method: teacher.dashboard
+      description: Read the home dashboard, continue-learning courses, agenda, pending requests and learner state.
+    - method: teacher.sample_create
+      description: Create the built-in geometry lesson.
+    - method: teacher.lesson_list
+      description: List durable lessons with study state.
+    - method: teacher.lesson_get
+      description: Read one lesson including answer keys.
+    - method: teacher.lesson_export
+      description: Export a lesson as Markdown.
+    - method: teacher.course_list
+      description: List stored courses.
+    - method: teacher.course_get
+      description: Read one course blueprint with classroom progress.
+    - method: teacher.session_start
+      description: Start or resume a classroom session.
+    - method: teacher.session_current
+      description: Read the latest active classroom session.
+    - method: teacher.session_get
+      description: Read one resumable session.
+    - method: teacher.session_advance
+      description: Move one step with concurrency and check gating.
+    - method: teacher.session_seek
+      description: Rewind a classroom session.
+    - method: teacher.session_answer
+      description: Submit an idempotent check answer.
+    - method: teacher.practice_list
+      description: List practice sets.
+    - method: teacher.mastery_list
+      description: Read concept mastery and the recommended next learning action.
+    - method: teacher.mistakes_list
+      description: Read the durable mistake book.
+    - method: teacher.answer_review
+      description: Resolve a short-answer or worked classroom response awaiting teacher review.
+    - method: teacher.practice_start
+      description: Load one practice set with questions.
+    - method: teacher.practice_answer
+      description: Submit a practice answer.
+    - method: teacher.flashcard_list
+      description: List spaced-repetition flashcards.
+    - method: teacher.flashcard_review
+      description: Schedule a flashcard after review.
+    - method: teacher.plan_get
+      description: Read the seven-day learning plan.
+    - method: teacher.library_list
+      description: List course materials and sources.
+    - method: teacher.profile_update
+      description: Update the learner profile.
+    - method: teacher.request_create
+      description: Queue a learner learning request from the app UI.
+    - method: teacher.request_list
+      description: Read queued learning requests.
+    - method: teacher.chat_list
+      description: Read plugin-owned teacher conversation history.
+    - method: teacher.chat_send
+      description: Send one learner message and receive the teacher reply.
+    - method: teacher.chat_clear
+      description: Clear plugin-owned teacher conversation history.
 views:
   - id: workbench
     kind: app
-    entry: ui/client.js
+    entry: ui/index.html
 permissions:
   required:
     - plugin.data.write
+    - model.complete
 data:
   mode: node-local
   singleWriter: true
-  schemaVersion: 2
+  schemaVersion: 3

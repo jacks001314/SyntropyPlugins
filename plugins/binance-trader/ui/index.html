@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Binance Trader</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <header class="hero">
+        <div>
+          <p class="eyebrow">SYNTROPY PLUGIN APP · SPOT TESTNET</p>
+          <h1>Binance Trader</h1>
+          <p class="muted">Isolated Spot Testnet workbench. Every action goes through this plugin's own capability bridge.</p>
+        </div>
+        <button id="refresh" type="button">Refresh status</button>
+      </header>
+
+      <section class="grid metrics" aria-label="Trading safety state">
+        <article class="card"><span class="label">Environment</span><strong id="environment" class="metric">Loading…</strong></article>
+        <article class="card"><span class="label">Trading</span><strong id="trading" class="metric warn">Unknown</strong></article>
+        <article class="card"><span class="label">Database schema</span><strong id="schema" class="metric">-</strong></article>
+        <article class="card"><span class="label">Kill switch</span><strong id="kill-state" class="metric warn">Unknown</strong></article>
+      </section>
+
+      <p class="banner" role="status">Safety-first: Testnet only unless an explicit base URL is configured, risk checks run before every order, and ambiguous outcomes must be reconciled by client order ID.</p>
+
+      <section class="grid">
+        <article class="card stack">
+          <h2>Market price</h2>
+          <p class="muted">Public Spot quote. No credentials required for this endpoint.</p>
+          <label>Symbol<input id="ticker-symbol" value="BTCUSDT" maxlength="20" autocomplete="off"></label>
+          <div class="actions"><button type="button" data-method="binance.ticker_price" data-form="ticker">Read price</button></div>
+        </article>
+
+        <article class="card stack">
+          <h2>Deterministic backtest</h2>
+          <p class="muted">Runs entirely inside the plugin process and returns a plugin-owned job resource.</p>
+          <label>Symbol<input id="backtest-symbol" value="BTCUSDT" maxlength="20" autocomplete="off"></label>
+          <label>Prices<input id="prices" value="100,105,110" inputmode="decimal"></label>
+          <div class="actions"><button type="button" data-method="binance.backtest_start" data-form="backtest">Start backtest job</button></div>
+        </article>
+
+        <article class="card stack">
+          <h2>Testnet MARKET order</h2>
+          <p class="muted">Only available when Testnet credentials and a fresh signed User Data Stream lease are present.</p>
+          <label>Idempotency key<input id="order-key" placeholder="strategy-run-001" autocomplete="off"></label>
+          <label>Symbol<input id="order-symbol" value="BTCUSDT" maxlength="20" autocomplete="off"></label>
+          <label>Side<select id="side"><option value="BUY">BUY</option><option value="SELL">SELL</option></select></label>
+          <label>Notional USD<input id="notional" type="number" min="0.01" step="0.01" value="10"></label>
+          <div class="actions"><button type="button" data-method="binance.submit_order" data-form="order">Submit under grant</button></div>
+        </article>
+
+        <article class="card stack">
+          <h2>Order recovery</h2>
+          <p class="muted">Reconcile an UNKNOWN order by its original idempotency key. Never resubmit it.</p>
+          <label>Idempotency key<input id="reconcile-idempotency" placeholder="strategy-run-001" autocomplete="off"></label>
+          <div class="actions"><button type="button" data-method="binance.reconcile_order" data-form="reconcile">Reconcile order</button></div>
+        </article>
+
+        <article class="card stack">
+          <h2>Safety controls</h2>
+          <p class="muted">Kill trading persists immediately. Reset requires explicit operator confirmation.</p>
+          <label>Kill reason<input id="kill-reason" value="operator" maxlength="120"></label>
+          <div class="actions">
+            <button type="button" class="danger" data-method="binance.kill_switch" data-form="kill">Kill trading</button>
+            <button type="button" data-method="binance.kill_switch_reset" data-form="reset">Confirmed reset</button>
+          </div>
+        </article>
+      </section>
+
+      <section class="card stack">
+        <div class="panel-head">
+          <h2>Result</h2>
+          <button type="button" id="clear-output">Clear</button>
+        </div>
+        <pre id="output" class="output" aria-live="polite">Waiting for plugin bridge…</pre>
+      </section>
+    </main>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

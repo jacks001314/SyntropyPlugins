@@ -8,10 +8,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"sync"
+	"sync/atomic"
 )
 
-const ProtocolVersion = 1
+const ProtocolVersion = 2
+
+// Capabilities advertised in the ready frame. Node requires multiplex, stream
+// and cancel; host lets the plugin call Master-authorized host capabilities.
+var Capabilities = []string{"multiplex", "stream", "cancel", "host"}
 
 type Metadata struct {
 	PluginID   string `json:"pluginId"`
@@ -34,19 +40,105 @@ type Response struct {
 	Error  string `json:"error,omitempty"`
 }
 
+// Event is one incremental frame emitted while a request is still running.
+type Event struct {
+	Event string
+	Seq   uint64
+	Data  any
+	Done  bool
+}
+
+// HostRequest is one plugin-initiated host capability call. Capability and
+// Method are authorized by the Node and Master, never by the plugin itself.
+type HostRequest struct {
+	Capability string
+	Method     string
+	Params     any
+}
+
+// HostEvent is one incremental frame emitted by a host capability call.
+type HostEvent struct {
+	Event string
+	Seq   uint64
+	Data  json.RawMessage
+	Done  bool
+}
+
 type Handler func(context.Context, json.RawMessage) (any, error)
+
+type hostCaller func(context.Context, HostRequest, func(HostEvent)) (json.RawMessage, error)
+
+type hostCallerKey struct{}
+type requestIDKey struct{}
+
+// withHost attaches the connection-bound host caller to a request context.
+func withHost(ctx context.Context, caller hostCaller) context.Context {
+	return context.WithValue(ctx, hostCallerKey{}, caller)
+}
+
+// withRequestID records the active app request id. Host requests carry it so
+// the Node can bind them to the caller principal of that app call.
+func withRequestID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, requestIDKey{}, id)
+}
+
+func requestIDFromContext(ctx context.Context) string {
+	id, _ := ctx.Value(requestIDKey{}).(string)
+	return id
+}
+
+type wireFrame struct {
+	ProtocolVersion int             `json:"protocolVersion,omitempty"`
+	Type            string          `json:"type"`
+	ID              string          `json:"id,omitempty"`
+	RequestID       string          `json:"requestId,omitempty"`
+	Method          string          `json:"method,omitempty"`
+	Params          json.RawMessage `json:"params,omitempty"`
+	OK              *bool           `json:"ok,omitempty"`
+	Result          json.RawMessage `json:"result,omitempty"`
+	Error           string          `json:"error,omitempty"`
+	Event           string          `json:"event,omitempty"`
+	Seq             uint64          `json:"seq,omitempty"`
+	Data            json.RawMessage `json:"data,omitempty"`
+	Done            bool            `json:"done,omitempty"`
+	Capability      string          `json:"capability,omitempty"`
+}
+
+type pendingHost struct {
+	emit func(HostEvent)
+	done chan hostResponse
+}
+
+type hostResponse struct {
+	result json.RawMessage
+	err    error
+}
 
 type Server struct {
 	metadata Metadata
 	handlers map[string]Handler
 	mu       sync.RWMutex
+
+	writeMu sync.Mutex
+	encoder *json.Encoder
+
+	activeMu sync.Mutex
+	active   map[string]context.CancelFunc
+	hostsMu  sync.Mutex
+	hosts    map[string]*pendingHost
+	nextHost atomic.Uint64
 }
 
 func New(metadata Metadata) (*Server, error) {
 	if metadata.PluginID == "" || metadata.Version == "" || metadata.InstanceID == "" {
 		return nil, errors.New("plugin id, version and instance id are required")
 	}
-	server := &Server{metadata: metadata, handlers: map[string]Handler{}}
+	server := &Server{
+		metadata: metadata,
+		handlers: map[string]Handler{},
+		active:   map[string]context.CancelFunc{},
+		hosts:    map[string]*pendingHost{},
+	}
 	server.Handle("plugin.health", func(context.Context, json.RawMessage) (any, error) {
 		return map[string]any{"status": "healthy", "pluginId": metadata.PluginID, "version": metadata.Version, "instanceId": metadata.InstanceID}, nil
 	})
@@ -65,54 +157,253 @@ func (s *Server) Handle(method string, handler Handler) {
 	s.handlers[method] = handler
 }
 
+// Emit writes one incremental event for the request identified by ctx. Handlers
+// use it for streaming methods such as model output deltas.
+func Emit(ctx context.Context, event string, seq uint64, data any, done bool) error {
+	server, _ := ctx.Value(serverKey).(*Server)
+	id := requestIDFromContext(ctx)
+	if server == nil || id == "" {
+		return errors.New("runtime: event emitted outside a request")
+	}
+	raw, err := encodeOptional(data)
+	if err != nil {
+		return err
+	}
+	return server.write(wireFrame{
+		ProtocolVersion: ProtocolVersion,
+		Type:            "event",
+		ID:              id,
+		Event:           event,
+		Seq:             seq,
+		Data:            raw,
+		Done:            done,
+	})
+}
+
+type serverCtxKey struct{}
+
+var serverKey serverCtxKey
+
+// CallHost invokes an authorized host capability from inside a request. The
+// host may emit events through onEvent before returning its final result.
+func CallHost(ctx context.Context, request HostRequest, onEvent func(HostEvent)) (json.RawMessage, error) {
+	caller, _ := ctx.Value(hostCallerKey{}).(hostCaller)
+	if caller == nil {
+		return nil, errors.New("runtime: host capabilities are unavailable")
+	}
+	return caller(ctx, request, onEvent)
+}
+
 func (s *Server) Serve(ctx context.Context, input io.Reader, output io.Writer) error {
-	encoder := json.NewEncoder(output)
-	ready := map[string]any{"type": "ready", "protocolVersion": ProtocolVersion, "pluginId": s.metadata.PluginID, "version": s.metadata.Version, "instanceId": s.metadata.InstanceID}
-	if err := encoder.Encode(ready); err != nil {
+	s.writeMu.Lock()
+	s.encoder = json.NewEncoder(output)
+	s.writeMu.Unlock()
+	// The ready frame is written explicitly so it stays byte-compatible with
+	// the Node parser (flat fields, not nested).
+	if err := s.write(map[string]any{
+		"type":            "ready",
+		"protocolVersion": ProtocolVersion,
+		"pluginId":        s.metadata.PluginID,
+		"version":         s.metadata.Version,
+		"instanceId":      s.metadata.InstanceID,
+		"capabilities":    Capabilities,
+	}); err != nil {
 		return fmt.Errorf("write ready frame: %w", err)
 	}
+	readCtx, stop := context.WithCancel(ctx)
+	defer stop()
+
+	var wg sync.WaitGroup
+	shutdown := make(chan struct{}, 1)
 	scanner := bufio.NewScanner(input)
-	scanner.Buffer(make([]byte, 64*1024), 1<<20)
+	scanner.Buffer(make([]byte, 64*1024), 4<<20)
 	for scanner.Scan() {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
+		var frame wireFrame
+		if err := json.Unmarshal(scanner.Bytes(), &frame); err != nil {
+			return fmt.Errorf("decode frame: %w", err)
+		}
+		switch frame.Type {
+		case "request":
+			if frame.ID == "" || frame.Method == "" {
+				_ = s.write(wireFrame{ProtocolVersion: ProtocolVersion, Type: "response", ID: frame.ID, OK: boolPtr(false), Error: "request id and method are required"})
+				continue
+			}
+			if frame.Method == "plugin.shutdown" {
+				_ = s.write(wireFrame{ProtocolVersion: ProtocolVersion, Type: "response", ID: frame.ID, OK: boolPtr(true), Result: json.RawMessage(`{"stopped":true}`)})
+				stop()
+				select {
+				case shutdown <- struct{}{}:
+				default:
+				}
+				// Give in-flight handlers a moment to observe cancellation.
+				wg.Wait()
+				return nil
+			}
+			reqCtx, cancel := context.WithCancel(readCtx)
+			reqCtx = withServer(reqCtx, s)
+			reqCtx = withHost(reqCtx, s.callHost)
+			reqCtx = withRequestID(reqCtx, frame.ID)
+			s.activeMu.Lock()
+			if _, duplicate := s.active[frame.ID]; duplicate {
+				s.activeMu.Unlock()
+				cancel()
+				_ = s.write(wireFrame{ProtocolVersion: ProtocolVersion, Type: "response", ID: frame.ID, OK: boolPtr(false), Error: "duplicate request id"})
+				continue
+			}
+			s.active[frame.ID] = cancel
+			s.activeMu.Unlock()
+			wg.Add(1)
+			go func(id, method string, params json.RawMessage) {
+				defer wg.Done()
+				defer func() {
+					s.activeMu.Lock()
+					delete(s.active, id)
+					s.activeMu.Unlock()
+					cancel()
+				}()
+				s.dispatch(reqCtx, id, method, params)
+			}(frame.ID, frame.Method, frame.Params)
+		case "cancel":
+			s.activeMu.Lock()
+			cancel := s.active[frame.ID]
+			s.activeMu.Unlock()
+			if cancel != nil {
+				cancel()
+			}
+		case "host_response":
+			s.resolveHost(frame)
+		case "host_event":
+			s.emitHost(frame)
 		default:
-		}
-		var request Request
-		if err := json.Unmarshal(scanner.Bytes(), &request); err != nil {
-			return fmt.Errorf("decode request: %w", err)
-		}
-		if request.Type != "request" || request.ID == "" || request.Method == "" {
-			return errors.New("invalid request envelope")
-		}
-		if request.Method == "plugin.shutdown" {
-			if err := encoder.Encode(Response{Type: "response", ID: request.ID, OK: true, Result: map[string]any{"stopped": true}}); err != nil {
-				return err
-			}
-			return nil
-		}
-		s.mu.RLock()
-		handler := s.handlers[request.Method]
-		s.mu.RUnlock()
-		if handler == nil {
-			if err := encoder.Encode(Response{Type: "response", ID: request.ID, OK: false, Error: "method not found"}); err != nil {
-				return err
-			}
-			continue
-		}
-		result, err := handler(ctx, request.Params)
-		response := Response{Type: "response", ID: request.ID, OK: err == nil, Result: result}
-		if err != nil {
-			response.Result = nil
-			response.Error = err.Error()
-		}
-		if err := encoder.Encode(response); err != nil {
-			return fmt.Errorf("write response: %w", err)
+			log.Printf("runtime: ignoring unsupported frame type %q", frame.Type)
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("read request: %w", err)
+		return fmt.Errorf("read frame: %w", err)
 	}
+	stop()
+	wg.Wait()
 	return nil
+}
+
+func withServer(ctx context.Context, server *Server) context.Context {
+	return context.WithValue(ctx, serverKey, server)
+}
+
+func (s *Server) dispatch(ctx context.Context, id, method string, params json.RawMessage) {
+	s.mu.RLock()
+	handler := s.handlers[method]
+	s.mu.RUnlock()
+	if handler == nil {
+		_ = s.write(wireFrame{ProtocolVersion: ProtocolVersion, Type: "response", ID: id, OK: boolPtr(false), Error: "method not found"})
+		return
+	}
+	result, err := handler(ctx, params)
+	reply := wireFrame{ProtocolVersion: ProtocolVersion, Type: "response", ID: id, OK: boolPtr(err == nil)}
+	if err != nil {
+		reply.Error = err.Error()
+	} else {
+		raw, encodeErr := encodeOptional(result)
+		if encodeErr != nil {
+			reply.OK = boolPtr(false)
+			reply.Error = "encode response: " + encodeErr.Error()
+		} else {
+			reply.Result = raw
+		}
+	}
+	_ = s.write(reply)
+}
+
+func (s *Server) callHost(ctx context.Context, request HostRequest, onEvent func(HostEvent)) (json.RawMessage, error) {
+	if request.Capability == "" || request.Method == "" {
+		return nil, errors.New("runtime: host capability and method are required")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	params, err := encodeOptional(request.Params)
+	if err != nil {
+		return nil, err
+	}
+	hostID := fmt.Sprintf("host-%d", s.nextHost.Add(1))
+	pending := &pendingHost{emit: onEvent, done: make(chan hostResponse, 1)}
+	s.hostsMu.Lock()
+	s.hosts[hostID] = pending
+	s.hostsMu.Unlock()
+	defer func() {
+		s.hostsMu.Lock()
+		delete(s.hosts, hostID)
+		s.hostsMu.Unlock()
+	}()
+	if err := s.write(wireFrame{
+		ProtocolVersion: ProtocolVersion,
+		Type:            "host_request",
+		ID:              hostID,
+		RequestID:       requestIDFromContext(ctx),
+		Capability:      request.Capability,
+		Method:          request.Method,
+		Params:          params,
+	}); err != nil {
+		return nil, err
+	}
+	select {
+	case <-ctx.Done():
+		_ = s.write(wireFrame{ProtocolVersion: ProtocolVersion, Type: "cancel", ID: hostID})
+		return nil, ctx.Err()
+	case response := <-pending.done:
+		return response.result, response.err
+	}
+}
+
+func (s *Server) resolveHost(frame wireFrame) {
+	s.hostsMu.Lock()
+	pending := s.hosts[frame.ID]
+	s.hostsMu.Unlock()
+	if pending == nil {
+		return
+	}
+	if frame.OK == nil || !*frame.OK {
+		message := frame.Error
+		if message == "" {
+			message = "host capability failed"
+		}
+		pending.done <- hostResponse{err: errors.New(message)}
+		return
+	}
+	pending.done <- hostResponse{result: append(json.RawMessage(nil), frame.Result...)}
+}
+
+func (s *Server) emitHost(frame wireFrame) {
+	s.hostsMu.Lock()
+	pending := s.hosts[frame.ID]
+	s.hostsMu.Unlock()
+	if pending == nil || pending.emit == nil {
+		return
+	}
+	pending.emit(HostEvent{Event: frame.Event, Seq: frame.Seq, Data: append(json.RawMessage(nil), frame.Data...), Done: frame.Done})
+}
+
+func (s *Server) write(frame any) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if s.encoder == nil {
+		return errors.New("runtime: server is not serving")
+	}
+	return s.encoder.Encode(frame)
+}
+
+func boolPtr(value bool) *bool { return &value }
+
+func encodeOptional(value any) (json.RawMessage, error) {
+	if value == nil {
+		return nil, nil
+	}
+	if raw, ok := value.(json.RawMessage); ok {
+		return append(json.RawMessage(nil), raw...), nil
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	return raw, nil
 }

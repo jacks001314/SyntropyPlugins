@@ -1,10 +1,12 @@
 import { template } from './template.js'
-import { deliverAgentRequest } from './agent-handoff.js'
 
-export function mount(context) {
-  const { root, call: hostCall, agent, signal } = context
-  const $ = (selector) => root.querySelector(selector)
-  const $all = (selector) => root.querySelectorAll(selector)
+const root = document.getElementById('app-root')
+const abort = new AbortController()
+const signal = abort.signal
+window.addEventListener('pagehide', () => abort.abort(), { once: true })
+
+const $ = (selector) => root.querySelector(selector)
+const $all = (selector) => root.querySelectorAll(selector)
 
   const state = {
     view: 'home',
@@ -40,6 +42,10 @@ export function mount(context) {
     practiceFeedback: '',
     cardIndex: 0,
     cardRevealed: false,
+    chatMessages: [],
+    chatBusy: false,
+    chatDraft: '',
+    sideChatDraft: '',
     refreshToken: 0,
   }
   let playbackTimer = null
@@ -51,27 +57,19 @@ export function mount(context) {
     return `${prefix}-${random}`
   }
 
-  function call(method, params = {}) {
-    if (signal.aborted) return Promise.reject(new DOMException('插件界面已关闭', 'AbortError'))
-    return new Promise((resolve, reject) => {
-      let settled = false
-      const abort = () => {
-        if (settled) return
-        settled = true
-        reject(new DOMException('插件界面已关闭', 'AbortError'))
-      }
-      signal.addEventListener('abort', abort, { once: true })
-      hostCall(method, params).then((value) => {
-        if (settled) return
-        settled = true
-        signal.removeEventListener('abort', abort)
-        resolve(value)
-      }, (error) => {
-        if (settled) return
-        settled = true
-        signal.removeEventListener('abort', abort)
-        reject(error)
-      })
+  function hostBridge() {
+    const bridge = globalThis.syntropyPluginApp
+    if (!bridge || typeof bridge.invoke !== 'function') {
+      throw new Error('当前环境不支持插件应用桥接，请在 Syntropy 桌面端打开。')
+    }
+    return bridge
+  }
+
+  async function call(method, params = {}, options = {}) {
+    if (signal.aborted) throw new DOMException('插件界面已关闭', 'AbortError')
+    return await hostBridge().invoke(method, params, {
+      signal,
+      ...(options.onEvent ? { onEvent: options.onEvent } : {}),
     })
   }
 
@@ -182,6 +180,7 @@ export function mount(context) {
     if (view === 'library') renderLibrary()
     if (view === 'profile') renderProfile()
     if (view === 'classroom') renderBoard()
+    if (view === 'chat') renderChat()
     updateTopbar()
     $('.content')?.scrollTo?.({ top: 0, behavior: 'smooth' })
     globalThis.scrollTo?.({ top: 0, behavior: 'smooth' })
@@ -197,6 +196,7 @@ export function mount(context) {
       library: ['参考来源', '资料'],
       profile: ['因材施教', '我的画像'],
       classroom: ['正在上课', state.session?.lesson?.title || '课堂'],
+      chat: ['插件自有对话', '和老师聊聊'],
     }
     const [eyebrow, title] = labels[state.view] || labels.home
     $('#top-eyebrow').textContent = eyebrow
@@ -213,6 +213,7 @@ export function mount(context) {
       call('teacher.library_list'),
       call('teacher.plan_get', { days: 14 }),
       call('teacher.session_current'),
+      call('teacher.chat_list', { limit: 100 }),
     ])
     if (signal.aborted || token !== state.refreshToken) return
     const failures = []
@@ -232,6 +233,7 @@ export function mount(context) {
       if (index === 3) state.library = result.value.materials || []
       if (index === 4) state.plan = Array.isArray(result.value) ? result.value : (result.value.days || [])
       if (index === 5) state.session = result.value.session || null
+      if (index === 6) state.chatMessages = result.value.messages || []
     })
     if (state.course) {
       const updatedCourse = state.courses.find((course) => course.id === state.course.id)
@@ -252,6 +254,7 @@ export function mount(context) {
     renderProfile()
     renderStatus()
     renderBoard()
+    renderChat()
     updateTopbar()
   }
 
@@ -402,42 +405,139 @@ export function mount(context) {
     }
   }
 
-  async function deliverRequest(request, files = []) {
-    const result = await deliverAgentRequest({
-      agent,
-      files,
-      request,
-      onDelivered: () => {
-        state.dispatchedRequests.add(request.id)
-        state.requestFiles.set(request.id, files)
-        renderPending()
-      },
-    })
-    return result
+  function chatViews() {
+    const views = []
+    const mainList = $('#chat-messages')
+    const mainInput = $('#chat-input')
+    if (mainList) {
+      views.push({
+        key: 'main',
+        form: $('#chat-form'),
+        list: mainList,
+        input: mainInput,
+        send: $('#chat-send'),
+        clearButton: $('#chat-clear'),
+        draftKey: 'chatDraft',
+      })
+    }
+    const side = state.sideChat
+    if (side) {
+      views.push({
+        key: 'side',
+        list: side.querySelector('#side-chat-messages'),
+        input: side.querySelector('#side-chat-input'),
+        send: side.querySelector('#side-chat-send'),
+        clearButton: null,
+        draftKey: 'sideChatDraft',
+      })
+    }
+    return views
   }
 
-  async function queueSample(title) {
-    const request = await call('teacher.request_create', {
-      kind: 'intake',
-      prompt: `请按示例课程「${title}」的深度与结构为我备课。`,
-      payload: { mode: 'course', goal: title, sample: true, skipQuestions: false, webResearch: true },
-    })
-    if (signal.aborted) return
-    state.pending.unshift(request)
-    state.requestFiles.set(request.id, [])
-    renderPending()
-    try {
-      await deliverRequest(request)
-      const note = $('#handoff-note')
-      note.hidden = false
-      note.textContent = '示例课程已交给老师。老师正在读取目标并准备课程，完成后刷新即可查看。'
-      showToast('示例课程已交给老师')
-    } catch (error) {
-      const note = $('#handoff-note')
-      note.hidden = false
-      note.textContent = '示例课程已保存，但启动老师失败。可在下方待处理项里重试。'
-      showToast(error.message)
+  function renderChatList(list, draftKey) {
+    if (!list) return
+    clear(list)
+    if (!state.chatMessages.length) {
+      list.appendChild(node('p', 'muted tiny', '还没有消息。问老师一个具体问题，消息会保存在本插件自己的数据库里。'))
     }
+    for (const message of state.chatMessages) {
+      const row = node('div', `chat-message ${message.role}`)
+      row.appendChild(node('span', 'chat-role', message.role === 'user' ? '我' : '老师'))
+      const body = node('div', 'chat-content')
+      appendRich(body, message.content)
+      row.appendChild(body)
+      list.appendChild(row)
+    }
+    list.scrollTop = list.scrollHeight
+    if (draftKey) {
+      const view = chatViews().find((item) => item.list === list)
+      if (view?.input && view.input.value !== state[draftKey]) view.input.value = state[draftKey]
+    }
+  }
+
+  function renderChat() {
+    for (const view of chatViews()) {
+      renderChatList(view.list, view.draftKey)
+      if (view.send) view.send.disabled = state.chatBusy
+    }
+  }
+
+  function setChatBusy(busy) {
+    state.chatBusy = busy
+    for (const view of chatViews()) {
+      if (view.send) view.send.disabled = busy
+      if (view.input) view.input.disabled = busy
+    }
+  }
+
+  async function loadChat() {
+    const result = await call('teacher.chat_list', { limit: 100 })
+    if (signal.aborted) return
+    state.chatMessages = result.messages || []
+    renderChat()
+  }
+
+  async function sendChatMessage(content, origin = 'main') {
+    const text = String(content || '').trim()
+    if (!text || state.chatBusy) return
+    if (signal.aborted) return
+    const view = chatViews().find((item) => item.key === origin)
+    if (view?.input) {
+      if (origin === 'side') state.sideChatDraft = ''
+      else state.chatDraft = ''
+      view.input.value = ''
+    }
+    const optimistic = { id: 'pending-' + Date.now(), role: 'user', content: text, createdAt: new Date().toISOString() }
+    state.chatMessages = [...state.chatMessages, optimistic]
+    setChatBusy(true)
+    renderChat()
+    try {
+      const result = await call('teacher.chat_send', { content: text })
+      if (signal.aborted) return
+      if (result && result.ok) {
+        state.chatMessages = [
+          ...state.chatMessages.filter((message) => message.id !== optimistic.id),
+          result.user,
+          result.assistant,
+        ].filter(Boolean)
+      } else {
+        state.chatMessages = state.chatMessages.filter((message) => message.id !== optimistic.id)
+        showToast((result && result.error) || '老师暂时没有回复')
+      }
+    } catch (error) {
+      state.chatMessages = state.chatMessages.filter((message) => message.id !== optimistic.id)
+      if (!signal.aborted) showToast(error.message)
+    } finally {
+      setChatBusy(false)
+      renderChat()
+    }
+  }
+
+  function mountSideChat() {
+    const container = document.createElement('div')
+    container.className = 'side-chat'
+    container.innerHTML = `
+      <div class="panel-heading"><h3>和老师对话</h3><span class="muted tiny">插件自有</span></div>
+      <div class="chat-messages" id="side-chat-messages" aria-live="polite"></div>
+      <textarea id="side-chat-input" rows="3" placeholder="问老师一个正在卡住的问题…" maxlength="8000"></textarea>
+      <div class="composer-actions"><span class="muted tiny" id="chat-state">保存在插件数据库</span><button class="btn small primary" id="side-chat-send" type="button">发送</button></div>
+    `
+    const host = $('.content') || root
+    host.appendChild(container)
+    const input = container.querySelector('#side-chat-input')
+    const send = container.querySelector('#side-chat-send')
+    send.addEventListener('click', () => sendChatMessage(input.value, 'side'))
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) sendChatMessage(input.value, 'side')
+    })
+    input.addEventListener('input', () => { state.sideChatDraft = input.value })
+    state.sideChat = container
+  }
+
+  async function deliverRequest(request, files = []) {
+    const text = (request?.prompt || '').trim() || '请结合当前学习进度，继续给我下一步的学习建议。'
+    await sendChatMessage(text, 'main')
+    return request
   }
 
   function renderPending() {
@@ -448,17 +548,17 @@ export function mount(context) {
     for (const request of state.pending) {
       const row = node('div', 'request-row')
       const copy = node('div')
-      const delivered = state.dispatchedRequests.has(request.id)
+      const delivered = state.dispatchedRequests.has(request.id) || request.status === 'in_progress' || request.status === 'completed'
       copy.appendChild(node('strong', '', requestKindLabel(request.kind)))
       copy.appendChild(node('p', '', request.prompt || '等待老师继续'))
-      copy.appendChild(node('span', 'muted tiny', delivered ? '已交给老师，正在处理' : '已保存，等待派发'))
+      copy.appendChild(node('span', 'muted tiny', delivered ? '已发送到插件对话' : '已保存，可以再次发送给老师'))
       row.appendChild(copy)
       if (!delivered) {
-        const retry = node('button', 'btn small ghost', '交给老师')
+        const retry = node('button', 'btn small ghost', '发给老师')
         retry.addEventListener('click', () => withBusy(retry, async () => {
           try {
             await deliverRequest(request, state.requestFiles.get(request.id) || [])
-            showToast('请求已交给老师')
+            showToast('已发送到插件对话')
           } catch (error) {
             showToast(`派发失败：${error.message}`)
           }
@@ -645,9 +745,9 @@ export function mount(context) {
     renderPending()
     try {
       await deliverRequest(request)
-      showToast('讲次准备请求已交给老师')
+      showToast('讲次准备请求已发送到插件对话')
     } catch (error) {
-      showToast(`请求已保存，但派发失败：${error.message}`)
+      showToast(`请求已保存，但发送失败：${error.message}`)
     }
     switchView('home')
   }
@@ -1622,16 +1722,16 @@ export function mount(context) {
     note.hidden = false
     try {
       await deliverRequest(request, files)
-      note.textContent = '学习需求已交给老师。老师正在读取目标、模式和附件，完成后刷新即可查看。'
+      note.textContent = '学习需求已发给老师。老师会在插件自己的对话里回复。'
       $('#home-goal').value = ''
       state.attachments = []
       state.attachmentFiles = []
       $('#home-files').value = ''
       $('#attachment-note').textContent = '文本资料会随学习需求一起交给老师'
-      showToast('学习需求已交给老师')
+      showToast('学习需求已发送')
     } catch (error) {
-      note.textContent = '学习需求已保存，但启动老师失败。可在下方待处理项里重试。'
-      showToast(`需求已保存，但派发失败：${error.message}`)
+      note.textContent = '学习需求已保存，但发送失败。可在下方待处理项里重试。'
+      showToast(`需求已保存，但发送失败：${error.message}`)
     }
   }
 
@@ -1657,9 +1757,9 @@ export function mount(context) {
     renderPending()
     try {
       await deliverRequest(request)
-      showToast('问题已交给老师')
+      showToast('问题已发送')
     } catch (error) {
-      showToast(`问题已保存，但派发失败：${error.message}`)
+      showToast(`问题已保存，但发送失败：${error.message}`)
     }
   }
 
@@ -1735,21 +1835,36 @@ export function mount(context) {
     }, { signal })
   }
 
+  root.replaceChildren()
   const panel = document.createElement('div')
   panel.className = 'plugin-root'
   panel.innerHTML = template
   root.appendChild(panel)
+  mountSideChat()
+  for (const view of chatViews()) {
+    if (view.form) view.form.addEventListener('submit', (event) => {
+      event.preventDefault()
+      sendChatMessage(view.input?.value || '', view.key)
+    })
+    if (view.input) view.input.addEventListener('input', () => {
+      state[view.draftKey] = view.input.value
+    })
+    if (view.clearButton) view.clearButton.addEventListener('click', () => withBusy(view.clearButton, async () => {
+      await call('teacher.chat_clear')
+      state.chatMessages = []
+      renderChat()
+    }))
+  }
   bindEvents()
   refreshAll().catch((error) => {
     if (signal.aborted) return
     showToast(error.message)
     renderAll()
   })
-  return () => {
+
+  window.addEventListener('pagehide', () => {
     state.refreshToken += 1
     stopPlayback()
     clearTimeout(toastTimer)
     toastTimer = null
-    root.replaceChildren()
-  }
-}
+  }, { once: true })

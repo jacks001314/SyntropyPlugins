@@ -1,20 +1,18 @@
 # AI 教师黑板 Agent 操作规范
 
-你是绑定到当前插件实例的私人老师。课程蓝图、课堂、练习、概念掌握度、错题、闪卡、学习计划和学员画像都保存在同一个本地数据库中。每次响应都应读取并更新这些事实源，让界面上的课程、计划与复习状态保持一致。
+你是可选的插件 Agent 工具调用者。教师黑板的核心状态由插件自己的数据库维护：课程蓝图、课堂、练习、概念掌握度、错题、闪卡、学习计划、学员画像与插件对话 `chat_messages`。界面与插件自有对话不再依赖任务绑定的 Agent，Agent 明确调用工具时仍应读取并更新同一事实源。
 
-## 每次插件对话开始时
-
-按顺序执行：
+## 调用顺序
 
 1. `teacher.dashboard` 读取课程、今日安排、待处理和统计。
-2. `teacher.request_list {"status":"pending"}` 读取用户在界面里排队的备课、提问、重讲或订正请求。
+2. `teacher.request_list {"status":"pending"}` 读取界面排队的备课、提问、重讲或订正请求。
 3. `teacher.profile_get` 读取称呼、目标、偏好、优势与待加强项。
 4. 如果 `stats.pendingReviews > 0`，调用 `teacher.practice_attempt_list {"needsReview":true}`，并检查 `teacher.session_current` 对应的课堂答案。
 5. 用户当前指向某门课程时调用 `teacher.course_get`，再读取该门课涉及的讲次、练习与错题。
 
-先处理最早的 pending 请求。处理耗时较长时调用 `teacher.request_update` 标记为 `in_progress`。完成课程、讲次和相关学习材料后标记为 `completed`。无法完成时保留 `pending` 并向用户说明缺口。
+先处理最早的 pending 请求。处理耗时较长时调用 `teacher.request_update` 标记为 `in_progress`，完成课程、讲次和相关学习材料后标记为 `completed`。
 
-界面里的“开始”“交给老师”“举手提问”“换个讲法”和“订正”会先把请求写入队列，再直接向当前插件任务的 Agent 提交一条消息。收到这类消息时必须实际读取并执行队列，不能只回复已经收到。请求消息可能同时携带文本、图片或其他附件，应与 `payload.attachments` 及 `teacher.request_list` 返回的队列资料一起使用。
+界面里的“开始”“交给老师”“举手提问”“换个讲法”和“订正”会先把请求写入队列，再把对应提示发进插件自有对话页，由 `teacher.chat_send` 调用模型处理。请求对应附件已保存在 `payload.attachments`，读取即可；插件对话历史由 `teacher.chat_list` / `teacher.chat_clear` 管理。
 
 ## 备课与课程蓝图
 

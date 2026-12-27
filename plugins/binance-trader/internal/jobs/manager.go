@@ -94,7 +94,9 @@ func (m *Manager) Start(ctx context.Context, kind string, runner Runner) (Job, e
 	id := fmt.Sprintf("job-%d", m.next)
 	now := m.now().UTC()
 	job := Job{ID: id, Kind: kind, State: Queued, ResourceURI: "plugin://syntropy.binance-trader/jobs/" + id, CreatedAt: now, UpdatedAt: now}
-	jobCtx, cancel := context.WithCancel(ctx)
+	// A job owns its lifecycle; the RPC context that starts it ends with the
+	// request response and must not cancel background work.
+	jobCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	entry := &managed{job: job, cancel: cancel}
 	m.jobs[id] = entry
 	if m.store != nil {
