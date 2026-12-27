@@ -184,6 +184,12 @@ type serverCtxKey struct{}
 
 var serverKey serverCtxKey
 
+// WithHostCaller attaches a host capability caller to ctx. Node binds this
+// caller to the active plugin app principal from the incoming request id.
+func WithHostCaller(ctx context.Context, caller func(context.Context, HostRequest, func(HostEvent)) (json.RawMessage, error)) context.Context {
+	return withHost(ctx, hostCaller(caller))
+}
+
 // CallHost invokes an authorized host capability from inside a request. The
 // host may emit events through onEvent before returning its final result.
 func CallHost(ctx context.Context, request HostRequest, onEvent func(HostEvent)) (json.RawMessage, error) {

@@ -17,11 +17,12 @@ import (
 	"ai_teacher_board/internal/lesson"
 	"ai_teacher_board/internal/mastery"
 	storage "ai_teacher_board/internal/storage/sqlite"
+	pluginruntime "github.com/jacks001314/SyntropyPlugins/sdk/plugin-go/runtime"
 )
 
 const (
 	PluginID       = "syntropy.ai-teacher-board"
-	DefaultVersion = "0.3.0"
+	DefaultVersion = "0.3.1"
 )
 
 var Version = runtimeVersion(os.Getenv("SYNTROPY_PLUGIN_VERSION"))
@@ -78,9 +79,10 @@ var methods = []string{
 }
 
 type Service struct {
-	store *storage.Store
-	now   func() time.Time
-	newID func(string) (string, error)
+	store      *storage.Store
+	now        func() time.Time
+	newID      func(string) (string, error)
+	hostCaller func(context.Context, pluginruntime.HostRequest, func(pluginruntime.HostEvent)) (json.RawMessage, error)
 }
 
 func New(store *storage.Store) *Service {

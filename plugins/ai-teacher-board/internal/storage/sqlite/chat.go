@@ -23,11 +23,13 @@ func (s *Store) AppendChatMessage(ctx context.Context, role, content string, now
 }
 
 // ListChatMessages returns the conversation turns ordered oldest first.
+// Ordering uses the insertion sequence so two turns written in the same
+// nanosecond (common on Windows) still come back user-then-assistant.
 func (s *Store) ListChatMessages(ctx context.Context, limit int) ([]workbench.ChatMessage, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 200
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id,role,content,created_at_ns FROM chat_messages ORDER BY created_at_ns DESC,id DESC LIMIT ?`, limit)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,role,content,created_at_ns FROM chat_messages ORDER BY seq DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
