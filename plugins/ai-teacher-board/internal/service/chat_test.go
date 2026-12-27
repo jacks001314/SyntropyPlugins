@@ -263,6 +263,38 @@ func TestChatSendCancellationPersistsPartialReply(t *testing.T) {
 	}
 }
 
+// Node may deliver the canceled host_response before the app-level cancel
+// frame. The SDK then reports context.Canceled while ctx.Err() is still nil.
+// The handler must treat that as a user cancellation and persist the partial.
+func TestChatSendSdkNormalizedCancelPersistsPartialReply(t *testing.T) {
+	service, _ := newTestService(t)
+	service.hostCaller = func(_ context.Context, _ pluginruntime.HostRequest, emit func(pluginruntime.HostEvent)) (json.RawMessage, error) {
+		emit(pluginruntime.HostEvent{Event: "delta", Seq: 1, Data: json.RawMessage(`{"text":"第一段：特征值"}`)})
+		return nil, context.Canceled
+	}
+	value, err := service.Handle(context.Background(), "teacher.chat_send", json.RawMessage(`{"content":"请慢慢解释特征值"}`))
+	if err != nil {
+		t.Fatalf("cancelled chat_send: %v", err)
+	}
+	encoded, _ := json.Marshal(value)
+	var result chatSendResult
+	if err := json.Unmarshal(encoded, &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.OK || !result.Cancelled {
+		t.Fatalf("cancelled result = %s", encoded)
+	}
+	if result.Assistant.Content != "第一段：特征值" {
+		t.Fatalf("partial reply lost: %#v", result.Assistant)
+	}
+	history := callValue[struct {
+		Messages []workbench.ChatMessage `json:"messages"`
+	}](t, service, "teacher.chat_list", map[string]any{"limit": 10})
+	if len(history.Messages) != 2 || history.Messages[1].Content != "第一段：特征值" {
+		t.Fatalf("history after cancel = %+v", history.Messages)
+	}
+}
+
 func TestChatSendCancellationWithoutPartialKeepsOnlyUserMessage(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

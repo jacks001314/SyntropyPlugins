@@ -207,6 +207,30 @@ func TestHostCapabilityRoundTrip(t *testing.T) {
 	}
 }
 
+func TestHostCanceledResponseNormalizesToContextCanceled(t *testing.T) {
+	server, _ := New(Metadata{PluginID: "example.hostcancel", Version: "0.1.0", InstanceID: "test"})
+	errCh := make(chan error, 1)
+	server.Handle("example.ask", func(ctx context.Context, _ json.RawMessage) (any, error) {
+		_, err := CallHost(ctx, HostRequest{Capability: "model", Method: "stream"}, func(HostEvent) {})
+		errCh <- err
+		return map[string]any{"canceled": errors.Is(err, context.Canceled)}, nil
+	})
+	h := startHarness(t, server)
+	h.next(func(f wireFrame) bool { return f.Type == "ready" })
+	h.send(map[string]any{"type": "request", "id": "ask-cancel", "method": "example.ask"})
+	hostReq := h.next(func(f wireFrame) bool { return f.Type == "host_request" })
+	// Node may deliver the canceled host_response before the app-level cancel
+	// frame. The SDK must still report context.Canceled to the handler.
+	h.send(map[string]any{"type": "host_response", "id": hostReq.ID, "ok": false, "error": "plugin host request canceled"})
+	resp := h.next(func(f wireFrame) bool { return f.Type == "response" && f.ID == "ask-cancel" })
+	if resp.OK == nil || !*resp.OK || !strings.Contains(string(resp.Result), `"canceled":true`) {
+		t.Fatalf("canceled host response not normalized: %#v %s", resp, string(resp.Result))
+	}
+	if err := <-errCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("CallHost error = %v, want context.Canceled", err)
+	}
+}
+
 func TestHostCapabilityFailureAndShutdownDrains(t *testing.T) {
 	server, _ := New(Metadata{PluginID: "example.hostfail", Version: "0.1.0", InstanceID: "test"})
 	server.Handle("example.denied", func(ctx context.Context, _ json.RawMessage) (any, error) {

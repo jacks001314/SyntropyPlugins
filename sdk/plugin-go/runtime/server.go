@@ -357,9 +357,21 @@ func (s *Server) callHost(ctx context.Context, request HostRequest, onEvent func
 		_ = s.write(wireFrame{ProtocolVersion: ProtocolVersion, Type: "cancel", ID: hostID})
 		return nil, ctx.Err()
 	case response := <-pending.done:
+		// The owning app call may have been canceled while this capability
+		// response was already on the wire. Prefer the local cancellation so
+		// callers see context.Canceled regardless of frame ordering.
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return response.result, response.err
 	}
 }
+
+// hostCanceledMessage is the error Node reports in a host_response when the
+// host capability call was aborted because its owning app request was
+// canceled. Node may deliver that host_response before the app-level cancel
+// frame, so the SDK normalizes it to context.Canceled for the handler.
+const hostCanceledMessage = "plugin host request canceled"
 
 func (s *Server) resolveHost(frame wireFrame) {
 	s.hostsMu.Lock()
@@ -372,6 +384,10 @@ func (s *Server) resolveHost(frame wireFrame) {
 		message := frame.Error
 		if message == "" {
 			message = "host capability failed"
+		}
+		if message == hostCanceledMessage {
+			pending.done <- hostResponse{err: context.Canceled}
+			return
 		}
 		pending.done <- hostResponse{err: errors.New(message)}
 		return
