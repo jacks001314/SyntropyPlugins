@@ -29,10 +29,10 @@ type chatSendResult struct {
 }
 
 // chatHostReply is a fake host capability. It receives an emit callback so a
-// test can drive model.stream delta events exactly as the Node does.
+// test can drive agent.chat delta events exactly as the Node does.
 type chatHostReply func(call chatHostCall, emit func(pluginruntime.HostEvent)) (json.RawMessage, error)
 
-// newChatService returns a service whose model.stream host capability is a
+// newChatService returns a service whose agent.chat host capability is a
 // test double. The caller is attached with pluginruntime.WithHostCaller, the
 // same way the runtime binds a host caller to an incoming app request.
 func newChatService(t *testing.T, reply chatHostReply) (*Service, string, *[]chatHostCall) {
@@ -59,9 +59,9 @@ func newChatService(t *testing.T, reply chatHostReply) (*Service, string, *[]cha
 	return service, path, calls
 }
 
-func TestChatSendPersistsConversationAndCallsModelStream(t *testing.T) {
+func TestChatSendPersistsConversationAndCallsAgentChat(t *testing.T) {
 	service, _, calls := newChatService(t, func(call chatHostCall, emit func(pluginruntime.HostEvent)) (json.RawMessage, error) {
-		if call.Capability != "model" || call.Method != "stream" {
+		if call.Capability != "agent" || call.Method != "chat" {
 			t.Fatalf("unexpected host call %s.%s", call.Capability, call.Method)
 		}
 		emit(pluginruntime.HostEvent{Event: "delta", Seq: 1, Data: json.RawMessage(`{"text":"特征值就是"}`)})
@@ -92,7 +92,7 @@ func TestChatSendPersistsConversationAndCallsModelStream(t *testing.T) {
 		t.Fatalf("assistant reply = %#v", sent.Assistant)
 	}
 	if len(*calls) != 1 {
-		t.Fatalf("host model calls = %d", len(*calls))
+		t.Fatalf("host agent calls = %d", len(*calls))
 	}
 	if err := json.Unmarshal((*calls)[0].Params, &payload); err != nil {
 		t.Fatal(err)
@@ -229,7 +229,7 @@ func TestChatSendCancellationPersistsPartialReply(t *testing.T) {
 	defer cancel()
 	service, _ := newTestService(t)
 	service.hostCaller = func(_ context.Context, request pluginruntime.HostRequest, emit func(pluginruntime.HostEvent)) (json.RawMessage, error) {
-		if request.Capability != "model" || request.Method != "stream" {
+		if request.Capability != "agent" || request.Method != "chat" {
 			t.Fatalf("unexpected host call %s.%s", request.Capability, request.Method)
 		}
 		emit(pluginruntime.HostEvent{Event: "delta", Seq: 1, Data: json.RawMessage(`{"text":"特征值"}`)})

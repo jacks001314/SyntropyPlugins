@@ -68,9 +68,46 @@ Node 每次写入一个完整请求：
 {"protocolVersion":2,"type":"host_event","requestId":"host-1","event":"delta","seq":1,"data":{"text":"..."}}
 ```
 
-Master 对每个 `model.*`、`files.*`、`notify.*`、`schedule.*` 调用按 manifest 权限与 principal 授权校验；`host.*` 是节点本地能力，不能经 Master 代理。
+Master 对 `model.*`、`files.*`、`notify.*`、`schedule.*` 调用按 manifest 权限与 principal 授权校验；`agent.*` 由 Node 本地执行并按同样的 manifest 权限与当前 UI 授权校验；`host.*` 是节点本地能力，不能经 Master 代理。模型 provider 凭据只留在 Node，不进入插件进程、env 或任何帧。
 
 取消所属 app 请求时，Node 可能先返回错误为 `plugin host request canceled` 的 `host_response`，再（或同时）发送应用级 `cancel` 帧。插件实现应把该错误视为取消，并自行决定是否保存取消前已经产生的部分结果；Go SDK 会把这种响应归一为 `context.Canceled`。
+
+## Agent capability
+
+除了兼容的 `model.*` 会话补全原语，插件可通过 Node 本地的 `agent` 能力执行完整的 Agent 回合。它与 `model.*` 的主要区别是：`agent.chat` 和 `agent.run` 在 Node 上用临时 `CODEX_HOME` 创建隔离的 Codex 线程，模型 provider 凭据只留在 Node（经控制面 desired state 注入），不进入插件进程、env 或帧；`agent.run` 还能把 `agent.tools` 回调给插件自己。
+
+### `agent.chat`
+
+简单的无工具问答。插件传完整 `messages` 或单条 `prompt`，Node 执行一轮不带工具动态目录的隔离线程并返回最终文本，同时在流式模式下发出 `delta`。
+
+```json
+{"protocolVersion":2,"type":"host_request","requestId":"chat-1","capability":"agent","method":"chat","params":{"messages":[{"role":"system","content":"简洁回答"},{"role":"user","content":"什么是特征值？"}],"maxOutputTokens":1200}}
+```
+
+### `agent.run`
+
+完整 Agent loop。Node 只向模型暴露 `call_v2_plugin` 一个动态工具；模型调用它时，Node 按当前安装所绑定的 Agent 身份、manifest `agent.tools` 与显式 grant 经 Node 本地网关回调插件方法，再把结果交回模型。
+
+```json
+{"protocolVersion":2,"type":"host_request","requestId":"run-1","capability":"agent","method":"run","params":{"prompt":"读取学习进度并给出下一步计划"}}
+```
+
+### `agent.cancel`
+
+主动取消运行中的 `agent.chat` / `agent.run`。可用参数中的 `requestId` 指定目标 app 请求；省略时使用当前 `host_request` 的 `requestId`。返回值 `{"canceled":true}` 表示找到并取消了一个在途回合，否则返回 `{"canceled":false}`。
+
+```json
+{"protocolVersion":2,"type":"host_request","requestId":"cancel-1","capability":"agent","method":"cancel","params":{"requestId":"run-1"}}
+```
+
+### 事件、权限与身份
+
+- `agent.chat` 与 `agent.run` 在执行期间可发 `host_event`：`turn.started`、`delta`（`data` 为 `{"text":"..."}`）、`turn.completed`、`turn.failed`；最终 `host_response.result` 为 `{"text":"最终文本","model":"...","streamed":true}`。
+- manifest 必须在 `permissions.required` 或 `permissions.optional` 中声明具体的 `agent.chat` / `agent.run` / `agent.cancel`，`agent.*` 或 `*` 也可用于声明整组；未声明的方法由 Node 直接拒绝。
+- 调用始终发生在 app 请求上下文中。Node 从已验证的连接绑定 user principal 与 active generation/digest/instance，并再次核对当前 UI grant 是否包含 `agent.<method>`；插件不能在 params 里伪造 installation、digest、generation、agent ID 或 principal。
+- `agent.run` 的工具回调使用该安装绑定的 Agent grant，只允许命中 manifest `agent.tools` 中声明的 method；未绑定、歧义或未授权的 grant 一律拒绝。
+- `agent.cancel` 或应用级 `cancel` 帧会传播到运行中的 Codex 线程；SDK 把取消归一为 `context.Canceled`，插件应自行决定是否保存已生成的部分结果。
+- `model.complete` / `model.complete_text` / `model.stream` / `model.stream_text` 继续保留为 Master 侧兼容路径，适合不需要 Node Agent 运行时的轻量补全；新插件优先使用 `agent.chat` / `agent.run`。
 
 ## Lifecycle
 

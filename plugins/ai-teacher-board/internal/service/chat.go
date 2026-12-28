@@ -59,13 +59,14 @@ func (s *Service) clearChat(ctx context.Context) (any, error) {
 	return map[string]any{"cleared": true}, nil
 }
 
-// teacher.chat_send appends the learner's message, asks the Master model
-// capability for a reply, and persists the assistant turn. The conversation
-// belongs entirely to this plugin: it never touches task or desktop messages.
+// teacher.chat_send appends the learner's message, asks the Node-local
+// agent.chat capability for a reply, and persists the assistant turn. The
+// conversation belongs entirely to this plugin: it never touches task or
+// desktop messages.
 //
-// The reply is streamed: model.stream events are forwarded to the UI as
+// The reply is streamed: agent.chat delta events are forwarded to the UI as
 // "delta" frames through the app runtime, and a final "done" frame carries the
-// persisted messages. If the caller cancels, the upstream stream is aborted
+// persisted messages. If the caller cancels, the upstream agent turn is aborted
 // and any partial reply is still persisted so the conversation stays honest.
 func (s *Service) chatSend(ctx context.Context, raw json.RawMessage) (any, error) {
 	var request struct {
@@ -113,13 +114,9 @@ func (s *Service) chatSend(ctx context.Context, raw json.RawMessage) (any, error
 	var streamedMu sync.Mutex
 	var streamed strings.Builder
 	seq := uint64(0)
-	result, err := pluginruntime.CallHost(ctx, pluginruntime.HostRequest{
-		Capability: "model",
-		Method:     "stream",
-		Params: map[string]any{
-			"messages":        messages,
-			"maxOutputTokens": 1200,
-		},
+	result, err := pluginruntime.AgentChat(ctx, map[string]any{
+		"messages":        messages,
+		"maxOutputTokens": 1200,
 	}, func(event pluginruntime.HostEvent) {
 		if event.Event != "delta" {
 			return
