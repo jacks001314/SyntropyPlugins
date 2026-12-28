@@ -115,8 +115,7 @@ func (s *Service) chatSend(ctx context.Context, raw json.RawMessage) (any, error
 	var streamed strings.Builder
 	seq := uint64(0)
 	result, err := pluginruntime.AgentChat(ctx, map[string]any{
-		"messages":        messages,
-		"maxOutputTokens": 1200,
+		"messages": messages,
 	}, func(event pluginruntime.HostEvent) {
 		if event.Event != "delta" {
 			return

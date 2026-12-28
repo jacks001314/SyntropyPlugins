@@ -74,7 +74,6 @@ func TestChatSendPersistsConversationAndCallsAgentChat(t *testing.T) {
 			Role    string `json:"role"`
 			Content string `json:"content"`
 		} `json:"messages"`
-		MaxTokens int `json:"maxOutputTokens"`
 	}
 	result, err := service.Handle(context.Background(), "teacher.chat_send", json.RawMessage(`{"content":"特征值是什么？"}`))
 	if err != nil {
@@ -97,8 +96,11 @@ func TestChatSendPersistsConversationAndCallsAgentChat(t *testing.T) {
 	if err := json.Unmarshal((*calls)[0].Params, &payload); err != nil {
 		t.Fatal(err)
 	}
-	if payload.MaxTokens != 1200 || len(payload.Messages) != 2 {
+	if len(payload.Messages) != 2 {
 		t.Fatalf("model request = %+v", payload)
+	}
+	if strings.Contains(string((*calls)[0].Params), "maxOutputTokens") {
+		t.Fatalf("per-call output limit remains in agent.chat params: %s", (*calls)[0].Params)
 	}
 	if payload.Messages[0].Role != "system" || payload.Messages[1].Content != "特征值是什么？" {
 		t.Fatalf("model messages = %+v", payload.Messages)

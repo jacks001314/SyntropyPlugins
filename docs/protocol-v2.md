@@ -78,10 +78,10 @@ Master 对 `model.*`、`files.*`、`notify.*`、`schedule.*` 调用按 manifest 
 
 ### `agent.chat`
 
-简单的无工具问答。插件传完整 `messages` 或单条 `prompt`，Node 执行一轮不带工具动态目录的隔离线程并返回最终文本，同时在流式模式下发出 `delta`。
+简单的无工具问答。插件传完整 `messages` 或单条 `prompt`，Node 执行一轮不带工具动态目录的隔离线程并返回最终文本，同时在流式模式下发出 `delta`。输出长度由 Node 上当前模型 profile 与 provider 配置控制，每次调用不提供单独的 `maxOutputTokens`。
 
 ```json
-{"protocolVersion":2,"type":"host_request","requestId":"chat-1","capability":"agent","method":"chat","params":{"messages":[{"role":"system","content":"简洁回答"},{"role":"user","content":"什么是特征值？"}],"maxOutputTokens":1200}}
+{"protocolVersion":2,"type":"host_request","requestId":"chat-1","capability":"agent","method":"chat","params":{"messages":[{"role":"system","content":"简洁回答"},{"role":"user","content":"什么是特征值？"}]}}
 ```
 
 ### `agent.run`
