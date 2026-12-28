@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -198,6 +199,27 @@ func CallHost(ctx context.Context, request HostRequest, onEvent func(HostEvent))
 		return nil, errors.New("runtime: host capabilities are unavailable")
 	}
 	return caller(ctx, request, onEvent)
+}
+
+// AgentChat calls the lightweight Node-local agent.chat capability for one
+// no-tool question-answer turn. It is a convenience wrapper over CallHost.
+func AgentChat(ctx context.Context, params any, onEvent func(HostEvent)) (json.RawMessage, error) {
+	return CallHost(ctx, HostRequest{Capability: "agent", Method: "chat", Params: params}, onEvent)
+}
+
+// AgentRun calls the full Node-local agent.run loop for the bound Agent. The
+// model can invoke manifest-declared agent.tools callbacks while it runs.
+func AgentRun(ctx context.Context, params any, onEvent func(HostEvent)) (json.RawMessage, error) {
+	return CallHost(ctx, HostRequest{Capability: "agent", Method: "run", Params: params}, onEvent)
+}
+
+// AgentCancel asks the Node to cancel a running agent.chat/agent.run call by
+// its app request id. It is idempotent and reports whether a run was found.
+func AgentCancel(ctx context.Context, requestID string) (json.RawMessage, error) {
+	if strings.TrimSpace(requestID) == "" {
+		return nil, errors.New("runtime: agent cancel requires requestId")
+	}
+	return CallHost(ctx, HostRequest{Capability: "agent", Method: "cancel", Params: map[string]any{"requestId": requestID}}, nil)
 }
 
 func (s *Server) Serve(ctx context.Context, input io.Reader, output io.Writer) error {

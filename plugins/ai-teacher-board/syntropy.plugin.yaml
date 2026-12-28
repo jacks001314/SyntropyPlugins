@@ -205,7 +205,7 @@ views:
 permissions:
   required:
     - plugin.data.write
-    - model.stream
+    - agent.chat
 data:
   mode: node-local
   singleWriter: true

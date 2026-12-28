@@ -269,3 +269,77 @@ func TestHostCapabilityFailureAndShutdownDrains(t *testing.T) {
 	_ = boolIs
 	_ = frame{}
 }
+
+func TestAgentHelpersUseHostCapability(t *testing.T) {
+	server, _ := New(Metadata{PluginID: "example.agenthelper", Version: "0.1.0", InstanceID: "test"})
+	server.Handle("example.ask", func(ctx context.Context, _ json.RawMessage) (any, error) {
+		chat, err := AgentChat(ctx, map[string]any{"prompt": "hello"}, func(HostEvent) {})
+		if err != nil {
+			return nil, err
+		}
+		run, err := AgentRun(ctx, map[string]any{"prompt": "work"}, nil)
+		if err != nil {
+			return nil, err
+		}
+		cancel, err := AgentCancel(ctx, "ask-1")
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"chat": json.RawMessage(chat), "run": json.RawMessage(run), "cancel": json.RawMessage(cancel),
+		}, nil
+	})
+	h := startHarness(t, server)
+	h.next(func(f wireFrame) bool { return f.Type == "ready" })
+	h.send(map[string]any{"type": "request", "id": "ask-1", "method": "example.ask"})
+
+	chatReq := h.next(func(f wireFrame) bool { return f.Type == "host_request" })
+	if chatReq.Capability != "agent" || chatReq.Method != "chat" || chatReq.RequestID != "ask-1" || !strings.Contains(string(chatReq.Params), "hello") {
+		t.Fatalf("chat host_request = %#v params=%s", chatReq, chatReq.Params)
+	}
+	h.send(map[string]any{"type": "host_response", "id": chatReq.ID, "ok": true, "result": map[string]any{"text": "hi"}})
+
+	runReq := h.next(func(f wireFrame) bool { return f.Type == "host_request" })
+	if runReq.Capability != "agent" || runReq.Method != "run" || runReq.RequestID != "ask-1" || !strings.Contains(string(runReq.Params), "work") {
+		t.Fatalf("run host_request = %#v params=%s", runReq, runReq.Params)
+	}
+	h.send(map[string]any{"type": "host_response", "id": runReq.ID, "ok": true, "result": map[string]any{"text": "done"}})
+
+	cancelReq := h.next(func(f wireFrame) bool { return f.Type == "host_request" })
+	if cancelReq.Capability != "agent" || cancelReq.Method != "cancel" || cancelReq.RequestID != "ask-1" || !strings.Contains(string(cancelReq.Params), `"requestId":"ask-1"`) {
+		t.Fatalf("cancel host_request = %#v params=%s", cancelReq, cancelReq.Params)
+	}
+	h.send(map[string]any{"type": "host_response", "id": cancelReq.ID, "ok": true, "result": map[string]any{"canceled": true}})
+
+	resp := h.next(func(f wireFrame) bool { return f.Type == "response" && f.ID == "ask-1" })
+	if resp.OK == nil || !*resp.OK || !strings.Contains(string(resp.Result), `"hi"`) || !strings.Contains(string(resp.Result), `"done"`) || !strings.Contains(string(resp.Result), `"canceled":true`) {
+		t.Fatalf("response = %#v %s", resp, resp.Result)
+	}
+}
+
+func TestAgentCancelRequiresRequestIDAndStreamsEvents(t *testing.T) {
+	server, _ := New(Metadata{PluginID: "example.agentstream", Version: "0.1.0", InstanceID: "test"})
+	server.Handle("example.ask", func(ctx context.Context, _ json.RawMessage) (any, error) {
+		if _, err := AgentCancel(ctx, " "); err == nil {
+			t.Fatal("empty AgentCancel request id accepted")
+		}
+		var events []string
+		result, err := AgentChat(ctx, map[string]any{"messages": []map[string]string{{"role": "user", "content": "hi"}}}, func(event HostEvent) {
+			events = append(events, event.Event)
+		})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"events": events, "result": json.RawMessage(result)}, nil
+	})
+	h := startHarness(t, server)
+	h.next(func(f wireFrame) bool { return f.Type == "ready" })
+	h.send(map[string]any{"type": "request", "id": "stream-agent", "method": "example.ask"})
+	hostReq := h.next(func(f wireFrame) bool { return f.Type == "host_request" })
+	h.send(map[string]any{"type": "host_event", "id": hostReq.ID, "event": "delta", "seq": 1, "data": map[string]any{"text": "hello"}})
+	h.send(map[string]any{"type": "host_response", "id": hostReq.ID, "ok": true, "result": map[string]any{"text": "hello"}})
+	resp := h.next(func(f wireFrame) bool { return f.Type == "response" && f.ID == "stream-agent" })
+	if resp.OK == nil || !*resp.OK || !strings.Contains(string(resp.Result), `"events":["delta"]`) || !strings.Contains(string(resp.Result), `"hello"`) {
+		t.Fatalf("response = %#v %s", resp, resp.Result)
+	}
+}

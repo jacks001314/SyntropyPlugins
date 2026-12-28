@@ -29,10 +29,10 @@ type chatSendResult struct {
 }
 
 // chatHostReply is a fake host capability. It receives an emit callback so a
-// test can drive model.stream delta events exactly as the Node does.
+// test can drive agent.chat delta events exactly as the Node does.
 type chatHostReply func(call chatHostCall, emit func(pluginruntime.HostEvent)) (json.RawMessage, error)
 
-// newChatService returns a service whose model.stream host capability is a
+// newChatService returns a service whose agent.chat host capability is a
 // test double. The caller is attached with pluginruntime.WithHostCaller, the
 // same way the runtime binds a host caller to an incoming app request.
 func newChatService(t *testing.T, reply chatHostReply) (*Service, string, *[]chatHostCall) {
@@ -59,9 +59,9 @@ func newChatService(t *testing.T, reply chatHostReply) (*Service, string, *[]cha
 	return service, path, calls
 }
 
-func TestChatSendPersistsConversationAndCallsModelStream(t *testing.T) {
+func TestChatSendPersistsConversationAndCallsAgentChat(t *testing.T) {
 	service, _, calls := newChatService(t, func(call chatHostCall, emit func(pluginruntime.HostEvent)) (json.RawMessage, error) {
-		if call.Capability != "model" || call.Method != "stream" {
+		if call.Capability != "agent" || call.Method != "chat" {
 			t.Fatalf("unexpected host call %s.%s", call.Capability, call.Method)
 		}
 		emit(pluginruntime.HostEvent{Event: "delta", Seq: 1, Data: json.RawMessage(`{"text":"特征值就是"}`)})
@@ -74,7 +74,6 @@ func TestChatSendPersistsConversationAndCallsModelStream(t *testing.T) {
 			Role    string `json:"role"`
 			Content string `json:"content"`
 		} `json:"messages"`
-		MaxTokens int `json:"maxOutputTokens"`
 	}
 	result, err := service.Handle(context.Background(), "teacher.chat_send", json.RawMessage(`{"content":"特征值是什么？"}`))
 	if err != nil {
@@ -92,13 +91,16 @@ func TestChatSendPersistsConversationAndCallsModelStream(t *testing.T) {
 		t.Fatalf("assistant reply = %#v", sent.Assistant)
 	}
 	if len(*calls) != 1 {
-		t.Fatalf("host model calls = %d", len(*calls))
+		t.Fatalf("host agent calls = %d", len(*calls))
 	}
 	if err := json.Unmarshal((*calls)[0].Params, &payload); err != nil {
 		t.Fatal(err)
 	}
-	if payload.MaxTokens != 1200 || len(payload.Messages) != 2 {
+	if len(payload.Messages) != 2 {
 		t.Fatalf("model request = %+v", payload)
+	}
+	if strings.Contains(string((*calls)[0].Params), "maxOutputTokens") {
+		t.Fatalf("per-call output limit remains in agent.chat params: %s", (*calls)[0].Params)
 	}
 	if payload.Messages[0].Role != "system" || payload.Messages[1].Content != "特征值是什么？" {
 		t.Fatalf("model messages = %+v", payload.Messages)
@@ -229,7 +231,7 @@ func TestChatSendCancellationPersistsPartialReply(t *testing.T) {
 	defer cancel()
 	service, _ := newTestService(t)
 	service.hostCaller = func(_ context.Context, request pluginruntime.HostRequest, emit func(pluginruntime.HostEvent)) (json.RawMessage, error) {
-		if request.Capability != "model" || request.Method != "stream" {
+		if request.Capability != "agent" || request.Method != "chat" {
 			t.Fatalf("unexpected host call %s.%s", request.Capability, request.Method)
 		}
 		emit(pluginruntime.HostEvent{Event: "delta", Seq: 1, Data: json.RawMessage(`{"text":"特征值"}`)})
