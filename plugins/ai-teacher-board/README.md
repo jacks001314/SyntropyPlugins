@@ -1,4 +1,4 @@
-# AI 教师黑板 0.3.2
+# AI 教师黑板 0.3.3
 
 AI 教师黑板是一款独立长期运行的 V2 插件应用。它把结构化教学内容变成可播放的板书课堂，并持久保存课程蓝图、检查答案、概念掌握度、错题、练习、闪卡、学习计划与学员画像。当前版本对齐 [dsh-aha-tutor](https://github.com/BaronCyrus/dsh-aha-tutor) 的核心学习路径。
 
@@ -79,7 +79,7 @@ node tools/plugins.mjs build
 构建产物位于：
 
 ```text
-dist/ai-teacher-board-0.3.2.syp
+dist/ai-teacher-board-0.3.3.syp
 ```
 
 ## 方法
