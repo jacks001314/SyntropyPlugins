@@ -4,9 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"time"
 
-	"ai_teacher_board/internal/course"
 	"ai_teacher_board/internal/flashcard"
 	storage "ai_teacher_board/internal/storage/sqlite"
 )
@@ -69,7 +69,9 @@ func (s *Service) dashboard(ctx context.Context) (any, error) {
 			break
 		}
 	}
-	plan, err := s.buildPlan(views, mistakes, cards, 7)
+	settings := s.readLearnerSettings(ctx)
+	exams, _ := s.store.ListExams(ctx)
+	plan, err := s.buildPlan(views, mistakes, cards, exams, settings, 7)
 	if err != nil {
 		return nil, err
 	}
@@ -105,10 +107,16 @@ func (s *Service) getPlan(ctx context.Context, raw json.RawMessage) (any, error)
 	if err != nil {
 		return nil, err
 	}
-	return s.buildPlan(views, mistakes, cards, request.Days)
+	settings := s.readLearnerSettings(ctx)
+	exams, _ := s.store.ListExams(ctx)
+	days, err := s.buildPlan(views, mistakes, cards, exams, settings, request.Days)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"days": days, "settings": settings, "exams": exams, "checkedItems": settings.CheckedItems}, nil
 }
 
-func (s *Service) buildPlan(views []courseView, mistakes []storage.Mistake, cards []flashcard.Card, days int) ([]planDay, error) {
+func (s *Service) buildPlan(views []courseView, mistakes []storage.Mistake, cards []flashcard.Card, exams []storage.ExamRecord, settings learnerSettings, days int) ([]planDay, error) {
 	if days <= 0 || days > 31 {
 		days = 7
 	}
@@ -119,32 +127,105 @@ func (s *Service) buildPlan(views []courseView, mistakes []storage.Mistake, card
 		date := today.AddDate(0, 0, offset)
 		result = append(result, planDay{Date: date.Format("2006-01-02"), Label: dayLabel(offset), Items: []planItem{}})
 	}
-	if len(mistakes) > 0 {
-		usable := min(len(mistakes), 5)
-		for _, mistake := range mistakes[:usable] {
-			result[0].Items = append(result[0].Items, planItem{
+	studyDays := settings.StudyDays
+	if len(studyDays) == 0 {
+		studyDays = []int{1, 2, 3, 4, 5, 6, 0}
+	}
+	allowed := make(map[int]struct{}, len(studyDays))
+	for _, day := range studyDays {
+		allowed[day] = struct{}{}
+	}
+	weekly := settings.WeeklyMinutes
+	if weekly <= 0 {
+		weekly = 300
+	}
+	dailyBudget := max(15, weekly/max(1, len(studyDays)))
+
+	// The exam itself is an all-day marker; lessons/reviews are scheduled on study days.
+	for _, exam := range exams {
+		for index := range result {
+			if result[index].Date == exam.Day {
+				result[index].Items = append(result[index].Items, planItem{Kind: "exam", RefID: exam.ID, CourseID: exam.CourseID, Title: exam.Title})
+				break
+			}
+		}
+	}
+	// A linked exam raises the review/lesson priority for its course.
+	examPriority := make(map[string]string)
+	for _, exam := range exams {
+		if exam.CourseID == "" || exam.Day < result[0].Date {
+			continue
+		}
+		if current, ok := examPriority[exam.CourseID]; !ok || exam.Day < current {
+			examPriority[exam.CourseID] = exam.Day
+		}
+	}
+
+	// Reviews (mistakes + due cards) are placed first on eligible days, up to 30% of the day's budget.
+	reviewDay := nextStudyDay(result, today, allowed, 0)
+	if reviewDay >= 0 && len(mistakes) > 0 {
+		reviewBudget := max(5, dailyBudget*3/10)
+		used := 0
+		for _, mistake := range mistakes {
+			if used+5 > reviewBudget && used > 0 {
+				break
+			}
+			result[reviewDay].Items = append(result[reviewDay].Items, planItem{
 				Kind: "review", RefID: mistake.LessonID + ":" + mistake.CheckID,
 				CourseTitle: courseTitleForLesson(views, mistake.LessonID),
 				Title:       "错题回练 · " + mistake.LessonTitle, Minutes: 5, ExpectedDue: true,
 			})
+			used += 5
+			if used >= reviewBudget {
+				break
+			}
 		}
 	}
-	if len(cards) > 0 {
-		result[0].Items = append(result[0].Items, planItem{
-			Kind: "flashcards", Title: fmt.Sprintf("复习 %d 张到期闪卡", len(cards)), Minutes: min(20, 2+len(cards)), ExpectedDue: true,
-		})
+	if reviewDay >= 0 && len(cards) > 0 {
+		reviewBudget := max(10, dailyBudget*3/10)
+		used := 0
+		for _, item := range result[reviewDay].Items {
+			if item.Kind == "review" || item.Kind == "flashcards" {
+				used += item.Minutes
+			}
+		}
+		cardMinutes := min(20, 2+len(cards))
+		if used+cardMinutes <= reviewBudget || used == 0 {
+			result[reviewDay].Items = append(result[reviewDay].Items, planItem{
+				Kind: "flashcards", Title: fmt.Sprintf("复习 %d 张到期闪卡", len(cards)), Minutes: cardMinutes, ExpectedDue: true,
+			})
+		}
 	}
-	for _, view := range views {
+
+	// Stay ahead of exams: a course with the nearest exam goes first, then fair rotation.
+	ordered := append([]courseView(nil), views...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		di, iok := examPriority[ordered[i].ID]
+		dj, jok := examPriority[ordered[j].ID]
+		if iok != jok {
+			return iok
+		}
+		if iok && di != dj {
+			return di < dj
+		}
+		return false
+	})
+	for _, view := range ordered {
 		if view.NextLessonTitle == "" {
 			continue
 		}
 		entry := planItem{
-			Kind: "lesson", RefID: view.NextLessonID, CourseID: view.ID, CourseTitle: view.Title,
+			Kind: "lesson", RefID: view.NextLessonID + view.ID, CourseID: view.ID, CourseTitle: view.Title,
 			CourseEmoji: view.Emoji, Title: view.NextLessonTitle, Minutes: max(5, minutesForNextLesson(view)),
 			LessonID: view.NextLessonID, LessonReady: view.NextLessonReady,
 		}
-		target := findPlanDay(view.Settings, result, today, entry.Minutes)
-		result[target].Items = append(result[target].Items, entry)
+		target := nextCapacityDay(result, today, allowed, dailyBudget, entry.Minutes)
+		if target < 0 {
+			target = reviewDay
+		}
+		if target >= 0 {
+			result[target].Items = append(result[target].Items, entry)
+		}
 	}
 	for index := range result {
 		total := 0
@@ -156,33 +237,33 @@ func (s *Service) buildPlan(views []courseView, mistakes []storage.Mistake, card
 	return result, nil
 }
 
-func findPlanDay(settings course.Settings, days []planDay, today time.Time, minutes int) int {
-	studyDays := settings.StudyDays
-	if len(studyDays) == 0 {
-		studyDays = []int{1, 2, 3, 4, 5, 6, 0}
+func nextStudyDay(days []planDay, today time.Time, allowed map[int]struct{}, fromOffset int) int {
+	for index := fromOffset; index < len(days); index++ {
+		date := today.AddDate(0, 0, index)
+		if _, ok := allowed[int(date.Weekday())]; ok {
+			return index
+		}
 	}
-	allowed := make(map[int]struct{}, len(studyDays))
-	for _, day := range studyDays {
-		allowed[day] = struct{}{}
-	}
-	weekly := settings.WeeklyMinutes
-	if weekly <= 0 {
-		weekly = 120
-	}
-	dailyBudget := max(15, weekly/max(1, len(studyDays)))
+	return -1
+}
+
+func nextCapacityDay(days []planDay, today time.Time, allowed map[int]struct{}, dailyBudget, minutes int) int {
 	for index := range days {
 		date := today.AddDate(0, 0, index)
 		if _, ok := allowed[int(date.Weekday())]; !ok {
 			continue
 		}
-		if len(days[index].Items) >= 4 {
-			continue
+		used := 0
+		for _, item := range days[index].Items {
+			if item.Kind == "lesson" || item.Kind == "review" || item.Kind == "flashcards" {
+				used += item.Minutes
+			}
 		}
-		if days[index].Minutes+minutes <= dailyBudget || len(days[index].Items) == 0 {
+		if used+minutes <= dailyBudget {
 			return index
 		}
 	}
-	return 0
+	return -1
 }
 
 func courseTitleForLesson(views []courseView, lessonID string) string {

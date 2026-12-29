@@ -48,6 +48,7 @@ type Request struct {
 	CheckID   string         `json:"checkId,omitempty"`
 	Prompt    string         `json:"prompt,omitempty"`
 	Payload   map[string]any `json:"payload,omitempty"`
+	Response  string         `json:"response,omitempty"`
 	CreatedAt time.Time      `json:"createdAt"`
 	UpdatedAt time.Time      `json:"updatedAt"`
 }
@@ -55,7 +56,7 @@ type Request struct {
 func (r *Request) Normalize() error {
 	r.Kind = strings.ToLower(clean(r.Kind, 32))
 	switch r.Kind {
-	case "intake", "question", "reexplain", "correction", "check_item":
+	case "intake", "question", "reexplain", "correction", "check_item", "practice", "project", "sheet":
 	default:
 		return fmt.Errorf("unsupported request kind %q", r.Kind)
 	}
@@ -74,7 +75,7 @@ func (r *Request) Normalize() error {
 	r.StepID = clean(r.StepID, 120)
 	r.CheckID = clean(r.CheckID, 120)
 	r.Prompt = clean(r.Prompt, 8000)
-	if r.Kind != "intake" && r.Prompt == "" && r.Kind != "reexplain" {
+	if (r.Kind == "question" || r.Kind == "correction" || r.Kind == "check_item") && r.Prompt == "" {
 		return errors.New("request prompt is required")
 	}
 	if r.Payload == nil {
