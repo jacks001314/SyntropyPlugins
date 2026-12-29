@@ -144,7 +144,7 @@ func (s *Service) createPaper(ctx context.Context, raw json.RawMessage) (any, er
 }
 
 // generatePaperItems keeps each model round small enough to finish inside the
-// host's roughly 60-second model.stream budget, then merges and deduplicates.
+// Node-local agent.chat output budget, then merges and deduplicates.
 func (s *Service) generatePaperItems(ctx context.Context, value course.Course, record examRecord, title string, request paperCreateRequest, outline string) ([]exam.Item, error) {
 	perChunk := 2
 	chunks := (request.Count + perChunk - 1) / perChunk

@@ -115,6 +115,7 @@ export const template = String.raw`<div class="app">
       <section class="view" id="view-course" aria-label="课程详情">
         <div class="course-detail-head" id="course-detail-head"></div>
         <div class="course-edit-entry" id="course-edit-entry"></div>
+        <div id="course-job-panel" class="course-job-panel" hidden></div>
         <div id="course-editor" class="course-editor" hidden></div>
         <div class="course-detail-grid">
           <div id="course-outline" class="outline-stack"></div>
@@ -395,8 +396,8 @@ export const template = String.raw`<div class="app">
             <div class="about-brand"><span class="about-logo">🎓</span><div><strong>AI 教师黑板</strong><small>开窍 · AI 私人老师</small></div></div>
             <p class="muted">交互方式与视觉风格对齐开源项目 <a href="https://github.com/BaronCyrus/dsh-aha-tutor" target="_blank" rel="noopener noreferrer">BaronCyrus/dsh-aha-tutor</a>（MIT License）。由 Syntropy 官方维护为 V2 插件。</p>
             <div class="about-meta"><span>版本</span><strong id="about-version">0.5.0</strong></div>
-            <div class="about-meta"><span>数据存储</span><strong id="about-storage">本机 SQLite · schema 7</strong></div>
-            <div class="about-meta"><span>模型能力</span><strong>宿主 model.stream（真实模型）</strong></div>
+            <div class="about-meta"><span>数据存储</span><strong id="about-storage">本机 SQLite · schema 9</strong></div>
+            <div class="about-meta"><span>模型能力</span><strong>宿主 agent.chat（真实模型）</strong></div>
             <div class="about-meta"><span>公式渲染</span><strong>KaTeX 0.16 离线打包</strong></div>
           </section>
           <section class="panel about-card">

@@ -60,6 +60,18 @@ type Unit struct {
 	Lectures   []Lecture `json:"lectures"`
 }
 
+// SkeletonUnit is one planned unit of a systematic course before its lectures
+// and lessons are written out. It is kept on the course document so the UI and
+// resumable expansion jobs share the same durable plan.
+type SkeletonUnit struct {
+	ID         string   `json:"id,omitempty"`
+	Title      string   `json:"title"`
+	Summary    string   `json:"summary,omitempty"`
+	Objectives []string `json:"objectives,omitempty"`
+	Points     []string `json:"points,omitempty"`
+	Lessons    int      `json:"lessons"`
+}
+
 type IntakeOption struct {
 	ID     string `json:"id"`
 	Label  string `json:"label"`
@@ -123,24 +135,26 @@ type CheatSheet struct {
 }
 
 type Course struct {
-	ID          string       `json:"id,omitempty"`
-	Title       string       `json:"title"`
-	Subtitle    string       `json:"subtitle,omitempty"`
-	Emoji       string       `json:"emoji,omitempty"`
-	Summary     string       `json:"summary,omitempty"`
-	Goal        string       `json:"goal,omitempty"`
-	Language    string       `json:"language,omitempty"`
-	Level       string       `json:"level,omitempty"`
-	Status      string       `json:"status,omitempty"`
-	Settings    Settings     `json:"settings,omitempty"`
-	Units       []Unit       `json:"units"`
-	Projects    []Project    `json:"projects,omitempty"`
-	Intake      *Intake      `json:"intake,omitempty"`
-	Sheets      []CheatSheet `json:"sheets,omitempty"`
-	Materials   []Material   `json:"materials,omitempty"`
-	CreatedAt   time.Time    `json:"createdAt,omitempty"`
-	UpdatedAt   time.Time    `json:"updatedAt,omitempty"`
-	ConfirmedAt time.Time    `json:"confirmedAt,omitempty"`
+	ID          string         `json:"id,omitempty"`
+	Title       string         `json:"title"`
+	Subtitle    string         `json:"subtitle,omitempty"`
+	Emoji       string         `json:"emoji,omitempty"`
+	Summary     string         `json:"summary,omitempty"`
+	Goal        string         `json:"goal,omitempty"`
+	Language    string         `json:"language,omitempty"`
+	Level       string         `json:"level,omitempty"`
+	Status      string         `json:"status,omitempty"`
+	Scope       string         `json:"scope,omitempty"`
+	Settings    Settings       `json:"settings,omitempty"`
+	Units       []Unit         `json:"units"`
+	Skeleton    []SkeletonUnit `json:"skeleton,omitempty"`
+	Projects    []Project      `json:"projects,omitempty"`
+	Intake      *Intake        `json:"intake,omitempty"`
+	Sheets      []CheatSheet   `json:"sheets,omitempty"`
+	Materials   []Material     `json:"materials,omitempty"`
+	CreatedAt   time.Time      `json:"createdAt,omitempty"`
+	UpdatedAt   time.Time      `json:"updatedAt,omitempty"`
+	ConfirmedAt time.Time      `json:"confirmedAt,omitempty"`
 }
 
 func (c *Course) Normalize() error {
@@ -168,7 +182,7 @@ func (c *Course) Normalize() error {
 	if c.Status == "" {
 		c.Status = "draft"
 	}
-	if c.Status != "intake" && c.Status != "blueprint" && c.Status != "draft" && c.Status != "ready" && c.Status != "archived" {
+	if c.Status != "intake" && c.Status != "blueprint" && c.Status != "draft" && c.Status != "skeleton" && c.Status != "ready" && c.Status != "archived" {
 		return fmt.Errorf("unsupported course status %q", c.Status)
 	}
 	c.Settings.Timeline = strings.ToLower(clean(c.Settings.Timeline, 32))
@@ -229,6 +243,18 @@ func (c *Course) Normalize() error {
 		c.Sheets = []CheatSheet{}
 		c.Materials = normalizeMaterials(c.Materials)
 		return nil
+	}
+	if c.Status == "skeleton" {
+		if err := normalizeSkeleton(c); err != nil {
+			return err
+		}
+		if len(c.Units) == 0 {
+			c.Materials = normalizeMaterials(c.Materials)
+			if err := normalizeProjects(c); err != nil {
+				return err
+			}
+			return nil
+		}
 	}
 	if len(c.Units) == 0 || len(c.Units) > 24 {
 		return errors.New("course requires between 1 and 24 units")
@@ -311,6 +337,43 @@ func (c *Course) Normalize() error {
 		return err
 	}
 	normalizeSheets(c)
+	return nil
+}
+
+func normalizeSkeleton(c *Course) error {
+	if len(c.Skeleton) == 0 {
+		return errors.New("system course skeleton requires between 1 and 24 units")
+	}
+	if len(c.Skeleton) > 24 {
+		c.Skeleton = c.Skeleton[:24]
+	}
+	seen := map[string]struct{}{}
+	plannedLessons := 0
+	for index := range c.Skeleton {
+		unit := &c.Skeleton[index]
+		unit.ID = ensureID(&unit.ID, fmt.Sprintf("ske-%d", index+1))
+		if _, duplicate := seen[unit.ID]; duplicate {
+			unit.ID = fmt.Sprintf("ske-%d-%d", index+1, len(seen)+1)
+		}
+		seen[unit.ID] = struct{}{}
+		unit.Title = clean(unit.Title, 300)
+		if unit.Title == "" {
+			unit.Title = fmt.Sprintf("单元 %d", index+1)
+		}
+		unit.Summary = clean(unit.Summary, 1600)
+		unit.Objectives = cleanList(unit.Objectives, 8, 600)
+		unit.Points = cleanList(unit.Points, 20, 300)
+		if unit.Lessons < 1 {
+			unit.Lessons = 1
+		}
+		if unit.Lessons > 24 {
+			unit.Lessons = 24
+		}
+		plannedLessons += unit.Lessons
+	}
+	if plannedLessons > 160 {
+		return errors.New("system course skeleton plans more than 160 lessons")
+	}
 	return nil
 }
 
@@ -441,9 +504,19 @@ func normalizeProjects(c *Course) error {
 	if len(c.Projects) > 8 {
 		c.Projects = c.Projects[:8]
 	}
-	units := make(map[string]struct{}, len(c.Units))
+	units := make(map[string]struct{}, len(c.Units)+len(c.Skeleton))
 	for _, unit := range c.Units {
 		units[unit.ID] = struct{}{}
+	}
+	// During skeleton -> blueprint expansion, projects already reference the
+	// planned unit ids (unt-N) before the full unit outlines exist. Keep those
+	// links valid until the corresponding units are expanded and saved.
+	for index, unit := range c.Skeleton {
+		id := unit.ID
+		if id == "" {
+			id = fmt.Sprintf("unt-%d", index+1)
+		}
+		units[id] = struct{}{}
 	}
 	projects := make([]Project, 0, len(c.Projects))
 	seen := map[string]struct{}{}
@@ -564,6 +637,11 @@ func (c Course) TotalLessons() int {
 	for _, unit := range c.Units {
 		for _, lecture := range unit.Lectures {
 			total += len(lecture.Lessons)
+		}
+	}
+	if total == 0 && c.Status == "skeleton" {
+		for _, unit := range c.Skeleton {
+			total += unit.Lessons
 		}
 	}
 	return total

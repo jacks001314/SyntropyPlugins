@@ -129,11 +129,12 @@ func TestCraftIntakeBlueprintLessonPracticeAndAdaptiveFlow(t *testing.T) {
 			Role    string `json:"role"`
 			Content string `json:"content"`
 		} `json:"messages"`
-		MaxTokens int    `json:"maxOutputTokens"`
-		Reasoning string `json:"reasoningEffort"`
 	}](t, (*calls)[0])
-	if len(q.Messages) != 2 || q.Messages[0].Role != "system" || q.Messages[1].Role != "user" || !strings.Contains(q.Messages[1].Content, "线性代数") || !strings.Contains(q.Messages[0].Content, "只返回合法 JSON") || q.MaxTokens != 5500 || q.Reasoning != "none" {
+	if len(q.Messages) != 2 || q.Messages[0].Role != "system" || q.Messages[1].Role != "user" || !strings.Contains(q.Messages[1].Content, "线性代数") || !strings.Contains(q.Messages[0].Content, "只返回合法 JSON") {
 		t.Fatalf("weak intake request: %+v", q)
+	}
+	if (*calls)[0].Capability != "agent" || (*calls)[0].Method != "chat" || strings.Contains(string((*calls)[0].Params), "maxOutputTokens") || strings.Contains(string((*calls)[0].Params), "reasoningEffort") {
+		t.Fatalf("intake did not use unconstrained agent.chat: %s", (*calls)[0].Params)
 	}
 	// Repeat start with same key must reuse the draft instead of charging another intake question call.
 	callOK(t, service, "teacher.craft_start", map[string]any{"goal": "帮我学习线性代数的课程", "mode": "course", "idempotencyKey": "la-intake-1"})
@@ -163,11 +164,9 @@ func TestCraftIntakeBlueprintLessonPracticeAndAdaptiveFlow(t *testing.T) {
 			Role    string `json:"role"`
 			Content string `json:"content"`
 		} `json:"messages"`
-		MaxTokens int    `json:"maxOutputTokens"`
-		Reasoning string `json:"reasoningEffort"`
 	}](t, (*calls)[1])
-	if bpPrompt.MaxTokens != 6000 || bpPrompt.Reasoning != "none" {
-		t.Fatalf("blueprint budget = %+v", bpPrompt)
+	if (*calls)[1].Capability != "agent" || (*calls)[1].Method != "chat" || strings.Contains(string((*calls)[1].Params), "reasoningEffort") {
+		t.Fatalf("blueprint did not use unconstrained agent.chat: %s", (*calls)[1].Params)
 	}
 	if !strings.Contains(bpPrompt.Messages[1].Content, "最好结合代码") || !strings.Contains(bpPrompt.Messages[1].Content, "机器学习") || !strings.Contains(bpPrompt.Messages[1].Content, "1 个贴合") || !strings.Contains(bpPrompt.Messages[1].Content, "rubric") {
 		t.Fatalf("blueprint prompt ignored interview: %s", bpPrompt.Messages[1].Content)
@@ -205,9 +204,8 @@ func TestCraftIntakeBlueprintLessonPracticeAndAdaptiveFlow(t *testing.T) {
 			Role    string `json:"role"`
 			Content string `json:"content"`
 		} `json:"messages"`
-		MaxTokens int `json:"maxOutputTokens"`
 	}](t, (*calls)[2])
-	if lessonPrompt.MaxTokens != 5000 || !strings.Contains(lessonPrompt.Messages[1].Content, "访谈") || !strings.Contains(lessonPrompt.Messages[1].Content, "Gram–Schmidt") || !strings.Contains(lessonPrompt.Messages[1].Content, "8 个教学步骤") {
+	if (*calls)[2].Capability != "agent" || (*calls)[2].Method != "chat" || !strings.Contains(lessonPrompt.Messages[1].Content, "访谈") || !strings.Contains(lessonPrompt.Messages[1].Content, "Gram–Schmidt") || !strings.Contains(lessonPrompt.Messages[1].Content, "8 个教学步骤") {
 		t.Fatalf("lesson prompt missing adaptive context: %s", lessonPrompt.Messages[1].Content)
 	}
 	callOK(t, service, "teacher.lesson_generate", map[string]any{"courseId": courseID, "outlineLessonId": firstOutline.ID, "idempotencyKey": "lesson-1"})
@@ -244,9 +242,8 @@ func TestCraftIntakeBlueprintLessonPracticeAndAdaptiveFlow(t *testing.T) {
 			Role    string `json:"role"`
 			Content string `json:"content"`
 		} `json:"messages"`
-		MaxTokens int `json:"maxOutputTokens"`
 	}](t, (*calls)[3])
-	if !strings.Contains(promptParams.Messages[1].Content, "只练一个知识点") || !strings.Contains(promptParams.Messages[1].Content, label) || promptParams.MaxTokens != maxPracticeTokens(5) {
+	if !strings.Contains(promptParams.Messages[1].Content, "只练一个知识点") || !strings.Contains(promptParams.Messages[1].Content, label) || (*calls)[3].Capability != "agent" || (*calls)[3].Method != "chat" {
 		t.Fatalf("practice prompt = %s", promptParams.Messages[1].Content)
 	}
 	againRaw := callRawJSON(t, service, "teacher.practice_generate", map[string]any{"courseId": courseID, "lessonId": lessonID, "mode": "drill", "focus": label, "conceptIds": []string{conceptID}, "count": 5, "idempotencyKey": "drill-1"})
@@ -305,16 +302,14 @@ func TestCraftIntakeBlueprintLessonPracticeAndAdaptiveFlow(t *testing.T) {
 			Role    string `json:"role"`
 			Content string `json:"content"`
 		} `json:"messages"`
-		MaxTokens int `json:"maxOutputTokens"`
 	}
 	reviseReq = decodeHostParams[struct {
 		Messages []struct {
 			Role    string `json:"role"`
 			Content string `json:"content"`
 		} `json:"messages"`
-		MaxTokens int `json:"maxOutputTokens"`
 	}](t, (*calls)[6])
-	if reviseReq.MaxTokens != 6000 || !strings.Contains(reviseReq.Messages[1].Content, "加强基础并减少推导") || !strings.Contains(reviseReq.Messages[1].Content, "现有课程标题") {
+	if (*calls)[6].Capability != "agent" || (*calls)[6].Method != "chat" || !strings.Contains(reviseReq.Messages[1].Content, "加强基础并减少推导") || !strings.Contains(reviseReq.Messages[1].Content, "现有课程标题") {
 		t.Fatalf("revision prompt did not carry current blueprint and instruction: %#v", reviseReq)
 	}
 	preApply := callValue[courseView](t, service, "teacher.course_get", map[string]any{"courseId": courseID})
@@ -411,12 +406,17 @@ func TestGenerateJSONRepairsOnceAndSurfacesInvalidOutput(t *testing.T) {
 		t.Fatalf("invalid blueprint was persisted: %#v", after)
 	}
 
-	// Transient model errors are surfaced to the caller (the draft remains in storage).
+	// Transient model errors are surfaced as a soft failure while the draft remains in storage.
 	service3, _ := newTestService(t)
 	calls3 := &[]chatHostCall{}
 	host3 := &craftTestHost{t: t, calls: calls3, replies: []string{testQuestionsJSON}, errs: []error{errors.New("provider temporarily unavailable")}}
 	host3.install(service3)
-	if _, err := service3.Handle(context.Background(), "teacher.craft_start", json.RawMessage(`{"goal":"线性代数","mode":"course"}`)); err == nil || !strings.Contains(err.Error(), "temporarily unavailable") {
-		t.Fatalf("model error swallowed: %v", err)
+	failedStart, err := service3.Handle(context.Background(), "teacher.craft_start", json.RawMessage(`{"goal":"线性代数","mode":"course"}`))
+	if err != nil {
+		t.Fatalf("craft_start returned hard error for model failure: %v", err)
+	}
+	encodedStart, _ := json.Marshal(failedStart)
+	if !strings.Contains(string(encodedStart), "temporarily unavailable") || !strings.Contains(string(encodedStart), `"ok":false`) {
+		t.Fatalf("model error swallowed: %s", encodedStart)
 	}
 }

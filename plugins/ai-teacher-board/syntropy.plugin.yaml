@@ -1,6 +1,6 @@
 schemaVersion: syntropy.plugin/v2
 id: syntropy.ai-teacher-board
-version: 0.3.3
+version: 0.5.0
 publisher: syntropy
 displayName: AI 教师黑板
 icon: icon.svg
@@ -37,6 +37,15 @@ agent:
     - name: teacher-lesson-append
       method: teacher.lesson_append
       description: Append validated teaching steps or corrections. Params root is {lessonId, idempotencyKey, steps:[{id, title, say, ops:[...]}]}; board teaching steps should include at least one ops item.
+    - name: teacher-lesson-generate
+      method: teacher.lesson_generate
+      description: Prepare and persist a structured whiteboard lesson on demand from its course outline, with verified steps, checks and learner context.
+    - name: teacher-practice-generate
+      method: teacher.practice_generate
+      description: Generate durable practice questions for a lesson or a unit quiz from the course blueprint.
+    - name: teacher-flashcard-generate
+      method: teacher.flashcard_generate
+      description: Generate a spaced-repetition flashcard deck for a course unit.
     - name: teacher-lesson-list
       method: teacher.lesson_list
       description: List durable lessons and optional search results, including study state.
@@ -88,6 +97,21 @@ agent:
     - name: teacher-dashboard
       method: teacher.dashboard
       description: Read the home dashboard, continue-learning courses, today's agenda, pending requests and learner state.
+    - name: teacher-craft-start
+      method: teacher.craft_start
+      description: Start a tailored course draft and generate subject-specific intake questions through Node-local agent.chat with durable job progress.
+    - name: teacher-craft-blueprint
+      method: teacher.craft_blueprint
+      description: Turn the learner's intake answers into a validated, editable units-lectures-lessons blueprint with projects.
+    - name: teacher-blueprint-revise
+      method: teacher.blueprint_revise
+      description: Propose a complete revised course blueprint from a one-line instruction without overwriting the live course.
+    - name: teacher-blueprint-apply
+      method: teacher.blueprint_apply
+      description: Apply a pending blueprint proposal while preserving classroom learning evidence.
+    - name: teacher-sheet-create
+      method: teacher.sheet_create
+      description: Save a unit's structured knowledge quick-reference sheet on its course.
     - name: teacher-practice-create
       method: teacher.practice_create
       description: Create a practice set. Params root is {idempotencyKey, practice:{courseId,lessonId,title,items:[...]}}.
@@ -150,10 +174,41 @@ app:
       description: Read one lesson including answer keys.
     - method: teacher.lesson_export
       description: Export a lesson as Markdown.
+    - method: teacher.lesson_generate
+      description: Prepare and persist a structured whiteboard lesson from its course outline.
+    - method: teacher.practice_generate
+      description: Generate durable practice questions for a lesson or a unit quiz.
+    - method: teacher.flashcard_generate
+      description: Generate a spaced-repetition flashcard deck for a unit.
     - method: teacher.course_list
       description: List stored courses.
+    - method: teacher.course_create
+      description: Create a durable course blueprint.
+    - method: teacher.course_update
+      description: Confirm or update a durable course blueprint.
     - method: teacher.course_get
       description: Read one course blueprint with classroom progress.
+    - method: teacher.craft_start
+      description: Start a tailored course draft and generate subject-specific intake questions with streaming job progress.
+    - method: teacher.craft_blueprint
+      description: Turn intake answers into a validated editable course blueprint inside a resumable job.
+    - method: teacher.craft_skeleton
+      description: Build the durable system-course skeleton first, then expand one unit per craft_expand call with resumable progress.
+    - method: teacher.craft_expand
+      description: Expand the next unfinished unit of a systematic course with durable progress.
+    - method: teacher.job_get
+      description: Read one durable generation job and its progress, partial output or error.
+    - method: teacher.job_list
+      description: List durable generation jobs, optionally for one course.
+    - method: teacher.job_cancel
+      description: Cancel a running generation job while keeping its partial progress.
+    - method: teacher.job_resume
+      description: Resume an interrupted generation job from its last persisted checkpoint.
+    - method: teacher.blueprint_revise
+    - method: teacher.blueprint_apply
+      description: Turn intake answers into a validated editable course blueprint.
+    - method: teacher.sheet_create
+      description: Save a unit knowledge quick-reference sheet.
     - method: teacher.session_start
       description: Start or resume a classroom session.
     - method: teacher.session_current
@@ -198,6 +253,66 @@ app:
       description: Send one learner message and stream the teacher reply as delta events.
     - method: teacher.chat_clear
       description: Clear plugin-owned teacher conversation history.
+    - method: teacher.lesson_aside
+      description: Generate and persist a whiteboard aside anchored to the current teaching step.
+    - method: teacher.aside_list
+      description: List saved whiteboard asides for a lesson.
+    - method: teacher.assist_generate
+      description: Generate a structured whiteboard answer for instant questions and save the thread turn.
+    - method: teacher.material_upload
+      description: Add a durable text material to the learner library.
+    - method: teacher.material_get
+      description: Read one library material with its full text.
+    - method: teacher.material_delete
+      description: Remove a library material.
+    - method: teacher.material_digest
+      description: Generate and save a structured digest for a library material.
+    - method: teacher.studio_generate
+      description: Generate durable study materials from the library or a course unit.
+    - method: teacher.studio_list
+      description: List saved study materials by kind.
+    - method: teacher.studio_get
+      description: Read one saved study material.
+    - method: teacher.studio_delete
+      description: Delete one saved study material.
+    - method: teacher.short_generate
+      description: Generate and persist a two-minute whiteboard short.
+    - method: teacher.short_list
+      description: List saved whiteboard shorts.
+    - method: teacher.short_get
+      description: Read one saved whiteboard short.
+    - method: teacher.settings_get
+      description: Read learner UI and board display settings.
+    - method: teacher.settings_update
+      description: Update learner UI and board display settings.
+    - method: teacher.plan_save
+      description: Save weekly study minutes and study days for planning.
+    - method: teacher.plan_add_exam
+      description: Add an exam date to the learning plan.
+    - method: teacher.plan_remove_exam
+      description: Remove an exam from the learning plan.
+    - method: teacher.plan_toggle_item
+      description: Mark or unmark a learning plan item as completed.
+    - method: teacher.exam_notes
+      description: Save preparation notes for an exam in the learning plan.
+    - method: teacher.paper_create
+      description: Generate a durable timed mock paper for an exam or course from the confirmed course blueprint.
+    - method: teacher.paper_list
+      description: List saved mock papers with progress and scores.
+    - method: teacher.paper_start
+      description: Start or resume a mock paper, recording its start time.
+    - method: teacher.paper_get
+      description: Read one mock paper with saved answers; finished papers include grading and explanations.
+    - method: teacher.paper_answer
+      description: Save an answer to one mock paper question, optionally auto-grading it.
+    - method: teacher.paper_finish
+      description: Submit and grade a mock paper with per-question results.
+    - method: teacher.paper_delete
+      description: Delete a saved mock paper.
+    - method: teacher.project_get
+      description: Read one course project with milestones, rubric and saved submissions.
+    - method: teacher.project_submit
+      description: Save a project submission for teacher review with rubric criteria recorded.
 views:
   - id: workbench
     kind: app
@@ -206,7 +321,8 @@ permissions:
   required:
     - plugin.data.write
     - agent.chat
+    - agent.cancel
 data:
   mode: node-local
   singleWriter: true
-  schemaVersion: 4
+  schemaVersion: 9

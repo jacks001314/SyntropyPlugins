@@ -249,78 +249,7 @@ type craftBlueprintRequest struct {
 }
 
 func (s *Service) craftBlueprint(ctx context.Context, raw json.RawMessage) (any, error) {
-	var request craftBlueprintRequest
-	if err := decodeStrict(raw, &request); err != nil {
-		return nil, err
-	}
-	request.CourseID = strings.TrimSpace(request.CourseID)
-	if request.CourseID == "" {
-		return nil, errors.New("courseId is required")
-	}
-	existing, err := s.store.GetCourse(ctx, request.CourseID)
-	if err != nil {
-		return nil, err
-	}
-	if existing.Status != "intake" && existing.Status != "blueprint" {
-		return nil, errors.New("course has already been confirmed")
-	}
-	if request.Timeline != "" {
-		existing.Settings.Timeline = request.Timeline
-	}
-	if request.Size != "" {
-		existing.Settings.Size = request.Size
-	}
-	if request.WeeklyMinutes > 0 {
-		existing.Settings.WeeklyMinutes = request.WeeklyMinutes
-	}
-	if request.Deadline != "" {
-		existing.Settings.Deadline = request.Deadline
-	}
-	if existing.Intake == nil {
-		existing.Intake = &course.Intake{}
-	}
-	if existing.Intake.Answers == nil {
-		existing.Intake.Answers = map[string]course.IntakeAnswer{}
-	}
-	for key, answer := range request.Answers {
-		existing.Intake.Answers[key] = answer
-	}
-	existing.Intake.At = s.now()
-	if err := existing.Normalize(); err != nil {
-		return nil, err
-	}
-	// Save the cleaned answers before spending model tokens, so the interview is durable even if generation fails.
-	if _, err := s.store.UpdateCourse(ctx, existing, s.now()); err != nil {
-		return nil, err
-	}
-	prompt := buildBlueprintPrompt(existing)
-	resultRaw, err := s.generateJSONWithOptions(ctx, "blueprint", existing, prompt, generateOptions{MaxTokens: 6000, Effort: "none"}, func(parsed json.RawMessage) error {
-		_, convertErr := constructBlueprint(existing, parsed)
-		return convertErr
-	})
-	if err != nil {
-		return map[string]any{"ok": false, "course": s.courseViewFor(existing), "error": err.Error()}, nil
-	}
-	proposal, err := constructBlueprint(existing, resultRaw)
-	if err != nil {
-		return map[string]any{"ok": false, "course": s.courseViewFor(existing), "error": err.Error()}, nil
-	}
-	proposal.ID = existing.ID
-	proposal.Goal = existing.Goal
-	proposal.Language = "zh-CN"
-	proposal.Status = "blueprint"
-	proposal.Settings = existing.Settings
-	proposal.Intake = existing.Intake
-	proposal.Materials = existing.Materials
-	proposal.CreatedAt = existing.CreatedAt
-	if err := proposal.Normalize(); err != nil {
-		return nil, err
-	}
-	updated, err := s.store.UpdateCourse(ctx, proposal, s.now())
-	if err != nil {
-		return nil, err
-	}
-	return map[string]any{"ok": true, "course": s.courseViewFor(updated), "proposal": s.courseViewFor(updated)}, nil
+	return s.craftBlueprintWithJob(ctx, raw)
 }
 
 func buildBlueprintPrompt(value course.Course) string {
@@ -521,24 +450,19 @@ type generateOptions struct {
 }
 
 func (s *Service) generateJSON(ctx context.Context, stage string, value course.Course, user string, maxTokens int, validate func(json.RawMessage) error) (json.RawMessage, error) {
-	return s.generateJSONWithOptions(ctx, stage, value, user, generateOptions{MaxTokens: maxTokens}, validate)
+	return s.generateJSONWithProgress(ctx, trackerFromContext(ctx), stage, value, user, validate)
 }
 
-// generateJSONWithOptions asks the host model for strict JSON and gives the
-// model one chance to repair malformed or schema-invalid output. The validator
-// runs on the parsed value, so a syntactically valid but empty lesson outline
-// is fed back to the model instead of being saved as a shallow course.
 func (s *Service) generateJSONWithOptions(ctx context.Context, stage string, value course.Course, user string, options generateOptions, validate func(json.RawMessage) error) (json.RawMessage, error) {
+	return s.generateJSONWithProgress(ctx, trackerFromContext(ctx), stage, value, user, validate)
+}
+
+// generateJSONWithProgress asks the Node-local agent.chat capability for
+// strict JSON, forwards streaming deltas to the durable job when present, and
+// gives the model one repair attempt for malformed or schema-invalid output.
+func (s *Service) generateJSONWithProgress(ctx context.Context, tracker *jobTracker, stage string, value course.Course, user string, validate func(json.RawMessage) error) (json.RawMessage, error) {
 	if s.hostCaller != nil {
 		ctx = pluginruntime.WithHostCaller(ctx, s.hostCaller)
-	}
-	maxTokens := options.MaxTokens
-	if maxTokens <= 0 {
-		maxTokens = 4000
-	}
-	effort := strings.TrimSpace(options.Effort)
-	if effort == "" {
-		effort = "none"
 	}
 	system := tutorPersona + "\n" + jsonOnly
 	switch stage {
@@ -557,7 +481,7 @@ func (s *Service) generateJSONWithOptions(ctx context.Context, stage string, val
 	default:
 		system += "\n你是一名擅长首次面谈的导师：先提出最影响课程设计的短选择题。"
 	}
-	text, streamErr := s.streamModel(ctx, system, user, maxTokens, effort)
+	text, streamErr := s.streamWithProgress(ctx, tracker, stage, system, user, nil)
 	if streamErr != nil {
 		if partial, parseErr := extractJSONObject(text); parseErr == nil {
 			if validateErr := validate(partial); validateErr == nil {
@@ -578,7 +502,7 @@ func (s *Service) generateJSONWithOptions(ctx context.Context, stage string, val
 		return nil, ctx.Err()
 	}
 	repairUser := user + "\n\n<previous_reply>\n" + bounded(text, 12000) + "\n</previous_reply>\n上一次输出未通过校验： " + bounded(checkErr.Error(), 700) + "\n请重新返回完整且合法的 JSON，严格遵循要求的字段名，不要代码围栏或解释。"
-	second, err := s.streamModel(ctx, system, repairUser, maxTokens, effort)
+	second, err := s.streamWithProgress(ctx, tracker, stage, system, repairUser, nil)
 	if err != nil {
 		return nil, friendlyModelError(err)
 	}
@@ -601,15 +525,18 @@ func friendlyModelError(err error) error {
 	message := strings.ToLower(err.Error())
 	switch {
 	case strings.Contains(message, "timed out") || strings.Contains(message, "timeout"):
-		return fmt.Errorf("模型响应超时（宿主上限约 60 秒）: %w", err)
+		return fmt.Errorf("模型响应超时，请稍后重试或继续未完成的生成: %w", err)
 	case strings.Contains(message, "returned no text") || strings.Contains(message, "no content"):
-		return fmt.Errorf("模型没有返回正文（可能把输出预算耗在推理上）: %w", err)
+		return fmt.Errorf("模型没有返回正文，请重试: %w", err)
 	default:
 		return err
 	}
 }
 
-func (s *Service) streamModel(ctx context.Context, system, user string, maxTokens int, effort string) (string, error) {
+// streamWithProgress calls Node-local agent.chat. Unlike the legacy model.*
+// gateway it has no per-call maxOutputTokens or forced reasoningEffort; the
+// Node profile decides output length and reasoning budget.
+func (s *Service) streamWithProgress(ctx context.Context, tracker *jobTracker, stage, system, user string, onDelta func(string)) (string, error) {
 	if s.hostCaller != nil {
 		ctx = pluginruntime.WithHostCaller(ctx, s.hostCaller)
 	}
@@ -618,24 +545,32 @@ func (s *Service) streamModel(ctx context.Context, system, user string, maxToken
 		messages = append(messages, map[string]string{"role": "system", "content": system})
 	}
 	messages = append(messages, map[string]string{"role": "user", "content": user})
-	params := map[string]any{
-		"messages":        messages,
-		"maxOutputTokens": maxTokens,
-	}
-	if strings.TrimSpace(effort) != "" {
-		params["reasoningEffort"] = effort
-	}
 	var streamed strings.Builder
-	result, err := pluginruntime.CallHost(ctx, pluginruntime.HostRequest{Capability: "model", Method: "stream", Params: params}, func(event pluginruntime.HostEvent) {
+	seq := uint64(0)
+	result, err := pluginruntime.AgentChat(ctx, map[string]any{"messages": messages}, func(event pluginruntime.HostEvent) {
 		if event.Event != "delta" {
 			return
 		}
 		var delta struct {
 			Text string `json:"text"`
 		}
-		if json.Unmarshal(event.Data, &delta) == nil {
-			streamed.WriteString(delta.Text)
+		if json.Unmarshal(event.Data, &delta) != nil || delta.Text == "" {
+			return
 		}
+		streamed.WriteString(delta.Text)
+		if tracker != nil {
+			tracker.delta(delta.Text)
+			if stage == "blueprint" && strings.EqualFold(tracker.job.Kind, "blueprint") {
+				if preview := streamingOutlinePreview(streamed.String()); preview != nil {
+					tracker.setPreview(preview, "blueprint")
+				}
+			}
+		}
+		if onDelta != nil {
+			onDelta(delta.Text)
+		}
+		seq++
+		_ = pluginruntime.Emit(ctx, "delta", seq, map[string]any{"text": delta.Text, "stage": stage}, false)
 	})
 	if err != nil {
 		return streamed.String(), err
@@ -650,6 +585,58 @@ func (s *Service) streamModel(ctx context.Context, system, user string, maxToken
 		return text, nil
 	}
 	return "", errors.New("model returned no content")
+}
+
+func streamingOutlinePreview(partial string) map[string]any {
+	text := strings.TrimSpace(partial)
+	if !strings.Contains(text, "\"title\"") && !strings.Contains(text, "\"units\"") {
+		return nil
+	}
+	title := ""
+	if index := strings.Index(text, "\"title\""); index >= 0 {
+		rest := text[index+len("\"title\""):]
+		if colon := strings.IndexByte(rest, ':'); colon >= 0 {
+			rest = strings.TrimSpace(rest[colon+1:])
+			if len(rest) > 0 && rest[0] == '"' {
+				rest = rest[1:]
+				if end := strings.IndexByte(rest, '"'); end >= 0 {
+					title = rest[:end]
+				} else {
+					title = tailRunes(rest, 80)
+				}
+			}
+		}
+	}
+	units := make([]string, 0)
+	unitKey := "\"units\""
+	if index := strings.Index(text, unitKey); index >= 0 {
+		rest := text[index+len(unitKey):]
+		for {
+			titleIndex := strings.Index(rest, "\"title\"")
+			if titleIndex < 0 {
+				break
+			}
+			piece := rest[titleIndex+len("\"title\""):]
+			if colon := strings.IndexByte(piece, ':'); colon >= 0 {
+				piece = strings.TrimSpace(piece[colon+1:])
+				if len(piece) > 0 && piece[0] == '"' {
+					piece = piece[1:]
+					if end := strings.IndexByte(piece, '"'); end >= 0 {
+						if value := strings.TrimSpace(piece[:end]); value != "" && value != title {
+							units = append(units, value)
+						}
+					}
+				}
+			}
+			next := rest[titleIndex+len("\"title\""):]
+			if len(next) <= 1 {
+				break
+			}
+			rest = next
+		}
+	}
+	lessonCount := strings.Count(text, "\"estMinutes\"")
+	return map[string]any{"title": title, "units": units, "lessonCount": lessonCount, "streaming": true}
 }
 
 // extractJSONObject is strict on purpose: if the JSON is incomplete or malformed,
@@ -721,7 +708,7 @@ func (s *Service) saveSheet(ctx context.Context, raw json.RawMessage) (any, erro
 		}
 	}
 	prompt.WriteString(`返回 {"title":"速查表标题","sections":[{"heading":"部分标题","items":["一条速查内容，含公式时用 $…$"]}]}，3–6 个 sections。`)
-	generated, err := s.generateJSON(ctx, "sheet", existing, prompt.String(), 5000, func(parsed json.RawMessage) error {
+	generated, err := s.generateJSONWithProgress(ctx, trackerFromContext(ctx), "sheet", existing, prompt.String(), func(parsed json.RawMessage) error {
 		var wire struct {
 			Title    string                `json:"title"`
 			Sections []course.SheetSection `json:"sections"`
@@ -875,7 +862,7 @@ func (s *Service) generateLesson(ctx context.Context, raw json.RawMessage) (any,
 		}
 	}
 	prompt := buildLessonPrompt(value, *unit, *lecture, outline, position)
-	resultRaw, err := s.generateJSON(ctx, "lesson", value, prompt, 5000, func(parsed json.RawMessage) error {
+	resultRaw, err := s.generateJSONWithProgress(ctx, trackerFromContext(ctx), "lesson", value, prompt, func(parsed json.RawMessage) error {
 		_, err := constructLesson(value, *unit, *lecture, outline, parsed)
 		return err
 	})
@@ -934,7 +921,6 @@ func (s *Service) proposeBlueprintRevision(ctx context.Context, raw json.RawMess
 	}
 	base := existing
 	base.Status = "blueprint"
-	probeCtx := ctx
 	var revision course.Course
 	validator := func(parsed json.RawMessage) error {
 		candidate, e := constructBlueprint(base, parsed)
@@ -950,7 +936,7 @@ func (s *Service) proposeBlueprintRevision(ctx context.Context, raw json.RawMess
 		revision = candidate
 		return nil
 	}
-	parsed, err := s.generateJSONWithOptions(probeCtx, "blueprint", base, buildRevisePrompt(base, request.Instruction), generateOptions{MaxTokens: 6000, Effort: "none"}, validator)
+	parsed, err := s.generateJSONWithProgress(ctx, trackerFromContext(ctx), "blueprint", base, buildRevisePrompt(base, request.Instruction), validator)
 	if err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}, nil
 	}

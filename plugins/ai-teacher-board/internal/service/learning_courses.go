@@ -49,34 +49,37 @@ type viewProject struct {
 }
 
 type courseView struct {
-	ID               string              `json:"id"`
-	Title            string              `json:"title"`
-	Subtitle         string              `json:"subtitle,omitempty"`
-	Emoji            string              `json:"emoji,omitempty"`
-	Summary          string              `json:"summary,omitempty"`
-	Goal             string              `json:"goal,omitempty"`
-	Language         string              `json:"language,omitempty"`
-	Level            string              `json:"level,omitempty"`
-	Status           string              `json:"status"`
-	Settings         course.Settings     `json:"settings"`
-	Units            []unitView          `json:"units"`
-	Materials        []course.Material   `json:"materials"`
-	Projects         []viewProject       `json:"projects,omitempty"`
-	Intake           *course.Intake      `json:"intake,omitempty"`
-	Sheets           []course.CheatSheet `json:"sheets,omitempty"`
-	TotalLessons     int                 `json:"totalLessons"`
-	CompletedLessons int                 `json:"completedLessons"`
-	TotalMinutes     int                 `json:"totalMinutes"`
-	ProgressPercent  int                 `json:"progressPercent"`
-	NextLessonID     string              `json:"nextLessonId,omitempty"`
-	NextLessonTitle  string              `json:"nextLessonTitle,omitempty"`
-	NextLessonReady  bool                `json:"nextLessonReady"`
-	ActiveLessonID   string              `json:"activeLessonId,omitempty"`
-	ActiveSessionID  string              `json:"activeSessionId,omitempty"`
-	Source           string              `json:"source"`
-	CreatedAt        time.Time           `json:"createdAt,omitempty"`
-	UpdatedAt        time.Time           `json:"updatedAt,omitempty"`
-	LastStudiedAt    time.Time           `json:"lastStudiedAt,omitempty"`
+	ID               string                `json:"id"`
+	Title            string                `json:"title"`
+	Subtitle         string                `json:"subtitle,omitempty"`
+	Emoji            string                `json:"emoji,omitempty"`
+	Summary          string                `json:"summary,omitempty"`
+	Goal             string                `json:"goal,omitempty"`
+	Language         string                `json:"language,omitempty"`
+	Level            string                `json:"level,omitempty"`
+	Status           string                `json:"status"`
+	Settings         course.Settings       `json:"settings"`
+	Units            []unitView            `json:"units"`
+	Skeleton         []course.SkeletonUnit `json:"skeleton,omitempty"`
+	ExpandedUnits    int                   `json:"expandedUnits"`
+	PlannedUnits     int                   `json:"plannedUnits"`
+	Materials        []course.Material     `json:"materials"`
+	Projects         []viewProject         `json:"projects,omitempty"`
+	Intake           *course.Intake        `json:"intake,omitempty"`
+	Sheets           []course.CheatSheet   `json:"sheets,omitempty"`
+	TotalLessons     int                   `json:"totalLessons"`
+	CompletedLessons int                   `json:"completedLessons"`
+	TotalMinutes     int                   `json:"totalMinutes"`
+	ProgressPercent  int                   `json:"progressPercent"`
+	NextLessonID     string                `json:"nextLessonId,omitempty"`
+	NextLessonTitle  string                `json:"nextLessonTitle,omitempty"`
+	NextLessonReady  bool                  `json:"nextLessonReady"`
+	ActiveLessonID   string                `json:"activeLessonId,omitempty"`
+	ActiveSessionID  string                `json:"activeSessionId,omitempty"`
+	Source           string                `json:"source"`
+	CreatedAt        time.Time             `json:"createdAt,omitempty"`
+	UpdatedAt        time.Time             `json:"updatedAt,omitempty"`
+	LastStudiedAt    time.Time             `json:"lastStudiedAt,omitempty"`
 }
 
 func (s *Service) createCourse(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -287,6 +290,7 @@ func buildStoredCourseView(value course.Course, byOutline map[string]storage.Les
 		ID: value.ID, Title: value.Title, Subtitle: value.Subtitle, Emoji: value.Emoji,
 		Summary: value.Summary, Goal: value.Goal, Language: value.Language, Level: value.Level,
 		Status: value.Status, Settings: value.Settings, Materials: value.Materials,
+		Skeleton: append([]course.SkeletonUnit(nil), value.Skeleton...), ExpandedUnits: len(value.Units), PlannedUnits: len(value.Skeleton),
 		Source: "course", CreatedAt: value.CreatedAt, UpdatedAt: value.UpdatedAt,
 		Units: make([]unitView, 0, len(value.Units)), Intake: value.Intake, Sheets: value.Sheets,
 		Projects: make([]viewProject, 0, len(value.Projects)),
@@ -402,6 +406,11 @@ func buildStoredCourseView(value course.Course, byOutline map[string]storage.Les
 		if entry.LastStudiedAt.After(view.LastStudiedAt) {
 			view.LastStudiedAt = entry.LastStudiedAt
 		}
+	}
+	if view.Status == "skeleton" && len(value.Units) == 0 {
+		// Before expansion there are no concrete outline lessons yet; expose the
+		// planned skeleton lesson count so cards and course headers stay useful.
+		view.TotalLessons = value.TotalLessons()
 	}
 	view.ProgressPercent = percent(view.CompletedLessons, view.TotalLessons)
 	if view.Materials == nil {

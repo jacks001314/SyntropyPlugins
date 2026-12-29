@@ -219,7 +219,7 @@
 
 除上面的手动创建流程外，以下方法直接由插件服务完成模型调用与持久化，Agent 应优先复用它们，避免只看 UI 队列而漏掉用户已经在界面完成的学习记录：
 
-- **定制课程**：`teacher.craft_start {"goal":"…","mode":"course"}` 生成访谈题；`teacher.craft_blueprint {"courseId":"…","answers":{…}}` 生成可编辑蓝图；`teacher.blueprint_revise {"courseId":"…","instruction":"…"}` 给出修改提案，`teacher.blueprint_apply` 应用。模型输出默认 `reasoningEffort=none`，单次预算受宿主约 60 秒上限约束。
+- **定制课程**：`teacher.craft_start {"goal":"…","mode":"course"}` 生成访谈题；`teacher.craft_blueprint {"courseId":"…","answers":{…}}` 生成可编辑蓝图；`teacher.blueprint_revise {"courseId":"…","instruction":"…"}` 给出修改提案，`teacher.blueprint_apply` 应用。模型调用走 Node 本地 `agent.chat`，长度和推理由当前 profile 控制；系统课先 `teacher.craft_skeleton` 建骨架，再逐次 `teacher.craft_expand` 展开单元，所有长任务用 `teacher.job_get` / `job_list` / `job_cancel` / `job_resume` 跟踪、取消和恢复。
 - **按讲生成课堂**：`teacher.lesson_generate {"lessonId":"…","courseId":"…","outlineLessonId":"…"}` 从课程大纲生成并保存带板书、公式与随堂检查的讲次；`teacher.session_start` 打开课堂。
 - **课堂旁支**：`teacher.lesson_aside {"lessonId":"…","sessionId":"…","anchorStepId":"…","kind":"question|reexplain|correction","text":"…"}` 生成并持久化旁支步骤，`teacher.aside_list` 读取；`strategy`（`analogy|visual|example|simpler|deeper`）用于“换个讲法”。
 - **即时答疑**：`teacher.assist_generate {"query":"…","mode":"explain|solve|visualize"}` 生成可播放白板答疑并保存对话。

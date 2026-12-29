@@ -16,7 +16,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const SchemaVersion = 8
+const SchemaVersion = 9
 
 var (
 	ErrNotFound            = errors.New("record not found")
@@ -562,6 +562,46 @@ func (s *Store) migrate(ctx context.Context) error {
 		for _, statement := range statements {
 			if _, err := tx.ExecContext(ctx, statement); err != nil {
 				return fmt.Errorf("migrate teacher database to version 8: %w", err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	if version < 9 {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		statements := []string{
+			`CREATE TABLE IF NOT EXISTS craft_jobs (
+				id TEXT PRIMARY KEY,
+				course_id TEXT NOT NULL DEFAULT '',
+				kind TEXT NOT NULL,
+				status TEXT NOT NULL,
+				phase TEXT NOT NULL DEFAULT '',
+				done INTEGER NOT NULL DEFAULT 0,
+				total INTEGER NOT NULL DEFAULT 0,
+				label TEXT NOT NULL DEFAULT '',
+				partial_text TEXT NOT NULL DEFAULT '',
+				preview_json BLOB,
+				result_json BLOB,
+				error TEXT NOT NULL DEFAULT '',
+				elapsed_ms INTEGER NOT NULL DEFAULT 0,
+				request_id TEXT NOT NULL DEFAULT '',
+				request_json BLOB,
+				created_at_ns INTEGER NOT NULL,
+				updated_at_ns INTEGER NOT NULL,
+				finished_at_ns INTEGER
+			)`,
+			`CREATE INDEX IF NOT EXISTS craft_jobs_course ON craft_jobs(course_id,updated_at_ns DESC)`,
+			`CREATE INDEX IF NOT EXISTS craft_jobs_activity ON craft_jobs(updated_at_ns DESC)`,
+			`UPDATE schema_meta SET version=9 WHERE singleton=1`,
+		}
+		for _, statement := range statements {
+			if _, err := tx.ExecContext(ctx, statement); err != nil {
+				return fmt.Errorf("migrate teacher database to version 9: %w", err)
 			}
 		}
 		if err := tx.Commit(); err != nil {

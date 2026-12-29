@@ -33,6 +33,9 @@ const $all = (selector) => root.querySelectorAll(selector)
     courseTab: 'outline',
     intake: null,
     courseProposal: null,
+    job: null,
+    jobs: [],
+    jobAbort: null,
     session: null,
     sessionNavigating: false,
     mode: 'course',
@@ -298,6 +301,7 @@ const $all = (selector) => root.querySelectorAll(selector)
     $all('[data-view]').forEach((button) => button.classList.toggle('active', button.dataset.view === view))
     document.body?.setAttribute('data-teacher-view', view)
     if (view === 'courses') renderCourses()
+    if (view === 'home' || view === 'course') renderJobPanel()
     if (view === 'practice') renderPractice()
     if (view === 'plan') renderPlan()
     if (view === 'library') renderLibrary()
@@ -860,7 +864,18 @@ const $all = (selector) => root.querySelectorAll(selector)
       const open = node('button', 'btn small', course.status === 'intake' ? '继续访谈' : '查看蓝图')
       open.addEventListener('click', () => withBusy(open, () => openCourse(course.id)))
       actions.appendChild(open)
-      if (course.status === 'blueprint') {
+      if (course.status === 'skeleton') {
+        const expand = node('button', 'btn small primary', '继续展开下一单元')
+        expand.addEventListener('click', () => withBusy(expand, async () => {
+          await openCourse(course.id)
+          state.courseTab = 'outline'
+          renderCourseDetail()
+          await expandSystemCourse(course.id)
+          await refreshAll()
+          renderCourseDetail()
+        }))
+        actions.appendChild(expand)
+      } else if (course.status === 'blueprint') {
         const confirm = node('button', 'btn small primary', '确认并开课')
         confirm.addEventListener('click', () => withBusy(confirm, async () => {
           await openCourse(course.id)
@@ -883,7 +898,7 @@ const $all = (selector) => root.querySelectorAll(selector)
   }
 
   function courseStatusLabel(status) {
-    return { intake: '待回答问题', blueprint: '待确认蓝图', draft: '蓝图草稿', ready: '可学习', archived: '已归档' }[status] || '课程'
+    return { intake: '待回答问题', skeleton: '系统课骨架', blueprint: '待确认蓝图', draft: '蓝图草稿', ready: '可学习', archived: '已归档' }[status] || '课程'
   }
 
   async function openCourse(id) {
@@ -1072,37 +1087,143 @@ const $all = (selector) => root.querySelectorAll(selector)
   async function submitIntakeBlueprint() {
     const intake = state.intake
     if (!intake?.courseId || intake.busy) return
+    const chosenSize = intake.size || 'auto'
+    if (chosenSize === 'system') {
+      // A system course is intentionally two explicit stages:
+      // 1) create the durable skeleton, 2) expand one unit per app request.
+      // The skeleton request never triggers a multi-unit model loop.
+      state.intake = null
+      renderIntake()
+      if (state.course) {
+        state.course.settings = { ...(state.course.settings || {}), size: 'system' }
+      }
+      const controller = new AbortController()
+      state.jobAbort = controller
+      state.job = {
+        id: `skeleton-${Date.now()}`, courseId: intake.courseId, kind: 'skeleton', status: 'running',
+        phase: 'skeleton', done: 0, total: 1, label: '正在设计系统课骨架', partial: '', preview: null, startedAt: Date.now(), error: '',
+      }
+      renderJobPanel()
+      try {
+        let result = null
+        result = await call('teacher.craft_skeleton', {
+          courseId: intake.courseId, timeline: intake.timeline || 'balanced', size: 'system',
+          weeklyMinutes: Number(intake.weeklyMinutes) || 180, deadline: intake.deadline || '',
+        }, {
+          signal: controller.signal,
+          onEvent: (event) => applyJobEvent(null, event),
+        })
+        if (signal.aborted) return
+        if (result?.job) state.job = { ...(state.job || {}), ...result.job, preview: result.job.preview || state.job?.preview }
+        if (result?.course) state.course = result.course
+        if (result?.ok === false) {
+          state.job = { ...(state.job || {}), status: 'failed', label: '系统课骨架生成失败', error: result.error || '' }
+          renderJobPanel()
+          showToast(result.error || '系统课骨架没有生成成功，访谈答案已保存。')
+          await refreshAll()
+          return
+        }
+        state.courseTab = 'outline'
+        state.courseProposal = null
+        updateExpandingCourse(result)
+        const expanded = await expandSystemCourse(intake.courseId, 1)
+        await refreshAll()
+        if (state.course?.id === intake.courseId) {
+          state.courseTab = 'outline'
+          state.courseProposal = null
+          renderCourseDetail()
+          switchView('course')
+        }
+        if (expanded?.ok === false && !expanded.canceled) showToast(expanded.error || '骨架已保存，可稍后继续展开')
+        else showToast('系统课骨架已保存，已展开第一个单元；可随时继续展开余下单元。')
+      } catch (error) {
+        if (signal.aborted) return
+        if (controller.signal.aborted) {
+          state.job = { ...(state.job || {}), status: 'canceled', label: '已取消系统课骨架，进度已保留', error: '已停止生成' }
+          renderJobPanel()
+          return
+        }
+        state.job = { ...(state.job || {}), status: 'failed', label: '系统课骨架生成失败', error: error.message }
+        renderJobPanel()
+        showToast(`生成系统课骨架失败：${error.message}`)
+        await refreshAll()
+      } finally {
+        if (state.jobAbort === controller) state.jobAbort = null
+      }
+      return
+    }
     intake.busy = true
     renderIntake()
+    const controller = new AbortController()
+    state.jobAbort = controller
+    state.job = {
+      id: `blueprint-${Date.now()}`, courseId: intake.courseId, kind: chosenSize === 'system' ? 'skeleton' : 'blueprint',
+      status: 'running', phase: chosenSize === 'system' ? 'skeleton' : 'blueprint', done: 0, total: chosenSize === 'system' ? 1 : 1,
+      label: chosenSize === 'system' ? '正在设计系统课骨架' : '正在生成课程蓝图', partial: '', preview: null, startedAt: Date.now(), error: '',
+    }
+    renderJobPanel()
     try {
       const result = await call('teacher.craft_blueprint', {
         courseId: intake.courseId,
         answers: selectedAnswers(intake.answers),
-        size: intake.size || 'auto',
+        size: chosenSize,
         timeline: intake.timeline || 'balanced',
         weeklyMinutes: Number(intake.weeklyMinutes) || 180,
         deadline: intake.deadline || '',
+      }, {
+        signal: controller.signal,
+        onEvent: (event) => applyJobEvent(null, event),
       })
       if (signal.aborted) return
+      if (result?.job) state.job = { ...(state.job || {}), ...result.job, preview: result.job.preview || state.job?.preview }
       if (result?.course) state.course = result.course
-      if (!result?.ok) {
+      if (result?.ok === false) {
         intake.busy = false
-        intake.questions = result?.course?.intake?.questions?.length ? result.course.intake.questions : intake.questions
+        if (result?.course?.intake?.questions?.length) intake.questions = result.course.intake.questions
+        renderJobPanel()
         showToast(result?.error || '蓝图没有生成成功，答案已保存，可以重试。')
         await refreshAll()
+        renderIntake()
         return
       }
       state.intake = null
+      renderIntake()
+      await refreshAll()
+      if (result?.course?.status === 'skeleton') {
+        updateExpandingCourse(result)
+        const expanded = await expandSystemCourse(result.course.id, 1)
+        await refreshAll()
+        if (state.course?.id === result.course.id) {
+          state.courseTab = 'outline'
+          state.courseProposal = null
+          renderCourseDetail()
+          switchView('course')
+        }
+        if (expanded?.ok === false && !expanded.canceled) showToast(expanded.error || '系统课骨架已保存，可稍后继续展开')
+        else showToast('系统课骨架已保存，已展开第一个单元；可随时继续展开余下单元。')
+        return
+      }
       state.courseTab = 'outline'
       state.courseProposal = null
+      if (state.job) { state.job.status = 'completed'; state.job.label = '课程蓝图已生成'; renderJobPanel() }
       await openCourse(result.course.id)
-      await refreshAll()
       renderCourseDetail()
       showToast('课程蓝图已生成，请看大纲后确认开课。')
     } catch (error) {
+      if (signal.aborted) return
+      if (controller.signal.aborted) {
+        state.job = { ...(state.job || {}), status: 'canceled', label: '已取消生成，进度已保留', error: '已停止生成' }
+        renderJobPanel()
+        return
+      }
       intake.busy = false
+      state.job = { ...(state.job || {}), status: 'failed', label: '生成蓝图失败', error: error.message }
+      renderJobPanel()
       showToast(`生成蓝图失败：${error.message}`)
       renderIntake()
+    } finally {
+      if (state.jobAbort === controller) state.jobAbort = null
+      intake.busy = false
     }
   }
 
@@ -1134,6 +1255,13 @@ const $all = (selector) => root.querySelectorAll(selector)
       banner.appendChild(copy)
       const backToOriginal = node('button', 'btn small', '放弃并查看原蓝图'); backToOriginal.addEventListener('click', async () => { state.courseProposal = null; await openCourse(course.id) })
       banner.appendChild(backToOriginal); editorRow.appendChild(banner)
+    } else if (course.status === 'skeleton') {
+      const remaining = Math.max(0, (course.skeleton?.length || 0) - (course.units?.length || 0))
+      const hint = node('p', 'muted tiny')
+      hint.textContent = remaining > 0
+        ? `已展开 ${course.units?.length || 0}/${course.skeleton?.length || 0} 个单元。可以随时离开，回来从这里继续。`
+        : '骨架中的全部单元已展开，可以查看并确认蓝图。'
+      editorRow.appendChild(hint)
     } else if (course.status === 'blueprint' || course.status === 'ready') {
       const fastEdit = node('button', 'link-button', '还想调整？一句话修改蓝图 →')
       fastEdit.style.marginTop = '8px'
@@ -1147,20 +1275,39 @@ const $all = (selector) => root.querySelectorAll(selector)
     const hero = node('div', 'course-detail-hero')
     hero.appendChild(node('span', 'course-emoji xlarge', courseEmoji(course)))
     const copy = node('div', 'course-detail-copy')
-    copy.appendChild(node('p', 'eyebrow accent', course.status === 'ready' ? '已确认 · 课程蓝图' : '待确认 · 课程提案'))
+    const heroEyebrow = course.status === 'ready' ? '已确认 · 课程蓝图' : course.status === 'skeleton' ? `系统课 · 已展开 ${course.units?.length || 0}/${course.skeleton?.length || 0} 单元` : '待确认 · 课程提案'
+    copy.appendChild(node('p', 'eyebrow accent', heroEyebrow))
     copy.appendChild(node('h2', '', course.title))
     if (course.subtitle) copy.appendChild(node('h3', 'course-subtitle', course.subtitle))
     if (course.summary || course.goal) copy.appendChild(node('p', '', course.summary || course.goal))
     const progress = node('div', 'course-progress-line')
-    progress.append(
-      node('span', '', `${course.units?.length || 0} 单元`),
-      node('span', '', `${course.totalLessons || 0} 讲`),
-      node('span', '', `约 ${course.totalMinutes || 0} 分钟`),
-      node('span', '', course.status === 'ready' ? `已学 ${course.completedLessons || 0} 讲` : `项目 ${course.projects?.length || 0} 个`),
-    )
+    if (course.status === 'skeleton') {
+      progress.append(
+        node('span', '', `${course.units?.length || 0}/${course.skeleton?.length || 0} 单元已展开`),
+        node('span', '', `计划 ${course.skeleton?.reduce((sum, unit) => sum + (Number(unit.lessons) || 0), 0) || course.totalLessons || 0} 讲`),
+        node('span', '', `项目 ${course.projects?.length || 0} 个`),
+      )
+    } else {
+      progress.append(
+        node('span', '', `${course.units?.length || 0} 单元`),
+        node('span', '', `${course.totalLessons || 0} 讲`),
+        node('span', '', `约 ${course.totalMinutes || 0} 分钟`),
+        node('span', '', course.status === 'ready' ? `已学 ${course.completedLessons || 0} 讲` : `项目 ${course.projects?.length || 0} 个`),
+      )
+    }
     copy.appendChild(progress)
     hero.appendChild(copy)
-    if (course.status === 'blueprint') {
+    if (course.status === 'skeleton') {
+      const remaining = Math.max(0, (course.skeleton?.length || 0) - (course.units?.length || 0))
+      const expand = node('button', 'btn primary', remaining > 0 ? `继续展开下一单元（剩余 ${remaining}）` : '展开完成')
+      expand.disabled = remaining <= 0
+      expand.addEventListener('click', () => withBusy(expand, async () => {
+        await expandSystemCourse(course.id)
+        await refreshAll()
+        renderCourseDetail()
+      }))
+      hero.appendChild(expand)
+    } else if (course.status === 'blueprint') {
       const confirm = node('button', 'btn primary', '确认，生成整门课')
       confirm.addEventListener('click', () => withBusy(confirm, () => confirmCourse(course)))
       hero.appendChild(confirm)
@@ -1207,6 +1354,7 @@ const $all = (selector) => root.querySelectorAll(selector)
     )
     if (course.level) settings.appendChild(metaRow('基础级别', settingMap.level[course.level] || course.level))
     if (course.settings?.deadline) settings.appendChild(metaRow('截止日期', course.settings.deadline))
+    if (state.view === 'course' && state.job) renderJobPanel($('#course-job-panel'))
   }
 
   function metaRow(label, value) {
@@ -1362,11 +1510,52 @@ const $all = (selector) => root.querySelectorAll(selector)
       }
       container.appendChild(goal)
     }
-    if (course.status === 'blueprint') {
+    if (course.status === 'skeleton') {
+      const skeleton = Array.isArray(course.skeleton) ? course.skeleton : []
+      const expanded = course.units?.length || 0
+      const bar = node('div', 'course-proposal-bar skeleton-bar')
+      const copy = node('div')
+      copy.appendChild(node('strong', '', `系统课骨架已生成 · 已展开 ${expanded}/${skeleton.length} 个单元`))
+      copy.appendChild(node('span', '', '每个单元单独生成并立即保存。你可以停下来，之后从下一个未完成单元继续，不需要重做整门课。'))
+      bar.appendChild(copy)
+      const actions = node('div', 'toolbar')
+      const remaining = Math.max(0, skeleton.length - expanded)
+      const expand = node('button', 'btn small primary', remaining > 0 ? `继续展开下一单元（剩余 ${remaining}）` : '全部单元已展开')
+      expand.disabled = remaining <= 0
+      expand.addEventListener('click', () => withBusy(expand, async () => {
+        await expandSystemCourse(course.id)
+        await refreshAll()
+        renderCourseDetail()
+      }))
+      actions.appendChild(expand); bar.appendChild(actions); container.appendChild(bar)
+      const plan = node('section', 'panel skeleton-panel')
+      plan.appendChild(node('h3', '', '完整课程骨架'))
+      const list = node('ol', 'skeleton-list')
+      skeleton.forEach((unit, index) => {
+        const done = index < expanded
+        const item = node('li', `skeleton-item${done ? ' done' : ''}`)
+        item.appendChild(node('span', 'skeleton-index', done ? '✓' : String(index + 1)))
+        const body = node('div', 'skeleton-body')
+        body.appendChild(node('strong', '', unit.title || `单元 ${index + 1}`))
+        if (unit.summary) body.appendChild(node('span', '', unit.summary))
+        if (unit.points?.length) body.appendChild(node('small', '', `关键知识点：${unit.points.slice(0, 6).join('、')}`))
+        item.appendChild(body)
+        item.appendChild(node('span', `status-badge ${done ? 'ready' : 'skeleton'}`, done ? '已展开' : '待展开'))
+        list.appendChild(item)
+      })
+      plan.appendChild(list); container.appendChild(plan)
+    } else if (course.status === 'blueprint') {
+      const skeleton = Array.isArray(course.skeleton) ? course.skeleton : []
+      const expanded = course.units?.length || 0
+      const systemComplete = skeleton.length > 0 && expanded >= skeleton.length
       const bar = node('div', 'course-proposal-bar')
       const copy = node('div')
-      copy.appendChild(node('strong', '', '这份蓝图尚未确认'))
-      copy.appendChild(node('span', '', '确认会生成整门学习路径和项目评分标准；讲次仍按需备课，不会一次把整课都塞满。'))
+      copy.appendChild(node('strong', '', systemComplete
+        ? `系统课全部 ${expanded}/${skeleton.length} 个单元已展开`
+        : '这份蓝图尚未确认'))
+      copy.appendChild(node('span', '', systemComplete
+        ? '课程骨架和每个单元的大纲都已保存。请核对讲次与项目，确认后开课。'
+        : '确认会生成整门学习路径和项目评分标准；讲次仍按需备课，不会一次把整课都塞满。'))
       bar.appendChild(copy)
       const actions = node('div', 'toolbar')
       const edit = node('button', 'btn small', '一句话修改'); edit.addEventListener('click', () => openCourseEditor())
@@ -1410,7 +1599,7 @@ const $all = (selector) => root.querySelectorAll(selector)
       actions.append(reject, apply); bar.appendChild(actions); container.appendChild(bar)
     }
     if (!(course.units || []).length) {
-      container.appendChild(node('p', 'empty-inline', '这份提案还没有单元。可以先修改蓝图，或让老师重新生成。'))
+      container.appendChild(node('p', 'empty-inline', course.status === 'skeleton' ? '完整课程骨架已保存。点击“继续展开”后，老师会逐个单元生成讲次大纲。' : '这份提案还没有单元。可以先修改蓝图，或让老师重新生成。'))
       return
     }
     for (const unit of course.units || []) {
@@ -2909,6 +3098,341 @@ const $all = (selector) => root.querySelectorAll(selector)
     note.textContent = selected.length ? selected.map((file) => file.name).join('、') : '文本资料会随学习需求一起交给老师'
   }
 
+  function jobLabel(status) {
+    return { running: '进行中', completed: '已完成', failed: '生成失败', canceled: '已取消', interrupted: '已中断，可继续' }[status] || status || '任务状态'
+  }
+
+  function jobProgressPercent(job) {
+    if (!job) return 0
+    if (job.status === 'completed') return 100
+    if (!job.total || job.total <= 0) return 8
+    return Math.max(6, Math.min(100, Math.round((Number(job.done) || 0) / job.total * 100)))
+  }
+
+  function jobElapsedLabel(job) {
+    if (!job) return ''
+    if (Number.isFinite(job.startedAt) && job.status === 'running') {
+      return `${Math.max(0, Math.round((Date.now() - job.startedAt) / 1000))}s`
+    }
+    if (job.elapsedMs) return `${Math.max(1, Math.round(job.elapsedMs / 1000))}s`
+    return ''
+  }
+
+  function currentJobPanelHost() {
+    if (state.view === 'course') return $('#course-job-panel') || $('#handoff-note')
+    return $('#handoff-note') || $('#course-job-panel')
+  }
+
+  function renderJobPanel(container = currentJobPanelHost()) {
+    if (!container) return
+    const job = state.job
+    if (!job || !job.id) {
+      for (const host of [$('#handoff-note'), $('#course-job-panel')]) {
+        if (!host) continue
+        host.hidden = true
+        clear(host)
+      }
+      return
+    }
+    for (const host of [$('#handoff-note'), $('#course-job-panel')]) {
+      if (host && host !== container) {
+        host.hidden = true
+        if (host.dataset.role === 'job-panel') clear(host)
+      }
+    }
+    container.dataset.role = 'job-panel'
+    container.hidden = false
+    clear(container)
+    container.className = `handoff-note job-panel ${job.status || 'running'}`
+    const head = node('div', 'job-head')
+    const copy = node('div', 'job-copy')
+    copy.appendChild(node('strong', '', job.label || jobLabel(job.status)))
+    const phaseLine = [job.phase ? `阶段 ${job.phase}` : '', job.total ? `${job.done || 0}/${job.total}` : '', jobElapsedLabel(job)].filter(Boolean).join(' · ')
+    if (phaseLine) copy.appendChild(node('span', 'job-meta', phaseLine))
+    head.appendChild(copy)
+    const status = node('span', `status-badge job-status ${job.status || 'running'}`, jobLabel(job.status))
+    head.appendChild(status)
+    container.appendChild(head)
+    const track = node('div', 'progress-track job-track')
+    const fill = node('div', 'progress-fill')
+    fill.style.width = `${jobProgressPercent(job)}%`
+    track.appendChild(fill)
+    container.appendChild(track)
+    const preview = job.preview && typeof job.preview === 'object' ? job.preview : null
+    if (preview && (preview.title || preview.units?.length || preview.unit || preview.lessonCount || preview.plannedLessons)) {
+      const previewBox = node('div', 'job-preview')
+      if (preview.title) previewBox.appendChild(node('strong', '', preview.title))
+      if (preview.unit) previewBox.appendChild(node('span', '', `刚刚完成：${preview.unit}`))
+      const parts = []
+      if (Array.isArray(preview.units) && preview.units.length) parts.push(`${preview.units.length} 个单元：${preview.units.slice(0, 4).join('、')}${preview.units.length > 4 ? '…' : ''}`)
+      if (preview.expandedUnits !== undefined) parts.push(`已展开 ${preview.expandedUnits}/${preview.units?.length || job.total || 0}`)
+      if (preview.plannedLessons) parts.push(`计划约 ${preview.plannedLessons} 讲`)
+      else if (preview.lessonCount) parts.push(`约 ${preview.lessonCount} 讲`)
+      if (parts.length) previewBox.appendChild(node('span', 'muted tiny', parts.join(' · ')))
+      container.appendChild(previewBox)
+    }
+    if (job.partial && String(job.partial).trim()) {
+      const partial = node('pre', 'job-partial')
+      partial.textContent = String(job.partial).slice(-900)
+      container.appendChild(partial)
+    }
+    if (job.error) container.appendChild(node('p', 'job-error', job.error))
+    const actions = node('div', 'job-actions')
+    if (job.status === 'running') {
+      const cancel = node('button', 'btn small', '停止生成')
+      cancel.type = 'button'
+      cancel.addEventListener('click', () => withBusy(cancel, () => cancelCurrentJob(job)))
+      actions.appendChild(cancel)
+    } else if (['interrupted', 'failed', 'canceled'].includes(job.status)) {
+      const resume = node('button', 'btn small primary', '继续生成')
+      resume.type = 'button'
+      resume.addEventListener('click', () => withBusy(resume, () => resumeJob(job)))
+      actions.appendChild(resume)
+    }
+    if (job.status === 'completed' && job.courseId) {
+      const open = node('button', 'btn small', '打开课程')
+      open.type = 'button'
+      open.addEventListener('click', () => withBusy(open, () => openCourse(job.courseId)))
+      actions.appendChild(open)
+    }
+    if (actions.children.length) container.appendChild(actions)
+    if (job.status === 'running') {
+      if (state.jobTimer) clearTimeout(state.jobTimer)
+      state.jobTimer = setTimeout(() => {
+        if (state.job?.status === 'running' && state.job?.id === job.id) renderJobPanel()
+      }, 1000)
+    }
+  }
+
+  function mergeJobData(base, event) {
+    if (!event || typeof event !== 'object') return base
+    const data = event.data && typeof event.data === 'object' ? event.data : (event.job && typeof event.job === 'object' ? event.job : event)
+    const next = { ...base, ...data }
+    next.id = data.id || data.jobId || base.id
+    next.courseId = data.courseId || base.courseId
+    next.kind = data.kind || base.kind
+    if (data.preview && typeof data.preview === 'object') next.preview = { ...(base.preview || {}), ...data.preview }
+    if (data.partial !== undefined) next.partial = String(data.partial)
+    return next
+  }
+
+  function applyJobEvent(jobId, event) {
+    if (!event || typeof event !== 'object') return
+    const eventName = String(event.event || '')
+    if (eventName === 'delta') return
+    if (eventName && !eventName.startsWith('job.')) return
+    const rawData = event.data && typeof event.data === 'object' ? event.data : event
+    if (rawData.jobId && jobId && rawData.jobId !== jobId) return
+    if (event.jobId && jobId && event.jobId !== jobId) return
+    const resolvedId = rawData.jobId || event.jobId || jobId || (rawData.job && rawData.job.id) || state.job?.id
+    const base = state.job && (!resolvedId || state.job.id === resolvedId) ? state.job : { id: resolvedId, courseId: rawData.courseId || '', kind: rawData.kind || '' }
+    const next = mergeJobData(base, event)
+    if (!next.id) next.id = resolvedId || `job-${Date.now()}`
+    if (!next.status) next.status = eventName === 'job.done' ? 'completed' : 'running'
+    if (next.status === 'running' && !Number.isFinite(next.startedAt)) next.startedAt = Date.now()
+    state.job = next
+    renderJobPanel()
+  }
+
+  function updateExpandingCourse(result, options = {}) {
+    if (result?.course) {
+      state.course = result.course
+      const index = state.courses.findIndex((item) => item.id === result.course.id)
+      if (index >= 0) state.courses[index] = result.course
+      else state.courses = [result.course, ...state.courses]
+      const skeleton = result.course.skeleton || state.course.skeleton || []
+      const remaining = Math.max(0, skeleton.length - (result.course.units?.length || 0))
+      const finished = Boolean(result.complete || remaining <= 0)
+      const keepRunning = Boolean(options.keepRunning) && !finished
+      const stageDone = Number.isFinite(Number(result.done))
+        ? Number(result.done)
+        : Math.max(0, (Number(result.total) || skeleton.length) - remaining)
+      const unitTitle = result.unit || result.course.units?.[Math.max(0, stageDone - 1)]?.title || ''
+      state.job = {
+        ...(state.job || {}),
+        id: result.job?.id || state.job?.id || `expand-${result.course.id}`,
+        kind: 'expand', courseId: result.course.id,
+        status: finished ? 'completed' : (keepRunning ? 'running' : 'completed'),
+        phase: finished ? 'done' : 'expand',
+        done: stageDone,
+        total: Number(result.total) || skeleton.length || 0,
+        elapsedMs: result.job?.elapsedMs || state.job?.elapsedMs || 0,
+        error: result.error || '',
+        label: finished ? '系统课蓝图已全部展开' : `第 ${stageDone}/${Number(result.total) || skeleton.length} 单元已完成`,
+        preview: {
+          title: result.course.title, unit: unitTitle,
+          units: skeleton.map((unit) => unit.title || '未命名单元'),
+          expandedUnits: result.course.units?.length || 0, plannedLessons: result.course.totalLessons || 0,
+        },
+      }
+      renderJobPanel()
+      if (state.view === 'course') renderCourseDetail()
+    }
+  }
+
+  async function expandSystemCourse(courseId, maxUnits = 1) {
+    let expanded = 0
+    let requestJobId = ''
+    while (true) {
+      if (signal.aborted) return { ok: false, canceled: true }
+      const before = state.course?.id === courseId ? state.course : null
+      const skeleton = before?.skeleton || []
+      const done = before?.units?.length || 0
+      if (skeleton.length && done >= skeleton.length) {
+        state.job = { ...(state.job || {}), id: state.job?.id || `expand-${courseId}`, courseId, kind: 'expand', status: 'completed', phase: 'done', label: '系统课蓝图已全部展开', done, total: skeleton.length }
+        renderJobPanel()
+        return { ok: true, course: before, complete: true }
+      }
+      const controller = new AbortController()
+      state.jobAbort = controller
+      state.job = {
+        ...(state.job || {}), id: state.job?.id || `expand-${courseId}`, courseId, kind: 'expand', status: 'running',
+        phase: 'expand', done, total: skeleton.length || 1, label: `正在逐单元展开（${done + 1}/${skeleton.length || '?'}）`,
+        startedAt: Date.now(), partial: '', error: '', preview: { title: before?.title || '', units: skeleton.map((unit) => unit.title), expandedUnits: done },
+      }
+      renderJobPanel()
+      let result = null
+      try {
+        // Give the one-unit request its own id so its progress panel matches
+        // events and job_cancel can still target the active persisted job.
+        requestJobId = `expand-${courseId}-${done + 1}-${Date.now()}`
+        state.job = { ...state.job, id: requestJobId }
+        renderJobPanel()
+        result = await call('teacher.craft_expand', { courseId }, {
+          signal: controller.signal,
+          onEvent: (event) => applyJobEvent(null, event),
+        })
+      } catch (error) {
+        if (signal.aborted) return { ok: false, canceled: true }
+        if (controller.signal.aborted) {
+          state.job = { ...(state.job || {}), status: 'canceled', label: '已取消展开，已完成单元已保存', error: '已停止生成' }
+          renderJobPanel()
+          return { ok: false, canceled: true }
+        }
+        throw error
+      }
+      if (signal.aborted) return { ok: false, canceled: true }
+      if (result?.job) {
+        state.job = { ...(state.job || {}), ...result.job, preview: result.job.preview || state.job?.preview, startedAt: Date.now() }
+      }
+      if (!result?.ok) {
+        if (result?.job) state.job = { ...(state.job || {}), ...result.job, preview: result.job.preview || state.job?.preview }
+        renderJobPanel()
+        return result
+      }
+      const batchWillContinue = maxUnits <= 0 || expanded + 1 < maxUnits
+      const moreUnits = !(result.complete || result.remaining === 0)
+      updateExpandingCourse(result, { keepRunning: moreUnits && batchWillContinue })
+      expanded += 1
+      if (result.complete || result.remaining === 0) {
+        state.job = { ...(state.job || {}), status: 'completed', phase: 'done', label: '系统课蓝图已全部展开', done: result.done, total: result.total }
+        renderJobPanel()
+        return result
+      }
+      if (maxUnits > 0 && expanded >= maxUnits) return result
+    }
+  }
+
+  async function cancelCurrentJob(job = state.job) {
+    if (!job?.id) return
+    try {
+      const jobId = String(job.id)
+      // Server-created ids are "job_..." / "job-..." random record ids. Any
+      // id synthesized by the UI can only be resolved by course + kind while
+      // its request is in flight.
+      const isPersistedId = /^job[-_]/.test(jobId)
+      const params = isPersistedId
+        ? { jobId }
+        : { courseId: job.courseId || '', kind: job.kind || '' }
+      // Let the service resolve an in-flight job by course + kind when the UI
+      // only has its optimistic id before the first progress event arrives.
+      const result = await call('teacher.job_cancel', params)
+      if (signal.aborted) return
+      if (result?.job) {
+        state.job = { ...(state.job || {}), ...result.job, status: result.canceling ? 'canceled' : result.job.status, label: result.canceling ? '正在停止生成' : (result.job.label || '已取消') }
+        renderJobPanel()
+      }
+    } catch (error) {
+      if (!signal.aborted) showToast(`停止失败：${error.message}`)
+    }
+    if (state.jobAbort && !state.jobAbort.signal.aborted) state.jobAbort.abort()
+    showToast('已停止当前生成，已完成内容已保存。')
+  }
+
+  async function resumeJobOnce(job = state.job) {
+    if (!job?.id) return null
+    const controller = new AbortController()
+    state.jobAbort = controller
+    state.job = { ...job, status: 'running', phase: 'resuming', label: '正在继续未完成的生成', error: '', startedAt: Date.now() }
+    renderJobPanel()
+    try {
+      const params = /^job[-_]/.test(String(job.id))
+        ? { jobId: job.id }
+        : { courseId: job.courseId || '', kind: job.kind || '' }
+      const result = await call('teacher.job_resume', params, {
+        signal: controller.signal,
+        onEvent: (event) => applyJobEvent(null, event),
+      })
+      if (result?.job) state.job = { ...(state.job || job), ...result.job, preview: result.job.preview || state.job?.preview }
+      if (result?.course) state.course = result.course
+      return result
+    } catch (error) {
+      if (signal.aborted) return null
+      if (controller.signal.aborted) {
+        state.job = { ...(state.job || {}), status: 'canceled', label: '已取消继续生成', error: '已停止生成' }
+        renderJobPanel()
+        return null
+      }
+      state.job = { ...(state.job || {}), status: 'failed', label: '继续生成失败', error: error.message }
+      renderJobPanel()
+      throw error
+    } finally {
+      if (state.jobAbort === controller) state.jobAbort = null
+    }
+  }
+
+  async function resumeJob(job = state.job) {
+    if (!job?.id) return
+    try {
+      const result = await resumeJobOnce(job)
+      if (!result) return
+      await refreshAll()
+      if (result?.ok === false) {
+        showToast(result.error || '继续生成失败')
+        return
+      }
+      // Resume may land on a completed skeleton or an unfinished system course.
+      // Keep going through separate one-unit expand calls until the user stops
+      // or every unit is persisted.
+      if (result?.course?.status === 'skeleton' && (result.course.skeleton?.length || 0) > 0) {
+        const expanded = await expandSystemCourse(result.course.id, 0)
+        await refreshAll()
+        if (state.course?.id === result.course.id) {
+          state.courseTab = 'outline'
+          if (state.view === 'course') renderCourseDetail()
+        }
+        if (expanded?.ok === false && !expanded.canceled) showToast(expanded.error || '继续展开失败')
+        else showToast('已继续完成当前阶段。')
+        return
+      }
+      if (result?.nextAction === 'expand' && result.course?.id) {
+        await expandSystemCourse(result.course.id, 0)
+        await refreshAll()
+      }
+      if (state.course?.status === 'blueprint' && state.view === 'course') renderCourseDetail()
+      showToast('已继续完成生成。')
+    } catch (error) {
+      if (!signal.aborted) showToast(`继续生成失败：${error.message}`)
+    }
+  }
+
+  function resetJobState() {
+    if (state.jobAbort && !state.jobAbort.signal.aborted) state.jobAbort.abort()
+    state.jobAbort = null
+    state.job = null
+    renderJobPanel()
+  }
+
   async function submitHomeGoal(skipQuestions = false) {
     const goal = $('#home-goal').value.trim()
     if (!goal && !state.attachments.length) {
@@ -2933,13 +3457,16 @@ const $all = (selector) => root.querySelectorAll(selector)
       if (persisted.length) return digestMaterial(persisted[0])
       return showToast('请先添加一份文本资料，再按“消化成速记”生成结构化摘要。')
     }
-    const note = $('#handoff-note')
     const button = skipQuestions ? $('#home-skip') : $('#home-submit')
     const snapshot = { attachments: state.attachments, mode }
-    note.hidden = false
-    note.textContent = mode !== 'course' || skipQuestions
-      ? '正在设计课程蓝图。老师会整理学习路线、练习目标与项目，请稍候…'
-      : '正在针对你的目标设计入学访谈。先了解你的基础与目标，再出整门课…'
+    const controller = new AbortController()
+    state.jobAbort = controller
+    state.job = {
+      id: `start-${Date.now()}`, kind: 'start', status: 'running', phase: 'questions',
+      done: 0, total: 2, label: mode !== 'course' || skipQuestions ? '正在准备课程蓝图' : '正在准备入学访谈',
+      partial: '', preview: null, startedAt: Date.now(), error: '',
+    }
+    renderJobPanel()
     if (button) button.disabled = true
     try {
       const result = await call('teacher.craft_start', {
@@ -2948,57 +3475,118 @@ const $all = (selector) => root.querySelectorAll(selector)
         skipQuestions: Boolean(skipQuestions || mode !== 'course'),
         attachments: Array.isArray(snapshot.attachments) ? snapshot.attachments : [],
         idempotencyKey: `craft-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+      }, {
+        signal: controller.signal,
+        onEvent: (event) => applyJobEvent(null, event),
       })
       if (signal.aborted) return
       const course = result?.course
       if (!course?.id) throw new Error('没有返回已保存的课程草稿')
+      if (result.job) state.job = { ...(state.job || {}), ...result.job, preview: result.job.preview || state.job?.preview }
       await refreshAll()
-      saveHomeDraft('')
       if (result.available === false) {
+        if (state.job) { state.job.status = 'completed'; state.job.label = '草稿已保存'; renderJobPanel() }
         state.intake = null
-        note.textContent = result.notice || '该模式已保存为课程草稿，专用课堂流程尚未接入。'
         switchView('courses')
         showToast(result.notice || '当前仅支持完整课程生成')
         return
       }
-      if (result.resume) {
-        note.textContent = '这门课的访谈题已准备好。回答后就能生成课程蓝图。'
-        await openCourse(course.id)
-        return
-      }
       if (Array.isArray(result.questions) && result.questions.length && !skipQuestions && mode === 'course') {
+        saveHomeDraft('')
+        if (state.job) { state.job.status = 'completed'; state.job.label = '访谈题已准备好'; state.job.done = 2; state.job.total = 2; renderJobPanel() }
         state.intake = {
           courseId: course.id, goal: goal || course.goal || course.title, questions: result.questions,
           answers: restoreIntakeAnswers(course), size: 'standard', timeline: 'balanced', weeklyMinutes: 180, deadline: '', busy: false,
         }
         state.course = course
-        note.textContent = '这门课会先从你的真实基础和目标出发。回答下面的问题，然后生成蓝图。'
         renderIntake()
         $('#intake-section')?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
         return
       }
-      state.intake = null
-      renderIntake()
-      note.textContent = '问题已跳过，正在按目标设计整门课。你可以稍后回答访谈，再生成更贴合的版本…'
-      const proposal = await call('teacher.craft_blueprint', { courseId: course.id, size: 'standard', timeline: 'balanced', weeklyMinutes: 180 })
-      if (signal.aborted) return
-      if (proposal?.course) state.course = proposal.course
-      if (!proposal?.ok) {
-        note.textContent = '蓝图还没有生成成功。草稿已保留，可在我的课程里重试或回答访谈。'
-        showToast(proposal?.error || '蓝图尚未生成，请重试')
-        await refreshAll()
+      if (result.resume && result.userNeedsToAnswer === false) {
+        state.intake = null
+        renderIntake()
+        await openCourse(course.id)
         return
       }
-      state.courseTab = 'outline'
-      state.courseProposal = null
-      note.hidden = true
-      showToast(`已生成 ${proposal.course.totalLessons || 0} 讲的课程蓝图，确认后开课。`)
-      openCourse(course.id).catch((error) => showToast(error.message))
+      if (result.ok === false) {
+        showToast(result.error || '生成没有完成，草稿和进度已保存')
+        await refreshAll()
+        if (state.view === 'courses') renderCourses()
+        return
+      }
+      state.intake = null
+      renderIntake()
+      saveHomeDraft('')
+      // Home "skip" creates an intake draft and runs one small start job.
+      // The UI then chooses the next explicit model stage (blueprint or skeleton).
+      let current = result
+      if ((result.job?.kind === 'questions' || result.job?.kind === 'start') && result.skipQuestions) {
+        const blueprintJobId = `blueprint-${Date.now()}`
+        state.job = {
+          id: blueprintJobId, courseId: course.id, kind: 'blueprint', status: 'running',
+          phase: 'blueprint', done: 0, total: 1, label: '正在设计课程蓝图', partial: '', preview: null, startedAt: Date.now(), error: '',
+        }
+        renderJobPanel()
+        const bpController = new AbortController()
+        state.jobAbort = bpController
+        try {
+          current = await call('teacher.craft_blueprint', { courseId: course.id, size: 'standard', timeline: 'balanced', weeklyMinutes: 180 }, {
+            signal: bpController.signal, onEvent: (event) => applyJobEvent(null, event),
+          })
+        } catch (error) {
+          if (signal.aborted) return
+          if (bpController.signal.aborted) {
+            state.job = { ...(state.job || {}), status: 'canceled', label: '已取消生成，草稿已保留', error: '已停止生成' }
+            renderJobPanel()
+            return
+          }
+          throw error
+        }
+        if (current?.job) state.job = { ...(state.job || {}), ...current.job, preview: current.job.preview || state.job?.preview }
+        if (current?.ok === false) {
+          renderJobPanel()
+          showToast(current.error || '蓝图没有生成成功，草稿已保留')
+          await refreshAll()
+          return
+        }
+        if (current?.course) state.course = current.course
+        await refreshAll()
+      }
+      if (current.course?.settings?.size === 'system' && current.course?.status === 'skeleton') {
+        updateExpandingCourse(current)
+        await expandSystemCourse(current.course.id, current.remaining > 0 ? 1 : 0)
+        await refreshAll()
+        if (state.course) {
+          state.courseTab = 'outline'
+          renderCourseDetail()
+          switchView('course')
+        }
+        showToast('系统课骨架已生成，已展开首个单元；可继续展开余下单元。')
+        return
+      }
+      if (current.course?.id) {
+        state.course = current.course
+        state.courseTab = 'outline'
+        state.courseProposal = null
+        if (state.job) { state.job.status = 'completed'; state.job.label = '课程蓝图已生成'; renderJobPanel() }
+        await refreshAll()
+        await openCourse(current.course.id)
+        showToast(`已生成 ${current.course.totalLessons || 0} 讲的课程蓝图，确认后开课。`)
+      }
     } catch (error) {
-      note.textContent = `制作课程时遇到问题：${error.message}。草稿可能已保留，可在我的课程中继续。`
+      if (signal.aborted) return
+      if (controller.signal.aborted) {
+        state.job = { ...(state.job || {}), status: 'canceled', label: '已取消生成，进度已保留', error: '已停止生成' }
+        renderJobPanel()
+        return
+      }
+      state.job = { ...(state.job || {}), status: 'failed', label: '制作课程遇到问题', error: error.message }
+      renderJobPanel()
       showToast(`制作课程失败：${error.message}`)
       await refreshAll()
     } finally {
+      if (state.jobAbort === controller) state.jobAbort = null
       if (button?.isConnected) button.disabled = false
     }
   }
