@@ -74,7 +74,8 @@ func TestChatSendPersistsConversationAndCallsModelStream(t *testing.T) {
 			Role    string `json:"role"`
 			Content string `json:"content"`
 		} `json:"messages"`
-		MaxTokens int `json:"maxOutputTokens"`
+		MaxTokens int    `json:"maxOutputTokens"`
+		Reasoning string `json:"reasoningEffort"`
 	}
 	result, err := service.Handle(context.Background(), "teacher.chat_send", json.RawMessage(`{"content":"特征值是什么？"}`))
 	if err != nil {
@@ -97,7 +98,7 @@ func TestChatSendPersistsConversationAndCallsModelStream(t *testing.T) {
 	if err := json.Unmarshal((*calls)[0].Params, &payload); err != nil {
 		t.Fatal(err)
 	}
-	if payload.MaxTokens != 1200 || len(payload.Messages) != 2 {
+	if payload.MaxTokens != chatOutputTokens || payload.Reasoning != chatReasoningEffort || len(payload.Messages) != 2 {
 		t.Fatalf("model request = %+v", payload)
 	}
 	if payload.Messages[0].Role != "system" || payload.Messages[1].Content != "特征值是什么？" {

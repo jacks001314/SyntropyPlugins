@@ -60,27 +60,98 @@ type Unit struct {
 	Lectures   []Lecture `json:"lectures"`
 }
 
+type IntakeOption struct {
+	ID     string `json:"id"`
+	Label  string `json:"label"`
+	Detail string `json:"detail,omitempty"`
+}
+
+type IntakeQuestion struct {
+	ID      string         `json:"id"`
+	Prompt  string         `json:"prompt"`
+	Topic   string         `json:"topic,omitempty"`
+	Multi   bool           `json:"multi,omitempty"`
+	Options []IntakeOption `json:"options"`
+}
+
+type IntakeAnswer struct {
+	Choice []string `json:"choice,omitempty"`
+	Other  string   `json:"other,omitempty"`
+}
+
+type Intake struct {
+	Questions []IntakeQuestion        `json:"questions,omitempty"`
+	Answers   map[string]IntakeAnswer `json:"answers,omitempty"`
+	At        time.Time               `json:"at,omitempty"`
+}
+
+type Milestone struct {
+	ID     string `json:"id,omitempty"`
+	Title  string `json:"title"`
+	Detail string `json:"detail,omitempty"`
+}
+
+type RubricCriterion struct {
+	ID        string `json:"id,omitempty"`
+	Criterion string `json:"criterion"`
+	Points    int    `json:"points,omitempty"`
+	Detail    string `json:"detail,omitempty"`
+}
+
+type Project struct {
+	ID           string            `json:"id,omitempty"`
+	Title        string            `json:"title"`
+	Kind         string            `json:"kind,omitempty"`
+	Brief        string            `json:"brief,omitempty"`
+	Skills       []string          `json:"skills,omitempty"`
+	Milestones   []Milestone       `json:"milestones,omitempty"`
+	Rubric       []RubricCriterion `json:"rubric,omitempty"`
+	StarterFiles []string          `json:"starterFiles,omitempty"`
+	UnitID       string            `json:"unitId,omitempty"`
+}
+
+type SheetSection struct {
+	Heading string   `json:"heading"`
+	Items   []string `json:"items"`
+}
+
+type CheatSheet struct {
+	ID       string         `json:"id,omitempty"`
+	UnitID   string         `json:"unitId,omitempty"`
+	Title    string         `json:"title"`
+	Sections []SheetSection `json:"sections,omitempty"`
+}
+
 type Course struct {
-	ID          string     `json:"id,omitempty"`
-	Title       string     `json:"title"`
-	Subtitle    string     `json:"subtitle,omitempty"`
-	Emoji       string     `json:"emoji,omitempty"`
-	Summary     string     `json:"summary,omitempty"`
-	Goal        string     `json:"goal,omitempty"`
-	Language    string     `json:"language,omitempty"`
-	Level       string     `json:"level,omitempty"`
-	Status      string     `json:"status,omitempty"`
-	Settings    Settings   `json:"settings,omitempty"`
-	Units       []Unit     `json:"units"`
-	Materials   []Material `json:"materials,omitempty"`
-	CreatedAt   time.Time  `json:"createdAt,omitempty"`
-	UpdatedAt   time.Time  `json:"updatedAt,omitempty"`
-	ConfirmedAt time.Time  `json:"confirmedAt,omitempty"`
+	ID          string       `json:"id,omitempty"`
+	Title       string       `json:"title"`
+	Subtitle    string       `json:"subtitle,omitempty"`
+	Emoji       string       `json:"emoji,omitempty"`
+	Summary     string       `json:"summary,omitempty"`
+	Goal        string       `json:"goal,omitempty"`
+	Language    string       `json:"language,omitempty"`
+	Level       string       `json:"level,omitempty"`
+	Status      string       `json:"status,omitempty"`
+	Settings    Settings     `json:"settings,omitempty"`
+	Units       []Unit       `json:"units"`
+	Projects    []Project    `json:"projects,omitempty"`
+	Intake      *Intake      `json:"intake,omitempty"`
+	Sheets      []CheatSheet `json:"sheets,omitempty"`
+	Materials   []Material   `json:"materials,omitempty"`
+	CreatedAt   time.Time    `json:"createdAt,omitempty"`
+	UpdatedAt   time.Time    `json:"updatedAt,omitempty"`
+	ConfirmedAt time.Time    `json:"confirmedAt,omitempty"`
 }
 
 func (c *Course) Normalize() error {
 	c.ID = clean(c.ID, 120)
 	c.Title = clean(c.Title, 300)
+	if c.Title == "" && c.Status != "" && strings.ToLower(strings.TrimSpace(c.Status)) == "intake" {
+		c.Title = clean(c.Goal, 300)
+		if c.Title == "" {
+			c.Title = "新课程"
+		}
+	}
 	if c.Title == "" {
 		return errors.New("course title is required")
 	}
@@ -97,7 +168,7 @@ func (c *Course) Normalize() error {
 	if c.Status == "" {
 		c.Status = "draft"
 	}
-	if c.Status != "draft" && c.Status != "ready" && c.Status != "archived" {
+	if c.Status != "intake" && c.Status != "blueprint" && c.Status != "draft" && c.Status != "ready" && c.Status != "archived" {
 		return fmt.Errorf("unsupported course status %q", c.Status)
 	}
 	c.Settings.Timeline = strings.ToLower(clean(c.Settings.Timeline, 32))
@@ -111,7 +182,7 @@ func (c *Course) Normalize() error {
 	}
 	c.Settings.Size = strings.ToLower(clean(c.Settings.Size, 32))
 	switch c.Settings.Size {
-	case "", "auto", "short", "standard", "full":
+	case "", "auto", "short", "standard", "full", "system":
 	default:
 		return fmt.Errorf("unsupported course size %q", c.Settings.Size)
 	}
@@ -149,13 +220,22 @@ func (c *Course) Normalize() error {
 		days = append(days, day)
 	}
 	c.Settings.StudyDays = days
+	if err := normalizeIntake(c.Intake); err != nil {
+		return err
+	}
+	if c.Status == "intake" {
+		c.Units = []Unit{}
+		c.Projects = []Project{}
+		c.Sheets = []CheatSheet{}
+		c.Materials = normalizeMaterials(c.Materials)
+		return nil
+	}
 	if len(c.Units) == 0 || len(c.Units) > 24 {
 		return errors.New("course requires between 1 and 24 units")
 	}
 	seenUnits := map[string]struct{}{}
 	seenLectures := map[string]struct{}{}
 	seenLessons := map[string]struct{}{}
-	seenMaterials := map[string]struct{}{}
 	lessonCount := 0
 	for unitIndex := range c.Units {
 		unit := &c.Units[unitIndex]
@@ -226,16 +306,118 @@ func (c *Course) Normalize() error {
 	if lessonCount > 160 {
 		return errors.New("course has more than 160 lessons")
 	}
-	if len(c.Materials) > 30 {
-		return errors.New("course has more than 30 materials")
+	c.Materials = normalizeMaterials(c.Materials)
+	if err := normalizeProjects(c); err != nil {
+		return err
 	}
-	materials := make([]Material, 0, len(c.Materials))
-	for _, material := range c.Materials {
-		material.ID = ensureID(&material.ID, fmt.Sprintf("mat-%d", len(materials)+1))
-		if _, duplicate := seenMaterials[material.ID]; duplicate {
+	normalizeSheets(c)
+	return nil
+}
+
+func normalizeIntake(intake *Intake) error {
+	if intake == nil {
+		return nil
+	}
+	if len(intake.Questions) > 8 {
+		intake.Questions = intake.Questions[:8]
+	}
+	questions := make([]IntakeQuestion, 0, len(intake.Questions))
+	known := map[string]map[string]struct{}{}
+	for index, question := range intake.Questions {
+		question.ID = strings.TrimSpace(question.ID)
+		if question.ID == "" {
+			question.ID = fmt.Sprintf("q%d", index+1)
+		}
+		if _, duplicate := known[question.ID]; duplicate {
+			return fmt.Errorf("duplicate intake question %q", question.ID)
+		}
+		question.Prompt = clean(question.Prompt, 500)
+		question.Topic = strings.ToLower(clean(question.Topic, 32))
+		if question.Topic == "" {
+			question.Topic = "other"
+		}
+		options := make([]IntakeOption, 0, len(question.Options))
+		optionIDs := map[string]struct{}{}
+		for optionIndex, option := range question.Options {
+			if len(options) >= 8 {
+				break
+			}
+			option.Label = clean(option.Label, 260)
+			option.Detail = clean(option.Detail, 600)
+			if option.Label == "" {
+				continue
+			}
+			option.ID = clean(option.ID, 16)
+			if option.ID == "" {
+				option.ID = fmt.Sprintf("%c", 'a'+len(options))
+			}
+			if _, duplicate := optionIDs[option.ID]; duplicate {
+				option.ID = fmt.Sprintf("%c%d", 'a'+len(options), optionIndex+1)
+			}
+			optionIDs[option.ID] = struct{}{}
+			options = append(options, option)
+		}
+		if question.Prompt == "" || len(options) < 2 {
 			continue
 		}
-		seenMaterials[material.ID] = struct{}{}
+		question.Options = options
+		questions = append(questions, question)
+		known[question.ID] = optionIDs
+	}
+	intake.Questions = questions
+	answers := make(map[string]IntakeAnswer, len(intake.Answers))
+	for questionID, answer := range intake.Answers {
+		options, ok := known[questionID]
+		if !ok {
+			continue
+		}
+		seen := map[string]struct{}{}
+		choice := make([]string, 0, len(answer.Choice))
+		for _, value := range answer.Choice {
+			value = clean(value, 16)
+			if _, valid := options[value]; !valid {
+				continue
+			}
+			if _, duplicate := seen[value]; duplicate {
+				continue
+			}
+			seen[value] = struct{}{}
+			choice = append(choice, value)
+		}
+		multi := false
+		for _, question := range questions {
+			if question.ID == questionID {
+				multi = question.Multi
+				break
+			}
+		}
+		if !multi && len(choice) > 1 {
+			choice = choice[:1]
+		}
+		other := clean(answer.Other, 1200)
+		if len(choice) > 0 || other != "" {
+			answers[questionID] = IntakeAnswer{Choice: choice, Other: other}
+		}
+	}
+	if len(answers) == 0 {
+		answers = nil
+	}
+	intake.Answers = answers
+	return nil
+}
+
+func normalizeMaterials(values []Material) []Material {
+	materials := make([]Material, 0, len(values))
+	seen := map[string]struct{}{}
+	for _, material := range values {
+		if len(materials) >= 30 {
+			break
+		}
+		material.ID = ensureID(&material.ID, fmt.Sprintf("mat-%d", len(materials)+1))
+		if _, duplicate := seen[material.ID]; duplicate {
+			continue
+		}
+		seen[material.ID] = struct{}{}
 		material.Title = clean(material.Title, 500)
 		material.Kind = clean(material.Kind, 64)
 		material.Reference = clean(material.Reference, 2000)
@@ -249,8 +431,132 @@ func (c *Course) Normalize() error {
 		}
 		materials = append(materials, material)
 	}
-	c.Materials = materials
+	return materials
+}
+
+func normalizeProjects(c *Course) error {
+	if c.Status == "blueprint" && len(c.Projects) == 0 {
+		return errors.New("course blueprint requires at least one project")
+	}
+	if len(c.Projects) > 8 {
+		c.Projects = c.Projects[:8]
+	}
+	units := make(map[string]struct{}, len(c.Units))
+	for _, unit := range c.Units {
+		units[unit.ID] = struct{}{}
+	}
+	projects := make([]Project, 0, len(c.Projects))
+	seen := map[string]struct{}{}
+	for index, project := range c.Projects {
+		project.ID = ensureID(&project.ID, fmt.Sprintf("prj-%d", index+1))
+		if _, duplicate := seen[project.ID]; duplicate {
+			project.ID = fmt.Sprintf("prj-%d", index+1)
+			for suffix := 1; ; suffix++ {
+				if _, exists := seen[project.ID]; !exists {
+					break
+				}
+				project.ID = fmt.Sprintf("prj-%d-%d", index+1, suffix)
+			}
+		}
+		project.Title = clean(project.Title, 300)
+		if project.Title == "" {
+			continue
+		}
+		project.Kind = strings.ToLower(clean(project.Kind, 32))
+		if project.Kind == "" {
+			project.Kind = "practice"
+		}
+		switch project.Kind {
+		case "code", "writing", "analysis", "design", "practice", "other":
+		default:
+			project.Kind = "other"
+		}
+		project.Brief = clean(project.Brief, 4000)
+		project.Skills = cleanList(project.Skills, 16, 160)
+		project.UnitID = clean(project.UnitID, 120)
+		if project.UnitID != "" {
+			if _, ok := units[project.UnitID]; !ok {
+				project.UnitID = ""
+			}
+		}
+		if len(project.Milestones) > 12 {
+			project.Milestones = project.Milestones[:12]
+		}
+		milestones := make([]Milestone, 0, len(project.Milestones))
+		for mi := range project.Milestones {
+			m := &project.Milestones[mi]
+			m.ID = clean(m.ID, 120)
+			if m.ID == "" {
+				m.ID = fmt.Sprintf("%s-m%d", project.ID, len(milestones)+1)
+			}
+			m.Title = clean(m.Title, 500)
+			m.Detail = clean(m.Detail, 1600)
+			if m.Title != "" {
+				milestones = append(milestones, *m)
+			}
+		}
+		project.Milestones = milestones
+		if len(project.Rubric) > 12 {
+			project.Rubric = project.Rubric[:12]
+		}
+		rubric := make([]RubricCriterion, 0, len(project.Rubric))
+		for ri := range project.Rubric {
+			r := &project.Rubric[ri]
+			r.ID = clean(r.ID, 120)
+			if r.ID == "" {
+				r.ID = fmt.Sprintf("%s-r%d", project.ID, len(rubric)+1)
+			}
+			r.Criterion = clean(r.Criterion, 500)
+			r.Detail = clean(r.Detail, 1600)
+			r.Points = clamp(r.Points, 0, 100)
+			if r.Criterion != "" {
+				rubric = append(rubric, *r)
+			}
+		}
+		project.Rubric = rubric
+		project.StarterFiles = cleanList(project.StarterFiles, 24, 240)
+		seen[project.ID] = struct{}{}
+		projects = append(projects, project)
+	}
+	c.Projects = projects
 	return nil
+}
+
+func normalizeSheets(c *Course) {
+	if len(c.Sheets) > 24 {
+		c.Sheets = c.Sheets[:24]
+	}
+	sheets := make([]CheatSheet, 0, len(c.Sheets))
+	seen := map[string]struct{}{}
+	for index, sheet := range c.Sheets {
+		sheet.ID = clean(sheet.ID, 120)
+		if sheet.ID == "" {
+			sheet.ID = fmt.Sprintf("sheet-%d", index+1)
+		}
+		if _, duplicate := seen[sheet.ID]; duplicate {
+			continue
+		}
+		sheet.UnitID = clean(sheet.UnitID, 120)
+		sheet.Title = clean(sheet.Title, 300)
+		if sheet.Title == "" {
+			continue
+		}
+		if len(sheet.Sections) > 16 {
+			sheet.Sections = sheet.Sections[:16]
+		}
+		sections := make([]SheetSection, 0, len(sheet.Sections))
+		for _, section := range sheet.Sections {
+			section.Heading = clean(section.Heading, 300)
+			section.Items = cleanList(section.Items, 24, 1200)
+			if section.Heading != "" && len(section.Items) > 0 {
+				sections = append(sections, section)
+			}
+		}
+		sheet.Sections = sections
+		seen[sheet.ID] = struct{}{}
+		sheets = append(sheets, sheet)
+	}
+	c.Sheets = sheets
 }
 
 func (c Course) TotalLessons() int {

@@ -149,7 +149,7 @@ func (s *Service) answerPractice(ctx context.Context, raw json.RawMessage) (any,
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"attempt": attempt, "set": set.Public()}, nil
+	return map[string]any{"attempt": attempt, "set": set.Public(), "explanation": item.Explanation}, nil
 }
 
 func (s *Service) reviewPractice(ctx context.Context, raw json.RawMessage) (any, error) {

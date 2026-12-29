@@ -1,8 +1,24 @@
-# AI 教师黑板 0.3.2
+# AI 教师黑板 0.5.0
 
 AI 教师黑板是一款独立长期运行的 V2 插件应用。它把结构化教学内容变成可播放的板书课堂，并持久保存课程蓝图、检查答案、概念掌握度、错题、练习、闪卡、学习计划与学员画像。当前版本对齐 [dsh-aha-tutor](https://github.com/BaronCyrus/dsh-aha-tutor) 的核心学习路径。
 
 V0.3.0 起，插件拥有自己的 HTML 应用页面、自己的对话区、自己的 SQLite 数据库与自己的消息处理。它不再注入宿主 ShadowRoot，不再导出 `mount(context)`，也不再向某个任务绑定的 Agent 派发消息。
+
+
+## 0.5.0 对齐 DSH 的变化
+
+本版本继续向 [dsh-aha-tutor](https://github.com/BaronCyrus/dsh-aha-tutor) 的页面与交互对齐，并补上真实模型下可工作的完整链路：
+
+- **真实生成链路**：首页“帮我学习线性代数的课程”先通过 `teacher.craft_start` 生成访谈题，回答后由 `teacher.craft_blueprint` 生成可编辑蓝图，确认开课后 `teacher.lesson_generate` 按讲生成白板课。模型调用默认 `reasoningEffort=none` 并把单次输出压在宿主约 60 秒的超时预算内。
+- **KaTeX 公式渲染**：离线打包 KaTeX 0.16 与字体，黑板、随堂检查、练习、闪卡、讲解短片中的 `$…$`、`\(…\)`、`\[…\]` 都由 KaTeX 渲染，支持 `\mathbb`、`\frac`、上下标、矩阵、方程组等。
+- **课堂对齐**：播放/暂停、上一步/下一步、倍速、声音、字幕、举手提问、换个讲法（5 种风格）、“这一步不对？”纠错与旁支 Preview 都可用，课堂时侧栏自动折叠为图标并悬浮提示。
+- **新增页面**：
+  - 学习计划里的考试可以进入 **备考页**（保存考试要求、生成模拟卷）；
+  - **模拟卷页**支持限时倒计时、作答、自动保存、交卷评分、逐题解析与成绩持久化；
+  - **关于页**展示版本、数据存储、隐私说明与 DSH 致谢；
+  - **项目页**从课程“项目”标签进入，支持里程碑、评分标准、起始文件与提交项目说明（提交进入老师复核）。
+- **导航**：首页、我的课程、即时答疑、资料库、学习工具、讲解短片、学习计划、我的画像、设置、关于，支持桌面折叠与窄屏底部导航。
+- **数据 schema 8**：新增 `papers`、`paper_answers`、`project_submissions` 表，兼容从 schema 3/4/5/6 原地升级。
 
 ## 学习闭环
 
@@ -31,7 +47,7 @@ V0.3.0 起，插件拥有自己的 HTML 应用页面、自己的对话区、自�
 SYNTROPY_PLUGIN_DATA_DIR/teacher.db
 ```
 
-数据库 schema 为 4。从 0.1.x/0.2.x 打开旧数据库时会自动添加课程、练习、闪卡、画像、请求表与 `chat_messages` 表；0.3.0 的 schema 3 会原地升级到 4，为对话消息补上单调插入序号，并为既有讲次补上课程关联字段。
+数据库 schema 为 8。从 0.1.x/0.2.x 打开旧数据库时会自动添加课程、练习、闪卡、画像、请求表与 `chat_messages` 表；0.3.0 的 schema 3 会原地升级到 4，为对话消息补上单调插入序号，并为既有讲次补上课程关联字段。
 
 插件使用 WAL、外键、busy timeout 和单写者约束。课程、练习、闪卡、课堂数据与插件对话写入同一个长期保存的数据目录。
 
@@ -79,7 +95,7 @@ node tools/plugins.mjs build
 构建产物位于：
 
 ```text
-dist/ai-teacher-board-0.3.2.syp
+dist/ai-teacher-board-0.5.0.syp
 ```
 
 ## 方法
@@ -102,6 +118,16 @@ dist/ai-teacher-board-0.3.2.syp
 | `teacher.profile_get` / `profile_update` | 学员画像 |
 | `teacher.request_create` / `request_list` / `request_update` | UI 学习请求队列 |
 | `teacher.library_list` | 课程材料与讲次来源 |
+| `teacher.craft_start` / `craft_blueprint` | 访谈题与可编辑课程蓝图 |
+| `teacher.lesson_generate` | 按课程大纲生成并持久化一讲白板课 |
+| `teacher.lesson_aside` / `aside_list` | 举手提问、换个讲法、纠错旁支 |
+| `teacher.assist_generate` | 即时答疑的白板讲解 |
+| `teacher.material_upload` / `material_get` / `material_delete` / `material_digest` | 资料库与长文档消化 |
+| `teacher.studio_generate` / `studio_list` / `studio_get` / `studio_delete` | 速查表、笔记、闪卡、测验 |
+| `teacher.short_generate` / `short_list` / `short_get` | 讲解短片 |
+| `teacher.settings_get` / `settings_update` / `plan_save` / `plan_add_exam` / `plan_remove_exam` / `plan_toggle_item` / `exam_notes` | 设置与学习计划 |
+| `teacher.paper_create` / `paper_list` / `paper_start` / `paper_get` / `paper_answer` / `paper_finish` / `paper_delete` | 限时模拟卷、交卷评分与解析 |
+| `teacher.project_get` / `project_submit` | 课程项目的详情与提交 |
 
 ## 当前边界
 

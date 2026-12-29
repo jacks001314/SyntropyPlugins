@@ -161,6 +161,15 @@ func (s *Service) library(ctx context.Context) (any, error) {
 		return nil, err
 	}
 	materials := make([]map[string]any, 0)
+	if records, listErr := s.store.ListMaterials(ctx); listErr == nil {
+		for _, record := range records {
+			materials = append(materials, map[string]any{
+				"id": record.ID, "title": record.Title, "kind": record.Kind, "summary": record.Summary,
+				"reference": record.Source, "courseId": record.CourseID, "persisted": true,
+				"createdAt": record.CreatedAt, "updatedAt": record.UpdatedAt,
+			})
+		}
+	}
 	for _, view := range views {
 		for _, material := range view.Materials {
 			materials = append(materials, map[string]any{

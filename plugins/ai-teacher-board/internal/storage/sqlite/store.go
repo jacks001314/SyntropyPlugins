@@ -16,7 +16,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const SchemaVersion = 4
+const SchemaVersion = 8
 
 var (
 	ErrNotFound            = errors.New("record not found")
@@ -412,6 +412,162 @@ func (s *Store) migrate(ctx context.Context) error {
 			return err
 		}
 	}
+	if version < 5 {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		statements := []string{
+			`CREATE TABLE IF NOT EXISTS materials (
+				id TEXT PRIMARY KEY,
+				kind TEXT NOT NULL,
+				title TEXT NOT NULL,
+				content TEXT NOT NULL,
+				summary TEXT NOT NULL,
+				source TEXT NOT NULL,
+				course_id TEXT NOT NULL,
+				pages INTEGER NOT NULL DEFAULT 0,
+				created_at_ns INTEGER NOT NULL,
+				updated_at_ns INTEGER NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS materials_updated ON materials(updated_at_ns DESC)`,
+			`CREATE TABLE IF NOT EXISTS study_items (
+				id TEXT PRIMARY KEY,
+				kind TEXT NOT NULL,
+				title TEXT NOT NULL,
+				subtitle TEXT NOT NULL,
+				source_query TEXT NOT NULL,
+				content_json BLOB NOT NULL,
+				created_at_ns INTEGER NOT NULL,
+				updated_at_ns INTEGER NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS study_items_kind ON study_items(kind,updated_at_ns DESC)`,
+			`CREATE TABLE IF NOT EXISTS app_settings (
+				singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+				document_json BLOB NOT NULL,
+				updated_at_ns INTEGER NOT NULL
+			)`,
+			`UPDATE schema_meta SET version=5 WHERE singleton=1`,
+		}
+		for _, statement := range statements {
+			if _, err := tx.ExecContext(ctx, statement); err != nil {
+				return fmt.Errorf("migrate teacher database to version 5: %w", err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	if version < 6 {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		statements := []string{
+			`CREATE TABLE IF NOT EXISTS lesson_asides (
+				id TEXT PRIMARY KEY,
+				lesson_id TEXT NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
+				kind TEXT NOT NULL,
+				anchor_step_id TEXT NOT NULL,
+				label TEXT NOT NULL,
+				steps_json BLOB NOT NULL,
+				created_at_ns INTEGER NOT NULL,
+				updated_at_ns INTEGER NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS lesson_asides_lesson ON lesson_asides(lesson_id,created_at_ns,id)`,
+			`CREATE TABLE IF NOT EXISTS setting_documents (
+				singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+				document_json BLOB NOT NULL,
+				updated_at_ns INTEGER NOT NULL
+			)`,
+			`CREATE TABLE IF NOT EXISTS plan_exams (
+				id TEXT PRIMARY KEY,
+				title TEXT NOT NULL,
+				day TEXT NOT NULL,
+				course_id TEXT NOT NULL,
+				created_at_ns INTEGER NOT NULL
+			)`,
+			`UPDATE schema_meta SET version=6 WHERE singleton=1`,
+		}
+		for _, statement := range statements {
+			if _, err := tx.ExecContext(ctx, statement); err != nil {
+				return fmt.Errorf("migrate teacher database to version 6: %w", err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	if version < 7 {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		statements := []string{
+			`CREATE TABLE IF NOT EXISTS papers (
+				id TEXT PRIMARY KEY,
+				exam_id TEXT NOT NULL,
+				course_id TEXT NOT NULL,
+				title TEXT NOT NULL,
+				unit_id TEXT NOT NULL,
+				requested_minutes INTEGER NOT NULL,
+				items_json BLOB NOT NULL,
+				created_at_ns INTEGER NOT NULL,
+				started_at_ns INTEGER,
+				finished_at_ns INTEGER,
+				updated_at_ns INTEGER NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS papers_exam ON papers(exam_id,created_at_ns DESC)`,
+			`CREATE INDEX IF NOT EXISTS papers_course ON papers(course_id,created_at_ns DESC)`,
+			`CREATE TABLE IF NOT EXISTS paper_answers (
+				paper_id TEXT NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+				item_id TEXT NOT NULL,
+				answer_json BLOB NOT NULL,
+				update_seq INTEGER NOT NULL,
+				updated_at_ns INTEGER NOT NULL,
+				PRIMARY KEY(paper_id,item_id)
+			)`,
+			`UPDATE schema_meta SET version=7 WHERE singleton=1`,
+		}
+		for _, statement := range statements {
+			if _, err := tx.ExecContext(ctx, statement); err != nil {
+				return fmt.Errorf("migrate teacher database to version 7: %w", err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	if version < 8 {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		statements := []string{
+			`CREATE TABLE IF NOT EXISTS project_submissions (
+				id TEXT PRIMARY KEY,
+				course_id TEXT NOT NULL,
+				project_id TEXT NOT NULL,
+				notes TEXT NOT NULL,
+				review_json BLOB NOT NULL,
+				created_at_ns INTEGER NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS project_submissions_project ON project_submissions(course_id,project_id,created_at_ns DESC)`,
+			`UPDATE schema_meta SET version=8 WHERE singleton=1`,
+		}
+		for _, statement := range statements {
+			if _, err := tx.ExecContext(ctx, statement); err != nil {
+				return fmt.Errorf("migrate teacher database to version 8: %w", err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -715,6 +871,19 @@ func (s *Store) AppendSteps(ctx context.Context, lessonID, idempotencyKey, reque
 		return lesson.Lesson{}, err
 	}
 	return s.GetLesson(ctx, lessonID)
+}
+
+// CompleteRequestForCourse marks pending UI requests completed once their exact
+// course has been saved. Inputs are scoped by course ID and request kind.
+func (s *Store) CompleteRequestsForCourse(ctx context.Context, courseID string, kinds ...string) error {
+	now := time.Now().UTC()
+	for _, kind := range kinds {
+		_, err := s.db.ExecContext(ctx, `UPDATE agent_requests SET status='completed',updated_at_ns=? WHERE course_id=? AND kind=? AND status IN ('pending','in_progress')`, now.UnixNano(), courseID, kind)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) Stats(ctx context.Context) (Stats, error) {

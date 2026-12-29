@@ -12,7 +12,11 @@ import (
 	pluginruntime "github.com/jacks001314/SyntropyPlugins/sdk/plugin-go/runtime"
 )
 
-const maxChatMessageChars = 32000
+const (
+	maxChatMessageChars = 32000
+	chatOutputTokens    = 3200
+	chatReasoningEffort = "low"
+)
 
 func (s *Service) listChat(ctx context.Context, raw json.RawMessage) (any, error) {
 	var request struct {
@@ -93,7 +97,7 @@ func (s *Service) chatSend(ctx context.Context, raw json.RawMessage) (any, error
 	messages := make([]map[string]string, 0, len(history)+2)
 	messages = append(messages, map[string]string{
 		"role":    "system",
-		"content": "你是 AI 教师黑板里的私人老师，回答简洁、准确，鼓励主动回忆和分步讲解。",
+		"content": "你是 AI 教师黑板里的私人老师，回答要像优秀私教：先准确理解问题，再指出必要概念，用具体例子分步解释，给出短暂留白或自测问题。答案需充实、有条理，避免只给一句结论。",
 	})
 	for _, item := range history {
 		role := item.Role
@@ -118,7 +122,8 @@ func (s *Service) chatSend(ctx context.Context, raw json.RawMessage) (any, error
 		Method:     "stream",
 		Params: map[string]any{
 			"messages":        messages,
-			"maxOutputTokens": 1200,
+			"maxOutputTokens": chatOutputTokens,
+			"reasoningEffort": chatReasoningEffort,
 		},
 	}, func(event pluginruntime.HostEvent) {
 		if event.Event != "delta" {
