@@ -128,6 +128,20 @@ func (s *Service) generatePractice(ctx context.Context, raw json.RawMessage) (an
 	if generated.LessonID == "" && request.LessonID != "" {
 		generated.LessonID = request.LessonID
 	}
+	// Practice evidence joins lessons(id), so a set created from an outline id
+	// must point at the persisted lesson once one exists. Before a lesson is
+	// prepared there is nothing to join and the outline id stays for display.
+	if generated.LessonID != "" {
+		for ui := range value.Units {
+			for li := range value.Units[ui].Lectures {
+				for _, entry := range value.Units[ui].Lectures[li].Lessons {
+					if entry.ID == generated.LessonID && strings.TrimSpace(entry.LessonID) != "" {
+						generated.LessonID = strings.TrimSpace(entry.LessonID)
+					}
+				}
+			}
+		}
+	}
 	generated.ID = ""
 	generated.CourseID = value.ID
 	generated.Title = title + " · " + idKey
@@ -160,6 +174,9 @@ func practiceContext(value course.Course, lessonID, unitID, mode string) (string
 						ids := conceptStrings(entry.Concepts)
 						if len(entry.Objectives) > 0 {
 							out += "- 目标：" + strings.Join(entry.Objectives, "；") + "\n"
+						}
+						if len(ids) > 0 {
+							out += "- 可用概念 conceptId：" + strings.Join(ids, "、") + "；conceptIds 只能填这些值。\n"
 						}
 						return "课后练习 · " + entry.Title, out, ids
 					}
@@ -200,6 +217,15 @@ func practiceContext(value course.Course, lessonID, unitID, mode string) (string
 	return "", "", nil
 }
 
+func containsString(items []string, target string) bool {
+	for _, item := range items {
+		if item == target {
+			return true
+		}
+	}
+	return false
+}
+
 func conceptStrings(concepts []course.Concept) []string {
 	result := make([]string, 0, len(concepts))
 	for _, concept := range concepts {
@@ -234,17 +260,27 @@ func constructPractice(value course.Course, request practiceGenerateRequest, tit
 	for index := range wire.Items {
 		item := &wire.Items[index]
 		item.ID = fmt.Sprintf("item-%s-%d", prefix, index+1)
-		if len(item.ConceptIDs) == 0 && len(conceptIDs) > 0 {
-			for _, id := range conceptIDs {
-				if len(item.ConceptIDs) < 2 {
-					item.ConceptIDs = append(item.ConceptIDs, id)
+		if len(conceptIDs) > 0 {
+			// Models often invent descriptive ids such as "cpt-linear-combination".
+			// Keep ids that match the course, and map anything else onto the
+			// scoped concepts so evidence still lands on the right knowledge point.
+			kept := make([]string, 0, len(item.ConceptIDs))
+			for _, id := range item.ConceptIDs {
+				if _, ok := known[id]; ok && !containsString(kept, id) {
+					kept = append(kept, id)
 				}
 			}
-		}
-		for _, id := range item.ConceptIDs {
-			if _, ok := known[id]; !ok && len(conceptIDs) > 0 {
-				return practice.Set{}, fmt.Errorf("unknown conceptId %q in %s", id, item.ID)
+			if len(kept) == 0 {
+				for _, id := range conceptIDs {
+					if len(kept) < 2 && !containsString(kept, id) {
+						kept = append(kept, id)
+					}
+				}
 			}
+			if len(request.ConceptIDs) == 1 {
+				kept = []string{request.ConceptIDs[0]}
+			}
+			item.ConceptIDs = kept
 		}
 		if len(request.ConceptIDs) == 1 && len(item.ConceptIDs) > 0 {
 			for _, id := range item.ConceptIDs {

@@ -7,6 +7,9 @@ import (
 	"strings"
 	"testing"
 
+	"ai_teacher_board/internal/course"
+	"ai_teacher_board/internal/lesson"
+	"ai_teacher_board/internal/practice"
 	pluginruntime "github.com/jacks001314/SyntropyPlugins/sdk/plugin-go/runtime"
 )
 
@@ -432,5 +435,144 @@ func TestDecodeModelStepsDowngradesBrokenFigure(t *testing.T) {
 	}
 	if steps[0].Ops[0].Type != "p" || steps[0].Ops[1].Type != "missing" || steps[0].Ops[1].Of != "svg" || steps[0].Ops[1].Caption != "投影示意" {
 		t.Fatalf("broken svg was not downgraded in place: %#v", steps[0].Ops)
+	}
+}
+
+func TestExtractJSONObjectIgnoresDuplicateCompleteReply(t *testing.T) {
+	first := `{"steps":[{"id":"step-1","title":"重复回复","say":"先看第一步。","ops":[{"t":"p","text":"内容"}]}]}`
+	repaired, err := extractJSONObject(first + "\n" + first)
+	if err != nil {
+		t.Fatalf("duplicate reply rejected: %v", err)
+	}
+	var parsed struct {
+		Steps []struct {
+			Title string `json:"title"`
+		} `json:"steps"`
+	}
+	if err := json.Unmarshal(repaired, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if len(parsed.Steps) != 1 || parsed.Steps[0].Title != "重复回复" {
+		t.Fatalf("unexpected first object: %s", repaired)
+	}
+	if _, err := extractJSONObject(`{"steps":[{"id":"step-1"`); err == nil {
+		t.Fatal("truncated JSON was accepted")
+	}
+}
+
+func TestDecodeModelStepsPromotesCheckOpsToStepHeight(t *testing.T) {
+	raw := json.RawMessage(`{"steps":[{"id":"step-1","title":"随堂检查","say":"请选择正确答案。","ops":[{"t":"p","text":"先把系数分开。"},{"t":"check","kind":"choice","question":"2u+v 的坐标是？","options":["(3,5)","(3,-1)","(5,5)","(5,-1)"],"answer":0,"hints":["先缩放"],"explanation":"2u=(4,2)，再加 v。","conceptIds":["cpt-001"],"difficulty":"easy"},{"t":"check","kind":"number","prompt":"第二分量是多少？","answer":7,"hints":["逐分量相减"],"explanation":"答案是 7。"}]}]}`)
+	steps, err := decodeModelSteps(raw)
+	if err != nil {
+		t.Fatalf("decodeModelSteps: %v", err)
+	}
+	if len(steps) != 1 {
+		t.Fatalf("unexpected steps: %#v", steps)
+	}
+	// Both check ops were removed from the board and the first promoted.
+	for _, op := range steps[0].Ops {
+		if op.Type == "check" || op.Type == "note" {
+			t.Fatalf("check op leaked into board ops: %#v", steps[0].Ops)
+		}
+	}
+	check := steps[0].Check
+	if check == nil {
+		t.Fatal("check op was not promoted")
+	}
+	if check.Kind != "choice" || check.Prompt != "2u+v 的坐标是？" || len(check.Options) != 4 || len(check.Hints) != 1 || check.Difficulty != 1 {
+		t.Fatalf("promoted check = %#v", check)
+	}
+	if answer, ok := check.Answer.(int); !ok || answer != 0 {
+		t.Fatalf("choice answer = %#v (%T), want 0", check.Answer, check.Answer)
+	}
+}
+
+func TestPracticeGenerateMapsModelInventedConceptIDs(t *testing.T) {
+	value := courseForPracticeTest()
+	request := practiceGenerateRequest{CourseID: value.ID, LessonID: "les-1", Count: 2}
+	raw := json.RawMessage(`{"items":[{"kind":"choice","prompt":"2u+v?","options":["a","b","c","d"],"answer":0,"conceptIds":["cpt-linear-combination"]},{"kind":"number","prompt":"第二分量?","answer":7,"conceptIds":["cpt-001"]}]}`)
+	set, err := constructPractice(value, request, "练习", []string{"cpt-001", "cpt-002"}, raw)
+	if err != nil {
+		t.Fatalf("constructPractice rejected invented concept id: %v", err)
+	}
+	if len(set.Items) != 2 || len(set.Items[0].ConceptIDs) == 0 || set.Items[0].ConceptIDs[0] != "cpt-001" {
+		t.Fatalf("invented concept id was not mapped: %#v", set.Items[0].ConceptIDs)
+	}
+}
+
+func TestPracticeAnswerOnOutlineOnlySetDoesNotFailForeignKey(t *testing.T) {
+	service, _ := newTestService(t)
+	// Course with one outline lesson that has no persisted lesson yet.
+	createdCourse := callValue[courseView](t, service, "teacher.course_create", map[string]any{
+		"idempotencyKey": "outline-practice-course",
+		"course": map[string]any{
+			"title": "大纲练习测试", "goal": "验证未备课时练习可作答", "status": "ready",
+			"units": []map[string]any{{"title": "单元一", "lectures": []map[string]any{{"title": "讲一", "lessons": []map[string]any{{"title": "线性组合"}}}}}},
+		},
+	})
+	set := callValue[practice.PublicSet](t, service, "teacher.practice_create", map[string]any{
+		"idempotencyKey": "outline-only-practice",
+		"practice":       practice.Set{CourseID: createdCourse.ID, LessonID: createdCourse.Units[0].Lectures[0].Lessons[0].ID, Title: "大纲练习", Items: []practice.Item{{ID: "n1", Kind: "number", Prompt: "2+2?", Answer: 4}}},
+	})
+	// Wrong answer previously failed with FOREIGN KEY constraint failed when
+	// writing a mistake for an outline id that is not a lessons row.
+	res := callValue[struct {
+		Attempt practice.Attempt `json:"attempt"`
+	}](t, service, "teacher.practice_answer", map[string]any{"setId": set.ID, "itemId": "n1", "answer": 5, "answerKey": "outline-answer-1", "confidence": "unsure"})
+	if res.Attempt.Correct || res.Attempt.NeedsReview {
+		t.Fatalf("unexpected grading: %#v", res.Attempt)
+	}
+	// Safe answer as well.
+	right := callValue[struct {
+		Attempt practice.Attempt `json:"attempt"`
+	}](t, service, "teacher.practice_answer", map[string]any{"setId": set.ID, "itemId": "n1", "answer": 4, "answerKey": "outline-answer-2", "confidence": "sure"})
+	if !right.Attempt.Correct {
+		t.Fatalf("correct answer not graded: %#v", right.Attempt)
+	}
+}
+
+func TestPracticeAnswerLinksGeneratedOutlineSetToPersistedLesson(t *testing.T) {
+	service, _ := newTestService(t)
+	createdCourse := callValue[courseView](t, service, "teacher.course_create", map[string]any{
+		"idempotencyKey": "linked-practice-course",
+		"course": map[string]any{
+			"title": "已备课练习测试", "goal": "验证练习证据归属真实讲次", "status": "ready",
+			"units": []map[string]any{{"title": "单元一", "lectures": []map[string]any{{"title": "讲一", "lessons": []map[string]any{{"title": "概率基础"}}}}}},
+		},
+	})
+	courseValue := callValue[courseView](t, service, "teacher.course_get", map[string]any{"courseId": createdCourse.ID})
+	outline := courseValue.Units[0].Lectures[0].Lessons[0]
+	created := callValue[lesson.Lesson](t, service, "teacher.lesson_create", map[string]any{
+		"idempotencyKey": "linked-lesson",
+		"lesson":         lesson.Lesson{Title: outline.Title, CourseID: createdCourse.ID, OutlineLessonID: outline.ID, Steps: []lesson.Step{{ID: "s1", Say: "内容", Ops: []lesson.Op{{Type: "p", Text: "内容"}}}}},
+	})
+	set := callValue[practice.PublicSet](t, service, "teacher.practice_create", map[string]any{
+		"idempotencyKey": "linked-practice",
+		"practice":       practice.Set{CourseID: createdCourse.ID, LessonID: outline.ID, Title: "链接练习", Items: []practice.Item{{ID: "n1", Kind: "number", Prompt: "2+2?", Answer: 4}}},
+	})
+	res := callValue[struct {
+		Attempt practice.Attempt `json:"attempt"`
+	}](t, service, "teacher.practice_answer", map[string]any{"setId": set.ID, "itemId": "n1", "answer": 5, "answerKey": "linked-answer-1", "confidence": "unsure"})
+	if res.Attempt.LessonID != created.ID {
+		t.Fatalf("practice evidence lesson id = %q, want persisted %q", res.Attempt.LessonID, created.ID)
+	}
+	attempts := callValue[struct {
+		Attempts []practice.Attempt `json:"attempts"`
+	}](t, service, "teacher.practice_attempt_list", map[string]any{"setId": set.ID})
+	if len(attempts.Attempts) != 1 {
+		t.Fatalf("practice_attempt_list = %#v", attempts.Attempts)
+	}
+}
+
+func courseForPracticeTest() course.Course {
+	return course.Course{
+		ID: "course-practice", Title: "线性代数", Goal: "理解线性组合", Level: "beginner", Status: "ready",
+		Units: []course.Unit{{
+			ID: "unt-1", Title: "向量空间",
+			Lectures: []course.Lecture{{ID: "lec-1", Title: "线性组合", Lessons: []course.OutlineLesson{{
+				ID: "ol-1", LessonID: "les-1", Title: "线性组合",
+				Concepts: []course.Concept{{ID: "cpt-001", Label: "线性组合"}, {ID: "cpt-002", Label: "系数"}},
+			}}}},
+		}},
 	}
 }

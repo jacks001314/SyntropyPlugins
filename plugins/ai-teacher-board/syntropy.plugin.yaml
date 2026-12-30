@@ -223,6 +223,18 @@ app:
       description: Submit an idempotent check answer.
     - method: teacher.practice_list
       description: List practice sets.
+    - method: teacher.practice_create
+      description: Create a practice set directly with validated items.
+    - method: teacher.practice_attempt_list
+      description: List practice attempts, optionally only those waiting for teacher review.
+    - method: teacher.practice_review
+      description: Resolve a short-answer or worked practice attempt after teacher review.
+    - method: teacher.flashcard_create
+      description: Create spaced-repetition flashcards directly.
+    - method: teacher.lesson_create
+      description: Create a validated structured lesson.
+    - method: teacher.lesson_append
+      description: Append validated teaching steps to an existing lesson.
     - method: teacher.mastery_list
       description: Read concept mastery and the recommended next learning action.
     - method: teacher.mistakes_list
@@ -241,16 +253,22 @@ app:
       description: Read the seven-day learning plan.
     - method: teacher.library_list
       description: List course materials and sources.
+    - method: teacher.profile_get
+      description: Read the learner profile.
     - method: teacher.profile_update
       description: Update the learner profile.
     - method: teacher.request_create
       description: Queue a learner learning request from the app UI.
     - method: teacher.request_list
       description: Read queued learning requests.
+    - method: teacher.request_update
+      description: Mark a queued teacher request in progress, completed or dismissed.
     - method: teacher.chat_list
       description: Read plugin-owned teacher conversation history.
     - method: teacher.chat_send
       description: Send one learner message and stream the teacher reply as delta events.
+    - method: teacher.chat_append
+      description: Append a message to the plugin-owned teacher conversation history.
     - method: teacher.chat_clear
       description: Clear plugin-owned teacher conversation history.
     - method: teacher.lesson_aside

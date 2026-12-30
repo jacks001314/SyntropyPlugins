@@ -106,7 +106,7 @@ dist/ai-teacher-board-0.5.0.syp
 | `teacher.chat_list` / `chat_send` / `chat_clear` | 插件自有对话历史、发送与清空 |
 | `teacher.status` | 数据库 schema、讲次、课堂、待复核和错题统计 |
 | `teacher.sample_create` | 创建内置勾股定理示例讲次 |
-| `teacher.course_create` / `course_update` / `course_get` / `course_list` | 课程蓝图与进度 |
+| `teacher.course_create` / `course_update` / `course_get` / `course_list` / `course_import` | 课程蓝图、进度与 DSH 课程包导入 |
 | `teacher.dashboard` | 首页课程、继续学习、今日安排、错题、闪卡和待办 |
 | `teacher.lesson_create` / `lesson_append` / `lesson_get` / `lesson_list` / `lesson_export` | 讲次内容与 Markdown 讲义 |
 | `teacher.session_start` / `session_current` / `session_get` / `session_advance` / `session_seek` | 课堂启动、恢复与推进 |
@@ -120,6 +120,9 @@ dist/ai-teacher-board-0.5.0.syp
 | `teacher.request_create` / `request_list` / `request_update` | UI 学习请求队列 |
 | `teacher.library_list` | 课程材料与讲次来源 |
 | `teacher.craft_start` / `craft_blueprint` / `craft_skeleton` / `craft_expand` | 访谈题、可编辑课程蓝图与逐单元系统课展开 |
+| `teacher.blueprint_revise` / `blueprint_apply` | 按学习者意见修订蓝图并应用待确认提案 |
+| `teacher.sheet_create` | 保存单元知识速查表 |
+| `teacher.chat_append` | 追加插件自有对话消息 |
 | `teacher.job_get` / `job_list` / `job_cancel` / `job_resume` | 长任务进度查询、取消与断点续跑 |
 | `teacher.lesson_generate` | 按课程大纲生成并持久化一讲白板课 |
 | `teacher.lesson_aside` / `aside_list` | 举手提问、换个讲法、纠错旁支 |

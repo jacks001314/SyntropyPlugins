@@ -643,7 +643,9 @@ func streamingOutlinePreview(partial string) map[string]any {
 }
 
 // extractJSONObject is strict on purpose: if the JSON is incomplete or malformed,
-// generateJSON repairs it rather than saving a truncated model response.
+// generateJSON repairs it rather than saving a truncated model response. It
+// returns the first complete JSON object and ignores anything the model repeats
+// after it (some providers stream the same reply twice).
 func extractJSONObject(raw string) (json.RawMessage, error) {
 	text := strings.TrimSpace(strings.TrimPrefix(raw, "\ufeff"))
 	if strings.HasPrefix(text, "```") {
@@ -656,16 +658,19 @@ func extractJSONObject(raw string) (json.RawMessage, error) {
 		text = strings.TrimSpace(text)
 	}
 	start := strings.IndexByte(text, '{')
-	end := strings.LastIndexByte(text, '}')
-	if start < 0 || end <= start {
+	if start < 0 {
 		return nil, errors.New("response did not contain a JSON object")
 	}
-	body := []byte(text[start : end+1])
-	var parsed any
-	if err := json.Unmarshal(body, &parsed); err != nil {
+	body := text[start:]
+	decoder := json.NewDecoder(strings.NewReader(body))
+	var parsed json.RawMessage
+	if err := decoder.Decode(&parsed); err != nil {
 		return nil, err
 	}
-	return json.RawMessage(body), nil
+	if len(parsed) == 0 {
+		return nil, errors.New("response did not contain a JSON object")
+	}
+	return json.RawMessage(parsed), nil
 }
 
 type sheetRequest struct {
@@ -1086,21 +1091,21 @@ func buildLessonPrompt(value course.Course, unit course.Unit, lecture course.Lec
 	out.WriteString("- 每张图必须让观众一眼看懂：svg 用 520×320 左右 viewBox，线宽 2–3、字号 15–18、主色 #2f6fde / #d64545 / #2f9e6e，标签用普通 Unicode（不要写 LaTeX）；plot 至少含一个有意义的参数或几何标记；chart 用真实数据。图后配一句 caption。\n")
 	out.WriteString("- 每个图 op 只放该图的领域字段，不要把无关字段塞进去；表格用 {\"t\":\"table\",\"head\":[...],\"rows\":[[...]]}。\n")
 	out.WriteString(boardPromptReference("完整课堂板书"))
-	out.WriteString("- 第3、6、8步各放一个 check：第3步 choice（4个选项），第6步 blank 或 number，第8步 work 或 short；每题给 hints、explanation、conceptIds、difficulty。多选题用 kind=\"multi\"，answer 为选项索引数组。\n")
+	out.WriteString("- 第3、6、8步各放一个顶层 check 字段（不要写进 ops！）：第3步 choice（4个选项），第6步 blank 或 number，第8步 work 或 short；每题给 hints、explanation、conceptIds、difficulty。多选题用 kind=\"multi\"，answer 为选项索引数组。\n")
 	out.WriteString("- 讲解与板书同步：每个 op 给 at 字段，表示它应在 say 第几句被写出（0-based，句号/问号/感叹号/分号断句），同一步内 at 不下降。\n")
-	out.WriteString("- 返回结构：{\"steps\":[{\"id\":\"step-1\",\"title\":\"短标题\",\"say\":\"口语讲解\",\"ops\":[{\"t\":\"title\",\"text\":\"…\",\"at\":0},{\"t\":\"svg\",\"svg\":\"<svg …>…</svg>\",\"caption\":\"…\",\"at\":1}],\"conceptIds\":[\"cpt-001\"]},…]}，steps 建议 8 项（6–12 项可接受）。")
+	out.WriteString("- 返回结构示例（注意第3步的 check 与 ops 同级）：{\"steps\":[{\"id\":\"step-1\",\"title\":\"短标题\",\"say\":\"口语讲解\",\"ops\":[{\"t\":\"title\",\"text\":\"…\",\"at\":0}],\"conceptIds\":[\"cpt-001\"]},{\"id\":\"step-3\",\"title\":\"检查\",\"say\":\"试一下。\",\"ops\":[{\"t\":\"p\",\"text\":\"先算再选。\",\"at\":0}],\"check\":{\"kind\":\"choice\",\"prompt\":\"…？\",\"options\":[\"A\",\"B\",\"C\",\"D\"],\"answer\":0,\"hints\":[\"…\"],\"explanation\":\"…\",\"conceptIds\":[\"cpt-001\"],\"difficulty\":\"easy\"}}, …]}；steps 建议 8 项（6–12 项可接受）。")
 	return out.String()
 }
 
 type modelLessonStep struct {
-	ID         string          `json:"id"`
-	Title      string          `json:"title"`
-	Say        string          `json:"say"`
-	Source     string          `json:"source,omitempty"`
-	Goal       int             `json:"goal,omitempty"`
-	ConceptIDs []string        `json:"conceptIds,omitempty"`
-	Ops        []lesson.Op     `json:"ops,omitempty"`
-	Check      *modelCheckBody `json:"check,omitempty"`
+	ID         string            `json:"id"`
+	Title      string            `json:"title"`
+	Say        string            `json:"say"`
+	Source     string            `json:"source,omitempty"`
+	Goal       int               `json:"goal,omitempty"`
+	ConceptIDs []string          `json:"conceptIds,omitempty"`
+	Ops        []json.RawMessage `json:"ops,omitempty"`
+	Check      *modelCheckBody   `json:"check,omitempty"`
 }
 
 type modelCheckBody struct {
@@ -1129,10 +1134,11 @@ func decodeModelSteps(raw json.RawMessage) ([]lesson.Step, error) {
 	}
 	steps := make([]lesson.Step, 0, len(wire.Steps))
 	for index, item := range wire.Steps {
+		ops, checkOp := splitBoardOps(item.Ops)
 		step := lesson.Step{
 			ID:    firstNonEmpty(strings.TrimSpace(item.ID), fmt.Sprintf("step-%d", index+1)),
 			Title: item.Title, Say: item.Say, Source: item.Source, Goal: item.Goal,
-			ConceptIDs: item.ConceptIDs, Ops: item.Ops,
+			ConceptIDs: item.ConceptIDs, Ops: ops,
 		}
 		if len(step.Ops) == 0 {
 			step.Ops = []lesson.Op{{Type: "p", Text: step.Say}}
@@ -1141,14 +1147,18 @@ func decodeModelSteps(raw json.RawMessage) ([]lesson.Step, error) {
 		// rest of the board and leave a caption-preserving placeholder where
 		// the figure would have appeared, matching DSH's MissingFigure.
 		step.Ops = normalizeBoardOps(step.Ops)
-		if item.Check != nil {
+		checkItem := item.Check
+		if checkItem == nil && checkOp != nil {
+			checkItem = checkOp
+		}
+		if checkItem != nil {
 			check := &lesson.Check{
-				ID:      firstNonEmpty(strings.TrimSpace(item.Check.ID), fmt.Sprintf("check-%d", index+1)),
-				Kind:    normalizeCheckKind(item.Check.Kind, item.Check.Type),
-				Prompt:  firstNonEmpty(item.Check.Prompt, item.Check.Question),
-				Options: item.Check.Options, Answer: item.Check.Answer, Tolerance: item.Check.Tolerance,
-				Unit: item.Check.Unit, Rubric: item.Check.Rubric, Difficulty: normalizeDifficulty(item.Check.Difficulty),
-				Hints: item.Check.Hints, Explanation: item.Check.Explanation, ConceptIDs: item.Check.ConceptIDs,
+				ID:      firstNonEmpty(strings.TrimSpace(checkItem.ID), fmt.Sprintf("check-%d", index+1)),
+				Kind:    normalizeCheckKind(checkItem.Kind, checkItem.Type),
+				Prompt:  firstNonEmpty(checkItem.Prompt, checkItem.Question),
+				Options: checkItem.Options, Answer: checkItem.Answer, Tolerance: checkItem.Tolerance,
+				Unit: checkItem.Unit, Rubric: checkItem.Rubric, Difficulty: normalizeDifficulty(checkItem.Difficulty),
+				Hints: checkItem.Hints, Explanation: checkItem.Explanation, ConceptIDs: checkItem.ConceptIDs,
 			}
 			// If the model omitted the kind but the shape is unambiguous, infer it.
 			if check.Kind == "" {
@@ -1179,6 +1189,38 @@ func decodeModelSteps(raw json.RawMessage) ([]lesson.Step, error) {
 		steps = append(steps, step)
 	}
 	return steps, nil
+}
+
+// splitBoardOps decodes raw ops while promoting a model-written check op
+// ({"t":"check",...}) into the step-level check slot. Real models occasionally
+// emit checks inside ops despite the prompt; keeping them there would downgrade
+// the check to a stray note and lose the answer key.
+func splitBoardOps(rawOps []json.RawMessage) ([]lesson.Op, *modelCheckBody) {
+	ops := make([]lesson.Op, 0, len(rawOps))
+	var check *modelCheckBody
+	for _, raw := range rawOps {
+		var probe struct {
+			T    string `json:"t"`
+			Type string `json:"type"`
+		}
+		_ = json.Unmarshal(raw, &probe)
+		kind := strings.ToLower(strings.TrimSpace(firstNonEmpty(probe.T, probe.Type)))
+		if kind == "check" {
+			if check == nil {
+				var body modelCheckBody
+				if err := json.Unmarshal(raw, &body); err == nil {
+					check = &body
+				}
+			}
+			continue
+		}
+		var op lesson.Op
+		if err := json.Unmarshal(raw, &op); err != nil {
+			continue
+		}
+		ops = append(ops, op)
+	}
+	return ops, check
 }
 
 func normalizeCheckKind(kind, fallback string) string {
@@ -1238,6 +1280,42 @@ func clampDifficultyInt(value int) int {
 		return 5
 	}
 	return value
+}
+
+// ValidateModelLesson decodes raw model output into a complete lesson without
+// requiring a stored course. It shares the exact decode/validation path used by
+// generateLesson so offline and live checks reject or accept the same replies.
+func ValidateModelLesson(title string, raw json.RawMessage) (lesson.Lesson, error) {
+	steps, err := decodeModelSteps(raw)
+	if err != nil {
+		return lesson.Lesson{}, err
+	}
+	if len(steps) < 8 || len(steps) > 16 {
+		return lesson.Lesson{}, fmt.Errorf("the board lesson must contain 8 to 16 teaching steps (got %d)", len(steps))
+	}
+	value := lesson.Lesson{Title: title, Language: "zh-CN", Steps: steps}
+	if err := value.Normalize(); err != nil {
+		return lesson.Lesson{}, err
+	}
+	checks, rich := 0, 0
+	for _, step := range value.Steps {
+		if len(step.Ops) == 0 {
+			return lesson.Lesson{}, fmt.Errorf("step %q needs at least one board operation", step.ID)
+		}
+		if step.Check != nil {
+			checks++
+			if step.Check.Kind == "work" || step.Check.Kind == "short" {
+				rich++
+			}
+		}
+	}
+	if checks < 3 {
+		return lesson.Lesson{}, errors.New("the lesson must include at least three checks")
+	}
+	if rich == 0 {
+		return lesson.Lesson{}, errors.New("the lesson needs a reasoning or short-answer check")
+	}
+	return value, nil
 }
 
 func optionIndexForAnswer(answer string, options []string) int {

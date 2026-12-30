@@ -93,6 +93,7 @@ var methods = []string{
 	"teacher.material_delete",
 	"teacher.material_search",
 	"teacher.material_digest",
+	"teacher.course_import",
 	"teacher.studio_generate",
 	"teacher.studio_list",
 	"teacher.studio_get",
