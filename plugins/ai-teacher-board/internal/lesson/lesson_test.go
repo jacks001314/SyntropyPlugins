@@ -1,6 +1,7 @@
 package lesson
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -117,5 +118,41 @@ func TestNormalizeRejectsDuplicateChecks(t *testing.T) {
 	}}
 	if err := value.Normalize(); err == nil {
 		t.Fatal("duplicate check ids were accepted")
+	}
+}
+
+func TestDSHStyleFigureOpsRoundTrip(t *testing.T) {
+	raw := `{"steps":[{"id":"s1","title":"图像","say":"看抛物线","ops":[
+		{"t":"plot","fns":[{"y":"x^2"}],"x":[-3,3],"y":[0,9],"title":"y=x^2"},
+		{"type":"chart","kind":"bar","data":[{"label":"A","value":3}],"title":"分布"},
+		{"t":"math"},
+		{"t":"math","tex":"y=x^2"}
+	]}]}`
+	var wire struct {
+		Steps []struct {
+			ID  string `json:"id"`
+			Ops []Op   `json:"ops"`
+		} `json:"steps"`
+	}
+	if err := json.Unmarshal([]byte(raw), &wire); err != nil {
+		t.Fatal(err)
+	}
+	value := Lesson{Title: "t", Steps: []Step{{ID: "s1", Say: "看抛物线", Ops: wire.Steps[0].Ops}}}
+	if err := value.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	ops := value.Steps[0].Ops
+	if ops[0].Type != "plot" || len(ops[0].Plot) == 0 {
+		t.Fatalf("DSH plot not kept: %#v", ops[0])
+	}
+	if ops[1].Type != "chart" || len(ops[1].Chart) == 0 {
+		t.Fatalf("chart not kept: %#v", ops[1])
+	}
+	// An empty math op is dropped instead of leaving a blank formula block.
+	if len(ops) != 3 {
+		t.Fatalf("expected empty math to be dropped, got %d ops: %#v", len(ops), ops)
+	}
+	if ops[2].Type != "math" || ops[2].TeX != "y=x^2" {
+		t.Fatalf("real math lost: %#v", ops[2])
 	}
 }

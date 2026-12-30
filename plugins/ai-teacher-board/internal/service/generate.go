@@ -110,8 +110,8 @@ func (s *Service) generatePractice(ctx context.Context, raw json.RawMessage) (an
 	} else if request.Focus != "" {
 		prompt += "特别关注：" + bounded(request.Focus, 300) + "\n"
 	}
-	prompt += "每个 item 的结构：{kind:'choice|blank|number|short|work', prompt:'…', options:['…'], answer:…, tolerance:0, unit:'', hints:['…'], explanation:'…', rubric:['…'], difficulty:1, conceptIds:['cpt-…']}。\n"
-	prompt += "choice 必须恰好 4 个选项且 answer 是正确选项的 0-based 索引；blank answer 是可接受字符串的数组；number answer 为数值并可带 tolerance；short/work 的 answer 为示例答案，rubric 为 2–4 条分步要点。\n"
+	prompt += "每个 item 的结构：{kind:'choice|multi|blank|number|short|work', prompt:'…', options:['…'], answer:…, tolerance:0, unit:'', hints:['…'], explanation:'…', rubric:['…'], difficulty:1, conceptIds:['cpt-…']}。\n"
+	prompt += "choice 必须恰好 4 个选项且 answer 是正确选项的 0-based 索引；多选更合适时用 multi（4–5 个选项、answer 为 2 个以上正确选项的索引数组，题干注明“多选”）；blank answer 是可接受字符串的数组；number answer 为数值并可带 tolerance；short/work 的 answer 为示例答案，rubric 为 2–4 条分步要点。\n"
 	prompt += "数学与变量在题目和解析中用 $…$ 行内 LaTeX；每个 item 给 1–2 条不直接泄露答案的 hints 和简洁 explanation。至少两道问概念为什么，至少一道应用到新情境。\n"
 	prompt += "只返回 JSON：{\"items\":[...]}，不要代码围栏或其它文字。"
 	resultRaw, err := s.generateJSON(ctx, "practice", value, prompt, maxPracticeTokens(request.Count), func(parsed json.RawMessage) error {

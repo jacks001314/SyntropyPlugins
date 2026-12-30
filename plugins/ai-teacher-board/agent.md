@@ -209,7 +209,7 @@
 ## 工具字段约束
 
 - 所有 ID 最多 120 个字符。课程、练习和讲次的批量写入都支持 `idempotencyKey`，同一键必须对应同一请求体。
-- 讲次最多 200 步。每一步必须有 `id`、`say` 和 `ops` 数组。
+- 讲次最多 200 步。每一步必须有 `id`、`say` 和 `ops` 数组。白板 ops 支持 `title`、`h`、`p`、`note`、`math`、`list`、`table`、`code`、`mark`、`col`、`page`、`svg`（经白名单过滤的几何示意图）、`chart`（由数据精确绘制的折线/柱状/散点/面积/饼图）、`plot`（由安全公式解析逐点计算的函数图像，可带 `params` 滑块、`points`、`lines`、`shade`、`tangents`）和 `anim`（沙箱内的 HTML 动画）。兼容 DSH 的 `t` 字段写法；空 `math` 节点会被降级忽略。
 - 课程大纲条目的 `kind` 支持 `lesson`、`remedial`、`review`、`challenge`。`depth` 支持 `intuition`、`definition`、`derivation`、`application`、`extension`。
 - 练习支持 `choice`、`blank`、`number`、`short`、`work`。选择题答案可写选项文本、从 0 开始的索引或字母。数字题支持 `tolerance` 与单位。
 - 闪卡批量最多 120 张。

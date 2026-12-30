@@ -53,7 +53,9 @@ func (s *Service) craftExpand(ctx context.Context, raw json.RawMessage) (any, er
 	if len(existing.Units) >= len(existing.Skeleton) {
 		if existing.Status == "skeleton" {
 			existing.Status = "blueprint"
-			existing.Scope = "system"
+			if existing.Settings.Size == "system" {
+				existing.Scope = "system"
+			}
 			if err := existing.Normalize(); err != nil {
 				return nil, err
 			}
@@ -83,6 +85,7 @@ func (s *Service) craftExpand(ctx context.Context, raw json.RawMessage) (any, er
 	total := len(existing.Skeleton)
 	planned := existing.Skeleton[index]
 	label := fmt.Sprintf("展开第 %d/%d 单元：%s", index+1, total, planned.Title)
+	s.supersedeRecoverableJobs(ctx, existing.ID, "expand", "已由新一轮单元展开接管")
 	jobCtx, tracker, jobErr := s.beginJob(ctx, "expand", existing.ID, request, total, label)
 	if jobErr != nil {
 		return nil, jobErr
@@ -131,7 +134,9 @@ func (s *Service) expandNextUnit(ctx context.Context, tracker *jobTracker, exist
 		return existing, err
 	}
 	existing.Units = append(existing.Units, unit)
-	existing.Scope = "system"
+	if existing.Settings.Size == "system" {
+		existing.Scope = "system"
+	}
 	if len(existing.Units) >= len(existing.Skeleton) {
 		existing.Status = "blueprint"
 	}
@@ -156,15 +161,80 @@ func (s *Service) expandNextUnit(ctx context.Context, tracker *jobTracker, exist
 
 func (s *Service) generateUnit(ctx context.Context, tracker *jobTracker, value course.Course, index int, planned course.SkeletonUnit) (course.Unit, error) {
 	prompt := buildUnitExpandPrompt(value, index, planned)
+	cap := unitLessonCap(value, index)
 	conceptIDs := existingConceptIDs(value)
 	raw, err := s.generateJSONWithProgress(ctx, tracker, "blueprint", value, prompt, func(parsed json.RawMessage) error {
-		_, convertErr := constructUnitOutlineWithConcepts(planned, parsed, conceptIDs)
+		// Validate against a copy so a rejected reply never consumes concept ids.
+		validationIDs := make(map[string]string, len(conceptIDs))
+		for key, id := range conceptIDs {
+			validationIDs[key] = id
+		}
+		_, convertErr := constructUnitOutlineWithConcepts(planned, parsed, validationIDs)
 		return convertErr
 	})
 	if err != nil {
 		return course.Unit{}, err
 	}
-	return constructUnitOutlineWithConcepts(planned, raw, conceptIDs)
+	return constructUnitOutlineWithCap(planned, raw, conceptIDs, cap)
+}
+
+// unitLessonCount counts the lessons actually written in one unit.
+func unitLessonCount(unit course.Unit) int {
+	total := 0
+	for _, lecture := range unit.Lectures {
+		total += len(lecture.Lessons)
+	}
+	return total
+}
+
+// unitLessonCap is the most lessons the unit at index may be written with:
+// what the skeleton planned plus a little room for depth, never past the
+// per-unit limit for the course size or what the whole course still holds
+// once the other units have what they already have or plan to have. This
+// mirrors DSH's unitLessonCap and keeps a generous model from turning a
+// 10–20 lesson standard course into an 50+ lesson one.
+func unitLessonCap(value course.Course, index int) int {
+	if index < 0 || index >= len(value.Skeleton) {
+		return 0
+	}
+	limits := skeletonLimitsForSize(value.Settings.Size)
+	planned := value.Skeleton[index].Lessons
+	if planned < 1 {
+		planned = 1
+	}
+	if limits.MaxPerUnit > 0 && planned > limits.MaxPerUnit {
+		planned = limits.MaxPerUnit
+	}
+	others := 0
+	for i, unit := range value.Skeleton {
+		if i == index {
+			continue
+		}
+		if i < len(value.Units) {
+			others += unitLessonCount(value.Units[i])
+			continue
+		}
+		count := unit.Lessons
+		if count < 1 {
+			count = 1
+		}
+		others += count
+	}
+	extra := (planned + 2) / 4 // round(planned * 0.25)
+	if extra < 2 {
+		extra = 2
+	}
+	limit := planned + extra
+	if limits.MaxPerUnit > 0 && limit > limits.MaxPerUnit {
+		limit = limits.MaxPerUnit
+	}
+	if limits.MaxTotal > 0 && limit > limits.MaxTotal-others {
+		limit = limits.MaxTotal - others
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	return limit
 }
 
 // existingConceptIDs reuses concept ids for repeated labels across units so
@@ -200,7 +270,8 @@ func existingConceptIDs(value course.Course) map[string]string {
 
 func buildUnitExpandPrompt(value course.Course, index int, planned course.SkeletonUnit) string {
 	var out strings.Builder
-	out.WriteString("你正在把系统课的一个单元展开成可直接教学的讲次大纲。只写当前单元，不重写其他单元。\n")
+	cap := unitLessonCap(value, index)
+	out.WriteString("你正在把课程的一个单元展开成可直接教学的讲次大纲。只写当前单元，不重写其他单元。\n")
 	out.WriteString("课程：" + value.Title + "；目标：" + value.Goal + "\n")
 	out.WriteString("总单元数：" + fmt.Sprint(len(value.Skeleton)) + "。本次只展开第 " + fmt.Sprint(index+1) + " 个单元：\n")
 	out.WriteString("- 单元标题：" + planned.Title + "\n")
@@ -232,10 +303,13 @@ func buildUnitExpandPrompt(value course.Course, index int, planned course.Skelet
 	out.WriteString("\n")
 	lessons := planned.Lessons
 	if lessons < 1 {
-		lessons = 6
+		lessons = 1
+	}
+	if cap > 0 && lessons > cap {
+		lessons = cap
 	}
 	out.WriteString(`要求：
-- 把本单元拆成 1–4 个 lecture，每个 lecture 下 2–4 个 lesson，总共尽量接近 ` + fmt.Sprint(lessons) + ` 讲（不得少于 3 讲、不得多于 18 讲）。
+- 把本单元拆成 1–8 个 lecture，每个 lecture 下 1–8 个 lesson；总共尽量接近 ` + fmt.Sprint(lessons) + ` 讲，且绝对不能超过 ` + fmt.Sprint(cap) + ` 讲（硬上限）。
 - 每讲只讲一个核心概念，标题具体，不要使用“绪论”“其他”“综合”等空泛标题；先修关系按顺序排列。
 - 每讲给出 summary、1–3 条可观测 objectives、1–3 个 concepts（短名称）、estMinutes（15–25 分钟）和 depth。
 - depth 只能是 intuition、definition、derivation、application、extension 之一。
@@ -249,6 +323,15 @@ func constructUnitOutline(planned course.SkeletonUnit, raw json.RawMessage) (cou
 }
 
 func constructUnitOutlineWithConcepts(planned course.SkeletonUnit, raw json.RawMessage, conceptIDs map[string]string) (course.Unit, error) {
+	return constructUnitOutlineWithCap(planned, raw, conceptIDs, 0)
+}
+
+// constructUnitOutlineWithCap turns one model reply into a unit and, when
+// cap is positive, keeps at most cap usable lessons in lecture order. The
+// prompt already asks for the cap; this is the hard guard for a model that
+// ignores it, and it runs before concept ids are assigned so dropped lessons
+// never consume ids.
+func constructUnitOutlineWithCap(planned course.SkeletonUnit, raw json.RawMessage, conceptIDs map[string]string, cap int) (course.Unit, error) {
 	if conceptIDs == nil {
 		conceptIDs = map[string]string{}
 	}
@@ -261,6 +344,9 @@ func constructUnitOutlineWithConcepts(planned course.SkeletonUnit, raw json.RawM
 	var wire unitOutlineWire
 	if err := json.Unmarshal(raw, &wire); err != nil {
 		return course.Unit{}, err
+	}
+	if cap > 0 {
+		capUnitWire(&wire, cap)
 	}
 	if len(wire.Lectures) == 0 {
 		return course.Unit{}, errors.New("the expanded unit has no lectures")
@@ -303,6 +389,37 @@ func constructUnitOutlineWithConcepts(planned course.SkeletonUnit, raw json.RawM
 		return course.Unit{}, errors.New("the expanded unit has no usable lessons")
 	}
 	return unit, nil
+}
+
+// capUnitWire trims the model's lectures to at most cap titled lessons while
+// preserving lecture order and dropping lectures that end up empty.
+func capUnitWire(wire *unitOutlineWire, cap int) {
+	if wire == nil || cap <= 0 {
+		return
+	}
+	remaining := cap
+	lectures := wire.Lectures[:0]
+	for _, lecture := range wire.Lectures {
+		if remaining <= 0 {
+			break
+		}
+		kept := lecture.Lessons[:0]
+		for _, lesson := range lecture.Lessons {
+			if remaining <= 0 {
+				break
+			}
+			if strings.TrimSpace(lesson.Title) == "" {
+				continue
+			}
+			kept = append(kept, lesson)
+			remaining--
+		}
+		lecture.Lessons = kept
+		if len(lecture.Lessons) > 0 {
+			lectures = append(lectures, lecture)
+		}
+	}
+	wire.Lectures = lectures
 }
 
 func (s *Service) resumeExpandJob(ctx context.Context, job storage.CraftJob) (any, error) {

@@ -20,6 +20,8 @@ func (s *Service) craftBlueprintWithJob(ctx context.Context, raw json.RawMessage
 		return nil, err
 	}
 	request.CourseID = strings.TrimSpace(request.CourseID)
+	async := request.Async
+	request.Async = false
 	if request.CourseID == "" {
 		return nil, errors.New("courseId is required")
 	}
@@ -59,6 +61,28 @@ func (s *Service) craftBlueprintWithJob(ctx context.Context, raw json.RawMessage
 	// failure and lets a resume continue with the exact same interview.
 	if _, err := s.store.UpdateCourse(ctx, existing, s.now()); err != nil {
 		return nil, err
+	}
+	// Queue first when requested. The frontend immediately opens a fresh
+	// job_resume request to run the model call with a valid principal.
+	if async {
+		normalized, err := json.Marshal(request)
+		if err != nil {
+			return nil, err
+		}
+		kind := "blueprint"
+		label := "已排队，正在设计课程蓝图"
+		if existing.Settings.Size == "system" {
+			kind = "skeleton"
+			label = "已排队，正在设计系统课骨架"
+		}
+		job, err := s.store.CreateJob(ctx, storage.CraftJob{
+			CourseID: existing.ID, Kind: kind, Status: "queued", Phase: "queued", Total: 1,
+			Label: label, Request: normalized,
+		}, s.now())
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "pending": true, "job": job}, nil
 	}
 	// A system course follows skeleton -> unit-by-unit expansion. This keeps
 	// each call within the app request window and lets the UI show real progress.
@@ -139,7 +163,7 @@ func (s *Service) resumeBlueprintJob(ctx context.Context, job storage.CraftJob) 
 	if existing.Status == "ready" {
 		return map[string]any{"ok": true, "course": s.courseViewFor(existing), "complete": true}, nil
 	}
-	jobCtx, tracker, err := s.beginJob(ctx, "blueprint", existing.ID, request, 1, "设计课程蓝图")
+	jobCtx, tracker, err := s.resumeJobTracker(ctx, job, job.Total, "设计课程蓝图")
 	if err != nil {
 		return nil, err
 	}

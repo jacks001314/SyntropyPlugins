@@ -246,6 +246,7 @@ type craftBlueprintRequest struct {
 	Size          string                         `json:"size,omitempty"`
 	WeeklyMinutes int                            `json:"weeklyMinutes,omitempty"`
 	Deadline      string                         `json:"deadline,omitempty"`
+	Async         bool                           `json:"async,omitempty"`
 }
 
 func (s *Service) craftBlueprint(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -466,6 +467,8 @@ func (s *Service) generateJSONWithProgress(ctx context.Context, tracker *jobTrac
 	}
 	system := tutorPersona + "\n" + jsonOnly
 	switch stage {
+	case "skeleton":
+		system += "\n你是一名资深课程设计师：只做简洁的课程骨架规划，给出单元标题、简短摘要和讲数，不写讲次正文，不展开长篇解释，直接返回 JSON。"
 	case "blueprint":
 		system += "\n你是一名资深课程设计师：课程有清晰先修关系、每讲一个核心概念、充分练习与真实应用项目。"
 	case "practice", "flashcards", "quiz":
@@ -794,6 +797,7 @@ type lessonGenerateRequest struct {
 	OutlineLessonID string `json:"outlineLessonId,omitempty"`
 	LessonID        string `json:"lessonId,omitempty"`
 	Regenerate      bool   `json:"regenerate,omitempty"`
+	Async           bool   `json:"async,omitempty"`
 	IdempotencyKey  string `json:"idempotencyKey,omitempty"`
 }
 
@@ -802,6 +806,7 @@ func (s *Service) generateLesson(ctx context.Context, raw json.RawMessage) (any,
 	if err := decodeStrict(raw, &request); err != nil {
 		return nil, err
 	}
+	request.Async = false
 	request.CourseID = strings.TrimSpace(request.CourseID)
 	request.OutlineLessonID = strings.TrimSpace(request.OutlineLessonID)
 	request.LessonID = strings.TrimSpace(request.LessonID)
@@ -1071,10 +1076,19 @@ func buildLessonPrompt(value course.Course, unit course.Unit, lecture course.Lec
 		}
 	}
 	out.WriteString("\n要求：\n")
-	out.WriteString("- 写 8 个教学步骤，每步一个核心动作；第1步从真实问题或几何直观引入，中间建立直觉与定义、完整算一道例题，最后总结 2–3 个要点。\n")
-	out.WriteString("- 每步只给 1–2 句自然中文口语 say，以及 1–2 个白板 ops；ops 只用 title、p、math、note、list、table，数学用 $…$，不要 SVG，不要冗长段落。\n")
-	out.WriteString("- 第3、6、8步各放一个 check：第3步 choice（4个选项），第6步 blank 或 number，第8步 work 或 short；每题给 hints、explanation、conceptIds、difficulty。\n")
-	out.WriteString("- 返回结构：{\"steps\":[{\"id\":\"step-1\",\"title\":\"短标题\",\"say\":\"口语讲解\",\"ops\":[{\"type\":\"title\",\"text\":\"…\"}],\"conceptIds\":[\"cpt-001\"]},…]}，steps 恰好 8 项。")
+	out.WriteString("- 写 8 个教学步骤（可按内容在 6–12 步之间调整），每步一个核心动作；第1步从真实问题或几何直观引入，中间建立直觉与定义、完整算一道例题，最后总结 2–3 个要点。\n")
+	out.WriteString("- 每步只给 1–2 句自然中文口语 say，以及 1–3 个白板 ops，数学用 $…$，不要冗长段落。白板操作统一用 ‘t’ 字段（不是 ‘type’），公式 op 写 {\"t\":\"math\",\"tex\":\"…\"}。\n")
+	out.WriteString("- 能画图就更直观：讲到几何、向量、函数、概率分布、矩阵变换时，主动用 op 画图——正是这些图让板书像老师在黑板上示范。\n")
+	out.WriteString("  · {\"t\":\"svg\",\"svg\":\"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 480 300'>...</svg>\",\"caption\":\"图上文字\"}：几何图、坐标系、向量箭头、示意图。必须完整闭合 XML；只用 line/polyline/polygon/circle/rect/ellipse/path/text/tspan/g 和基本 fill/stroke 属性；文字标签不要写 LaTeX，用普通 Unicode（如 ω₀、x²、√2）。\n")
+	out.WriteString("  · {\"t\":\"chart\",\"kind\":\"bar|line|scatter|area|pie\",\"title\":\"…\",\"xLabel\":\"…\",\"yLabel\":\"…\",\"series\":[{\"name\":\"…\",\"points\":[[x,y],…]}]} 或 {\"t\":\"chart\",\"kind\":\"bar\",\"data\":[{\"label\":\"…\",\"value\":1}]}：数据图表，由应用按数据精确绘制。\n")
+	out.WriteString("  · {\"t\":\"plot\",\"fns\":[{\"y\":\"x^2\"}],\"x\":[-3,3],\"y\":[-1,9],\"title\":\"…\",\"xLabel\":\"x\",\"yLabel\":\"y\"}：函数图像，由应用按公式计算逐点绘制；可用 sin/cos/tan/asin/acos/atan/exp/ln/log10/sqrt/abs/min/max/floor/ceil/round/pow/if/piecewise 和常数 pi、e；支持 params 滑块、points、lines、shade、tangents。公式必须用括号写函数调用，如 sin(2*x)。\n")
+	out.WriteString("- 8 个步骤中至少 2–3 步要有 svg/chart/plot 图，尤其是引入、定义、例题步骤；不要只写文字。\n")
+	out.WriteString("- 每张图必须让观众一眼看懂：svg 用 520×320 左右 viewBox，线宽 2–3、字号 15–18、主色 #2f6fde / #d64545 / #2f9e6e，标签用普通 Unicode（不要写 LaTeX）；plot 至少含一个有意义的参数或几何标记；chart 用真实数据。图后配一句 caption。\n")
+	out.WriteString("- 每个图 op 只放该图的领域字段，不要把无关字段塞进去；表格用 {\"t\":\"table\",\"head\":[...],\"rows\":[[...]]}。\n")
+	out.WriteString(boardPromptReference("完整课堂板书"))
+	out.WriteString("- 第3、6、8步各放一个 check：第3步 choice（4个选项），第6步 blank 或 number，第8步 work 或 short；每题给 hints、explanation、conceptIds、difficulty。多选题用 kind=\"multi\"，answer 为选项索引数组。\n")
+	out.WriteString("- 讲解与板书同步：每个 op 给 at 字段，表示它应在 say 第几句被写出（0-based，句号/问号/感叹号/分号断句），同一步内 at 不下降。\n")
+	out.WriteString("- 返回结构：{\"steps\":[{\"id\":\"step-1\",\"title\":\"短标题\",\"say\":\"口语讲解\",\"ops\":[{\"t\":\"title\",\"text\":\"…\",\"at\":0},{\"t\":\"svg\",\"svg\":\"<svg …>…</svg>\",\"caption\":\"…\",\"at\":1}],\"conceptIds\":[\"cpt-001\"]},…]}，steps 建议 8 项（6–12 项可接受）。")
 	return out.String()
 }
 
@@ -1123,6 +1137,10 @@ func decodeModelSteps(raw json.RawMessage) ([]lesson.Step, error) {
 		if len(step.Ops) == 0 {
 			step.Ops = []lesson.Op{{Type: "p", Text: step.Say}}
 		}
+		// A malformed figure must not invalidate the entire lesson. Keep the
+		// rest of the board and leave a caption-preserving placeholder where
+		// the figure would have appeared, matching DSH's MissingFigure.
+		step.Ops = normalizeBoardOps(step.Ops)
 		if item.Check != nil {
 			check := &lesson.Check{
 				ID:      firstNonEmpty(strings.TrimSpace(item.Check.ID), fmt.Sprintf("check-%d", index+1)),
@@ -1143,12 +1161,8 @@ func decodeModelSteps(raw json.RawMessage) ([]lesson.Step, error) {
 					check.Kind = "blank"
 				}
 			}
-			if check.Kind == "choice" && len(check.Options) >= 2 {
-				if textAnswer, ok := check.Answer.(string); ok {
-					if idx := optionIndexForAnswer(textAnswer, check.Options); idx >= 0 {
-						check.Answer = idx
-					}
-				}
+			if check.Kind == "choice" || check.Kind == "multi" {
+				check.Answer = lesson.ResolveOptionAnswer(check.Answer, check.Options, nil, check.Kind == "multi")
 			}
 			if check.Kind == "number" {
 				if textAnswer, ok := check.Answer.(string); ok {
@@ -1173,8 +1187,10 @@ func normalizeCheckKind(kind, fallback string) string {
 		value = strings.ToLower(strings.TrimSpace(fallback))
 	}
 	switch value {
-	case "choice", "single_choice", "single", "multiple_choice", "mcq", "选择题":
+	case "choice", "single_choice", "single", "选择题":
 		return "choice"
+	case "multi", "multiple_select", "multi_choice", "multiple_choice", "mcq", "多选题", "多选":
+		return "multi"
 	case "blank", "fill_blank", "fill-in-blank", "fill", "填空":
 		return "blank"
 	case "number", "numeric", "计算", "数字":
@@ -1287,4 +1303,25 @@ func constructLesson(value course.Course, unit course.Unit, lecture course.Lectu
 		return lesson.Lesson{}, errors.New("the lesson needs a reasoning or short-answer check")
 	}
 	return valueLesson, nil
+}
+
+// boardPromptReference is the shared board contract used by lesson, assist,
+// aside and short prompts. It mirrors DSH's BOARD_SPEC so every generation
+// path can produce the same visual, interactive whiteboard.
+func boardPromptReference(context string) string {
+	return "\n板书规范（" + context + "）：\n" +
+		"- 白板模拟老师在黑板上边讲边写：先填满左栏，再用 {\"t\":\"col\"} 转到右栏，两栏都满后用 {\"t\":\"page\",\"title\":\"…\"} 另起一页；每页约 8–12 个 op，不要无谓堆文字。\n" +
+		"- 白板只写值得停留的标题、关键短语、公式、图和例题；先直觉、再形式化、再完整例子。\n" +
+		"- 所有 op 统一使用 t 字段（不是 type）：title/h/p/note/math/list/table/code/svg/chart/plot/anim/mark/col/page。\n" +
+		"- p 写 1–3 行短句，支持行内 $…$、**粗体**、==高亮==；h/title 是短标题；note 带 tone=key|tip|warn|example；list 用 items，可按需 ordered。\n" +
+		"- math：{\"t\":\"math\",\"tex\":\"…\"} 是一条 KaTeX 公式；可加 text 用纯 Unicode 读法说明（如 θ(t)=θ₀·cos(ωt+φ)）。\n" +
+		"- code：{\"t\":\"code\",\"lang\":\"python\",\"code\":\"…\"}；表格用 head + rows，单元格与标题中同样使用行内 $…$。\n" +
+		"- mark：{\"t\":\"mark\",\"ref\":\"<前面某个 op 的 id>\",\"style\":\"underline|circle|box\"}，在已有内容上做圈画，只能引用前面的 op。\n" +
+		"- svg：完整闭合 XML，必须含 xmlns 和 viewBox（不超过 640×420，常用 520×320），线宽 2–3、字号 14–18；仅用 line/polyline/polygon/circle/rect/ellipse/path/text/tspan/g，颜色只用 #2b2b2b、#2f6fde、#d64545、#2f9e6e、#e08a1e、#7a4fd6；文字用普通 Unicode（ω₀、x²、√2），严禁脚本、外链、image、foreignObject。\n" +
+		"- chart：{\"t\":\"chart\",\"kind\":\"line|bar|scatter|pie|area\",\"title\":\"…\",\"xLabel\":\"…\",\"yLabel\":\"…\",\"series\":[{\"name\":\"…\",\"points\":[[x,y]…]}]} 或 data:[{label,value}]；用于真实测量/计数数据，数字必须准确。\n" +
+		"- plot：{\"t\":\"plot\",\"fns\":[{\"y\":\"x^2\"}],\"x\":[-3,3],\"y\":[-1,9],\"params\":[{\"name\":\"a\",\"value\":1,\"min\":-2,\"max\":2,\"step\":0.1,\"label\":\"…\"}]}；参数最多 4 个且带滑块；支持 points/lines/shade/tangents/equal；可用 sin/cos/tan/asin/acos/atan/exp/ln/log10/sqrt/abs/min/max/floor/ceil/round/pow/if/piecewise 和常数 pi、e；函数调用必须带括号，如 sin(2*x)，变量名只能用 x 或参数名。\n" +
+		"- anim：{\"t\":\"anim\",\"html\":\"<!doctype html>…自包含 HTML/JS 动画…\",\"height\":300,\"caption\":\"…\",\"poster\":\"<svg…>\"}；只在“动起来”是重点时用（轨道、波、排序），不超过 8 KB、无网络资源、自动循环播放；poster 为可选静态 SVG 帧。\n" +
+		"- 每张图后配 caption；图要一眼看懂，不要把公式说明塞进 svg 文字（那里不能渲染 LaTeX）。\n" +
+		"- 几何、向量、矩阵变换、函数、概率必须主动画图；每讲至少 2–3 步含 svg/chart/plot，至少一张图要带可操作参数（plot params）或动态动画。\n" +
+		"- 差错兜底：坏图不要阻塞整讲，系统会把无法渲染的图保留为带 caption 的占位并继续讲解。\n"
 }

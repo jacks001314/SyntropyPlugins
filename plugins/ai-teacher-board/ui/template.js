@@ -31,6 +31,7 @@ export const template = String.raw`<div class="app">
         <button class="btn ghost small" id="top-export" type="button" hidden>导出讲义</button>
       </div>
     </header>
+    <div id="global-job-panel" class="handoff-note job-panel global-job-panel" hidden></div>
 
     <div class="content">
       <section class="view active home-view" id="view-home" aria-label="首页">
@@ -315,7 +316,7 @@ export const template = String.raw`<div class="app">
         <div class="section-heading page-heading"><div><p class="eyebrow accent">学习工具</p><h2>把知识变成可复习的材料</h2><p>速查表、闪卡、测验和笔记，按你正在学的课程生成并保存。</p></div></div>
         <section class="studio-layout">
           <div class="panel studio-source">
-            <div class="studio-source-row"><label class="search-field"><span>资料来源</span><select id="studio-course"><option value="">仅用资料库</option></select></label><label class="search-field"><span>聚焦主题</span><input id="studio-focus" type="text" placeholder="例如：特征值、正交投影（可留空）"></label><button class="btn small primary" type="button" id="studio-refresh">刷新材料</button></div>
+            <div class="studio-source-row"><label class="search-field"><span>资料来源</span><select id="studio-course"><option value="">仅用资料库</option></select></label><label class="search-field"><span>聚焦主题</span><input id="studio-focus" type="text" placeholder="例如：特征值、正交投影（可留空）"></label></div>
             <div class="studio-picked" id="studio-picked">未选择资料时会优先使用当前已确认课程的单元内容或自动选择最近一份资料。</div>
           </div>
           <div class="tool-grid" id="studio-tools">
@@ -429,7 +430,7 @@ export const template = String.raw`<div class="app">
         <div class="settings-grid">
           <section class="panel"><h3>文字大小</h3><p class="muted tiny">调整全站阅读大小，不影响白板板书字号。</p><div class="setting-options" id="setting-text"><button class="chip-button active" type="button" data-text-size="normal">标准</button><button class="chip-button" type="button" data-text-size="large">大号</button><button class="chip-button" type="button" data-text-size="larger">特大</button></div></section>
           <section class="panel"><h3>语音</h3><div class="setting-row"><span>讲解引擎</span><div class="setting-options" id="setting-voice-engine"><button class="chip-button" type="button" data-voice-engine="browser">浏览器语音</button><button class="chip-button" type="button" data-voice-engine="off">关闭</button></div></div><label class="setting-slider"><span>语速 <strong id="setting-voice-rate-value">1.0×</strong></span><input id="setting-voice-rate" type="range" min="0.5" max="2" step="0.05" value="1"></label><button class="btn small" type="button" id="setting-voice-test">🔊 试听一句</button></section>
-          <section class="panel"><h3>白板</h3><div class="setting-row"><span>板书主题</span><div class="setting-options" id="setting-theme"><button class="chip-button active" type="button" data-board-theme="dark">深色粉笔</button><button class="chip-button" type="button" data-board-theme="light">浅色纸张</button></div></div><div class="setting-row"><span>板书字体</span><div class="setting-options" id="setting-board-font"><button class="chip-button active" type="button" data-board-font="hand">手写体</button><button class="chip-button" type="button" data-board-font="standard">标准体</button></div></div><div class="setting-row"><span>白板视图</span><div class="setting-options" id="setting-board-view"><button class="chip-button active" type="button" data-board-view="canvas">连续画布</button><button class="chip-button" type="button" data-board-view="pages">分页</button></div></div></section>
+          <section class="panel"><h3>白板</h3><div class="setting-row"><span>板书主题</span><div class="setting-options" id="setting-theme"><button class="chip-button active" type="button" data-board-theme="auto">跟随系统</button><button class="chip-button" type="button" data-board-theme="light">浅色纸张</button><button class="chip-button" type="button" data-board-theme="dark">深色粉笔</button></div></div><div class="setting-row"><span>板书字体</span><div class="setting-options" id="setting-board-font"><button class="chip-button active" type="button" data-board-font="hand">手写体</button><button class="chip-button" type="button" data-board-font="standard">标准体</button></div></div><div class="setting-row"><span>白板视图</span><div class="setting-options" id="setting-board-view"><button class="chip-button active" type="button" data-board-view="canvas">连续画布</button><button class="chip-button" type="button" data-board-view="pages">分页</button></div></div></section>
           <section class="panel"><h3>课堂</h3><div class="setting-row"><span>打开讲次后自动播放</span><button class="chip-button active" type="button" id="setting-autoplay">开启</button></div><div class="setting-row"><span>默认显示字幕</span><button class="chip-button active" type="button" id="setting-captions">开启</button></div><div class="setting-row"><span>快捷键</span><span class="muted tiny">空格 播放/暂停 · ←/→ 步进 · V 朗读当前步</span></div></section>
           <section class="panel"><h3>数据</h3><div class="setting-row"><span>本地保存</span><strong id="setting-storage">SQLite 插件数据库</strong></div><div class="setting-row"><span>插件版本</span><strong id="setting-version">0.5.0</strong></div></section>
         </div>

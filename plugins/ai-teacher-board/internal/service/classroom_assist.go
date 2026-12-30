@@ -66,8 +66,9 @@ func buildAsidePrompt(input asidePromptInput) string {
 	default:
 		b.WriteString("请围绕当前步骤写 2–4 个补充白板步骤。\n")
 	}
-	b.WriteString("返回结构：{\"steps\":[{\"id\":\"aside-1\",\"title\":\"短标题\",\"say\":\"自然的中文口语讲解，1–3 句\",\"ops\":[{\"type\":\"title\",\"text\":\"…\"},{\"type\":\"p\",\"text\":\"…\"}],\"goal\":0,\"conceptIds\":[]}]}。\n")
-	b.WriteString("每个步骤至少 1 个 ops。可用 title/h/p/note/math/list/table/svg 这些 op 类型；SVG 必须带 xmlns 和 viewBox，且不能含脚本或外链。行内公式用 $…$。步骤数量 2–4，不要给 check，不要返回 markdown 或代码围栏。\n")
+	b.WriteString("返回结构：{\"steps\":[{\"id\":\"aside-1\",\"title\":\"短标题\",\"say\":\"自然的中文口语讲解，1–3 句\",\"ops\":[{\"t\":\"title\",\"text\":\"…\"},{\"t\":\"p\",\"text\":\"…\"}],\"goal\":0,\"conceptIds\":[]}]}。\n")
+	b.WriteString("每个步骤至少 1 个 ops，每个 op 给 at（0-based 句子索引，不下降）。所有 op 用 t 字段（不是 type）。可用 title/h/p/note/math/list/table/code/svg/chart/plot/anim/mark/col/page 这些 op 类型；SVG 必须带 xmlns 和 viewBox，且不能含脚本或外链。画图看看必须给 svg/plot；几何图用 svg，函数曲线用 plot，数据用 chart。行内公式用 $…$。步骤数量 2–4，不要给 check，不要返回 markdown 或代码围栏。\n")
+	b.WriteString(boardPromptReference("课堂旁支板书"))
 	return b.String()
 }
 

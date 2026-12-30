@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"ai_teacher_board/internal/course"
 	storage "ai_teacher_board/internal/storage/sqlite"
 	pluginruntime "github.com/jacks001314/SyntropyPlugins/sdk/plugin-go/runtime"
 )
@@ -164,6 +166,70 @@ func TestSystemCourseBuildsSkeletonThenExpandsOneUnitPerCall(t *testing.T) {
 	}
 }
 
+func TestStandardCourseSkeletonIsSizeAwareAndKeepsAnswers(t *testing.T) {
+	service, _ := newTestService(t)
+	oversized := `{"title":"线性代数标准课","subtitle":"从投影到特征值","emoji":"🧮","summary":"为机器学习打基础。","level":"intermediate","units":[` +
+		`{"title":"单位一","summary":"s","objectives":["o"],"points":["p"],"lessons":10},` +
+		`{"title":"单位二","summary":"s","objectives":["o"],"points":["p"],"lessons":10},` +
+		`{"title":"单位三","summary":"s","objectives":["o"],"points":["p"],"lessons":10},` +
+		`{"title":"单位四","summary":"s","objectives":["o"],"points":["p"],"lessons":10},` +
+		`{"title":"单位五","summary":"s","objectives":["o"],"points":["p"],"lessons":10},` +
+		`{"title":"单位六","summary":"s","objectives":["o"],"points":["p"],"lessons":10},` +
+		`{"title":"单位七","summary":"s","objectives":["o"],"points":["p"],"lessons":10}` +
+		`],"projects":[]}`
+	calls := &[]chatHostCall{}
+	host := &craftTestHost{t: t, calls: calls, replies: []string{testQuestionsJSON, oversized}}
+	host.install(service)
+
+	started := callOK(t, service, "teacher.craft_start", map[string]any{"goal": "帮我学习线性代数的课程", "mode": "course"})
+	courseID := started["course"].(map[string]any)["id"].(string)
+	stored, err := service.store.GetCourse(context.Background(), courseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Intake == nil || len(stored.Intake.Questions) == 0 {
+		t.Fatalf("craft_start did not persist intake questions")
+	}
+	questionID := stored.Intake.Questions[0].ID
+	answerOption := stored.Intake.Questions[0].Options[0].ID
+	answers := map[string]any{questionID: map[string]any{"choice": []string{answerOption}}}
+	result := callOK(t, service, "teacher.craft_skeleton", map[string]any{"courseId": courseID, "size": "standard", "answers": answers, "weeklyMinutes": 180})
+	if result["ok"] != true {
+		t.Fatalf("craft_skeleton = %#v", result)
+	}
+	updated, err := service.store.GetCourse(context.Background(), courseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Status != "skeleton" || updated.Settings.Size != "standard" || updated.Scope == "system" {
+		t.Fatalf("standard skeleton metadata = status %q size %q scope %q", updated.Status, updated.Settings.Size, updated.Scope)
+	}
+	if len(updated.Skeleton) > 6 {
+		t.Fatalf("standard skeleton units = %d, want <= 6", len(updated.Skeleton))
+	}
+	total := 0
+	for _, unit := range updated.Skeleton {
+		if unit.Lessons > 5 {
+			t.Fatalf("standard unit %q has %d lessons, want <= 5", unit.Title, unit.Lessons)
+		}
+		total += unit.Lessons
+	}
+	if total > 20 || total == 0 {
+		t.Fatalf("standard skeleton lessons = %d, want 1..20", total)
+	}
+	if updated.Intake == nil || len(updated.Intake.Answers) == 0 {
+		t.Fatalf("answers were not persisted before skeleton generation")
+	}
+	promptCall := decodeHostParams[struct {
+		Messages []struct {
+			Content string `json:"content"`
+		} `json:"messages"`
+	}](t, (*calls)[1])
+	if !strings.Contains(promptCall.Messages[1].Content, "标准课") || !strings.Contains(promptCall.Messages[1].Content, "10–20") {
+		t.Fatalf("standard skeleton prompt lacks size target: %s", promptCall.Messages[1].Content)
+	}
+}
+
 func TestSystemCourseResumeContinuesFromNextUnfinishedUnit(t *testing.T) {
 	service, _ := newTestService(t)
 	calls := &[]chatHostCall{}
@@ -214,6 +280,57 @@ func TestSystemCourseResumeContinuesFromNextUnfinishedUnit(t *testing.T) {
 	}
 	if len(*calls) != modelCallsBeforeExpand+2 {
 		t.Fatalf("expand model calls = %d, want %d", len(*calls), modelCallsBeforeExpand+2)
+	}
+}
+
+func TestTransportInterruptionKeepsQuestionJobResumable(t *testing.T) {
+	service, _ := newTestService(t)
+	started := make(chan struct{})
+	calls := 0
+	service.hostCaller = func(ctx context.Context, request pluginruntime.HostRequest, _ func(pluginruntime.HostEvent)) (json.RawMessage, error) {
+		calls++
+		if calls == 1 {
+			close(started)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return json.Marshal(map[string]any{"text": testQuestionsJSON, "streamed": true})
+	}
+	requestCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan map[string]any, 1)
+	go func() {
+		raw, err := service.Handle(requestCtx, "teacher.craft_start", json.RawMessage(`{"goal":"线性代数","mode":"course","idempotencyKey":"transport-drop"}`))
+		if err != nil {
+			done <- map[string]any{"hardError": err.Error()}
+			return
+		}
+		encoded, _ := json.Marshal(raw)
+		var result map[string]any
+		_ = json.Unmarshal(encoded, &result)
+		done <- result
+	}()
+	<-started
+	cancel()
+	result := <-done
+	if result["hardError"] != nil || result["ok"] != false {
+		t.Fatalf("interrupted craft_start = %#v", result)
+	}
+	failedJob, _ := result["job"].(map[string]any)
+	if failedJob["status"] != "interrupted" {
+		t.Fatalf("transport interruption status = %#v, want interrupted", failedJob)
+	}
+	jobID := failedJob["id"].(string)
+	courseID := result["course"].(map[string]any)["id"].(string)
+
+	resumed := callOK(t, service, "teacher.job_resume", map[string]any{"jobId": jobID})
+	if resumed["ok"] != true || len(resumed["questions"].([]any)) != 3 {
+		t.Fatalf("resumed interrupted questions = %#v", resumed)
+	}
+	if resumedCourse := resumed["course"].(map[string]any); resumedCourse["id"] != courseID {
+		t.Fatalf("resume changed the course: %#v", resumedCourse)
+	}
+	if calls != 2 {
+		t.Fatalf("resume model calls = %d, want 2", calls)
 	}
 }
 
@@ -348,6 +465,41 @@ func TestStaleRunningJobBecomesInterruptedAfterRestart(t *testing.T) {
 	}
 }
 
+func TestStaleQueuedJobBecomesInterruptedAfterRestart(t *testing.T) {
+	service, path := newTestService(t)
+	now := time.Date(2026, 12, 30, 8, 0, 0, 0, time.UTC)
+	job, err := service.store.CreateJob(context.Background(), storage.CraftJob{
+		Kind: "paper", Status: "queued", Phase: "queued", Total: 6, Label: "已排队，正在命制模拟卷",
+		Request: json.RawMessage(`{"examId":"exam-1","count":6,"minutes":45}`),
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopenedStore, err := storage.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopenedStore.Close()
+	reopened := New(reopenedStore)
+	listed := callValue[struct {
+		Jobs []storage.CraftJob `json:"jobs"`
+	}](t, reopened, "teacher.job_list", map[string]any{"limit": 10})
+	if len(listed.Jobs) != 1 || listed.Jobs[0].ID != job.ID {
+		t.Fatalf("listed jobs = %#v", listed.Jobs)
+	}
+	got := listed.Jobs[0]
+	if got.Status != "interrupted" || got.Phase != "interrupted" || got.Error == "" {
+		t.Fatalf("queued job was not reconciled after restart: %#v", got)
+	}
+	persisted, err := reopenedStore.GetJob(context.Background(), job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persisted.Status != "interrupted" {
+		t.Fatalf("interrupted status not persisted: %#v", persisted)
+	}
+}
+
 func TestJobResumeFindsLatestInterruptedJobByCourse(t *testing.T) {
 	service, _ := newTestService(t)
 	calls := &[]chatHostCall{}
@@ -388,3 +540,90 @@ func TestJobResumeFindsLatestInterruptedJobByCourse(t *testing.T) {
 		t.Fatalf("course-scoped resume model calls = %d, want 2", len(*calls))
 	}
 }
+
+func TestStandardCourseUnitExpandRespectsLessonCap(t *testing.T) {
+	service, _ := newTestService(t)
+	calls := &[]chatHostCall{}
+	// Two-unit standard skeleton: unit 1 plans 4 lessons, unit 2 plans 4 lessons.
+	skeletonJSON := `{"title":"线性代数标准课","subtitle":"s","summary":"s","level":"intermediate","units":[{"title":"向量空间","summary":"s","lessons":4},{"title":"特征值","summary":"s","lessons":4}],"projects":[]}`
+	host := &craftTestHost{t: t, calls: calls, replies: []string{skeletonJSON, oversizedUnitJSON, smallUnitJSON}}
+	host.install(service)
+
+	created := callValue[struct {
+		Course courseView `json:"course"`
+	}](t, service, "teacher.craft_start", map[string]any{"goal": "线性代数", "mode": "course", "skipQuestions": true})
+	courseID := created.Course.ID
+	sk := callOK(t, service, "teacher.craft_skeleton", map[string]any{"courseId": courseID, "size": "standard"})
+	if sk["ok"] != true {
+		t.Fatalf("craft_skeleton = %#v", sk)
+	}
+	first := callOK(t, service, "teacher.craft_expand", map[string]any{"courseId": courseID})
+	if first["ok"] != true {
+		t.Fatalf("craft_expand = %#v", first)
+	}
+	// Cap for unit 1: planned 4 + room for depth, capped at the standard
+	// per-unit limit of 5 lessons.
+	promptCall := decodeHostParams[struct {
+		Messages []struct {
+			Content string `json:"content"`
+		} `json:"messages"`
+	}](t, (*calls)[1])
+	if !strings.Contains(promptCall.Messages[1].Content, "绝对不能超过 5 讲") {
+		t.Fatalf("expand prompt lacks hard lesson cap: %s", promptCall.Messages[1].Content)
+	}
+	stored, err := service.store.GetCourse(context.Background(), courseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stored.Units) != 1 || countUnitLessonsTest(stored.Units[0]) != 5 {
+		t.Fatalf("oversized reply not capped to 5 lessons: %d", countUnitLessonsTest(stored.Units[0]))
+	}
+	if got := stored.Units[0].Lectures[0].Lessons[0].Concepts[0].ID; got != "cpt-001" {
+		t.Fatalf("first kept lesson should start concept ids at cpt-001, got %q", got)
+	}
+	lastKeptID := stored.Units[0].Lectures[1].Lessons[1].Concepts[0].ID
+	if lastKeptID != "cpt-005" {
+		t.Fatalf("last kept lesson concept id = %q, want cpt-005", lastKeptID)
+	}
+	// The dropped lessons must not have consumed concept ids.
+	second := callOK(t, service, "teacher.craft_expand", map[string]any{"courseId": courseID})
+	if second["complete"] != true {
+		t.Fatalf("second expand = %#v", second)
+	}
+	final, err := service.store.GetCourse(context.Background(), courseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := final.Units[1].Lectures[0].Lessons[0].Concepts[0].ID; got != "cpt-006" {
+		t.Fatalf("concept ids leaked from dropped lessons: next unit starts at %q, want cpt-006", got)
+	}
+}
+
+// countUnitLessonsTest counts the lessons actually present in one unit.
+func countUnitLessonsTest(u course.Unit) int {
+	total := 0
+	for _, lecture := range u.Lectures {
+		total += len(lecture.Lessons)
+	}
+	return total
+}
+
+var oversizedUnitJSON = func() string {
+	lectures := make([]map[string]any, 0, 3)
+	concept := 1
+	for l := 0; l < 3; l++ {
+		lessons := make([]map[string]any, 0, 3)
+		for i := 0; i < 3; i++ {
+			lessons = append(lessons, map[string]any{
+				"title": "讲", "summary": "s", "objectives": []string{"o"},
+				"concepts": []string{fmt.Sprintf("概念%d", concept)}, "estMinutes": 18, "depth": "intuition",
+			})
+			concept++
+		}
+		lectures = append(lectures, map[string]any{"title": "讲座", "summary": "s", "lessons": lessons})
+	}
+	data, _ := json.Marshal(map[string]any{"lectures": lectures})
+	return string(data)
+}()
+
+var smallUnitJSON = `{"lectures":[{"title":"特征值","summary":"s","lessons":[{"title":"特征值定义","summary":"s","objectives":["o"],"concepts":["特征值"],"estMinutes":20,"depth":"definition"},{"title":"对角化","summary":"s","objectives":["o"],"concepts":["对角化"],"estMinutes":20,"depth":"derivation"}]}]}`

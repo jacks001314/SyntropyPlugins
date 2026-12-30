@@ -51,7 +51,7 @@ func (s *Service) readLearnerSettings(ctx context.Context) learnerSettings {
 }
 
 func defaultSettings() learnerSettings {
-	return learnerSettings{WeeklyMinutes: 300, StudyDays: []int{1, 2, 3, 4, 5, 6, 0}, BoardTheme: "dark", BoardFont: "hand", BoardView: "canvas", TextSize: "standard", VoiceRate: 1, VoiceEngine: "browser", AutoPlay: true, Captions: true, CheckedItems: map[string]bool{}, ExamNotes: map[string]string{}}
+	return learnerSettings{WeeklyMinutes: 300, StudyDays: []int{1, 2, 3, 4, 5, 6, 0}, BoardTheme: "auto", BoardFont: "hand", BoardView: "canvas", TextSize: "standard", VoiceRate: 1, VoiceEngine: "browser", AutoPlay: true, Captions: true, CheckedItems: map[string]bool{}, ExamNotes: map[string]string{}}
 }
 
 func (s *Service) getSettings(ctx context.Context) (any, error) {
@@ -93,8 +93,8 @@ func (s *Service) updateSettings(ctx context.Context, raw json.RawMessage) (any,
 	if value.WeeklyMinutes > 10080 {
 		value.WeeklyMinutes = 10080
 	}
-	if value.BoardTheme != "light" && value.BoardTheme != "dark" {
-		value.BoardTheme = "dark"
+	if value.BoardTheme != "auto" && value.BoardTheme != "light" && value.BoardTheme != "dark" {
+		value.BoardTheme = "auto"
 	}
 	if value.BoardFont != "standard" && value.BoardFont != "hand" {
 		value.BoardFont = "hand"

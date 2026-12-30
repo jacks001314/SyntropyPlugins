@@ -53,7 +53,7 @@ func (s *Service) generateSkeleton(ctx context.Context, tracker *jobTracker, exi
 	prompt := buildSkeletonPrompt(existing)
 	var raw json.RawMessage
 	var err error
-	raw, err = s.generateJSONWithProgress(ctx, tracker, "blueprint", existing, prompt, func(parsed json.RawMessage) error {
+	raw, err = s.generateJSONWithProgress(ctx, tracker, "skeleton", existing, prompt, func(parsed json.RawMessage) error {
 		_, convertErr := constructSkeleton(existing, parsed)
 		return convertErr
 	})
@@ -67,9 +67,42 @@ func (s *Service) generateSkeleton(ctx context.Context, tracker *jobTracker, exi
 	return s.store.UpdateCourse(ctx, skeleton, s.now())
 }
 
+type skeletonPlanLimits struct {
+	Label          string
+	MaxUnits       int
+	MaxPerUnit     int
+	MaxTotal       int
+	RecommendedMin int
+	RecommendedMax int
+	TargetMin      int
+	TargetMax      int
+	Projects       string
+}
+
+// skeletonLimitsForSize keeps every planning call small enough for the host
+// request window. Detailed lesson outlines are written later, one unit per
+// craft_expand request, so a large course never depends on one model turn.
+func skeletonLimitsForSize(size string) skeletonPlanLimits {
+	switch strings.ToLower(strings.TrimSpace(size)) {
+	case "short":
+		return skeletonPlanLimits{Label: "精简课", MaxUnits: 3, MaxPerUnit: 4, MaxTotal: 8, RecommendedMin: 1, RecommendedMax: 3, TargetMin: 3, TargetMax: 8, Projects: "1 个"}
+	case "full":
+		return skeletonPlanLimits{Label: "完整课", MaxUnits: 10, MaxPerUnit: 6, MaxTotal: 45, RecommendedMin: 5, RecommendedMax: 10, TargetMin: 25, TargetMax: 45, Projects: "1–3 个"}
+	case "system":
+		return skeletonPlanLimits{Label: "系统课", MaxUnits: 24, MaxPerUnit: 18, MaxTotal: 160, RecommendedMin: 6, RecommendedMax: 12, TargetMin: 60, TargetMax: 120, Projects: "1–3 个"}
+	default: // auto and standard use the DSH standard 10–20 lesson course shape
+		return skeletonPlanLimits{Label: "标准课", MaxUnits: 6, MaxPerUnit: 5, MaxTotal: 20, RecommendedMin: 3, RecommendedMax: 6, TargetMin: 10, TargetMax: 20, Projects: "1–2 个"}
+	}
+}
+
 func buildSkeletonPrompt(value course.Course) string {
+	if strings.TrimSpace(value.Settings.Size) == "" {
+		value.Settings.Size = "standard"
+	}
+	limits := skeletonLimitsForSize(value.Settings.Size)
 	var out strings.Builder
-	out.WriteString("请为学习者设计一门系统课的完整骨架。现在只规划单元与每单元的关键知识点、讲数，不写每一讲正文。\n")
+	out.WriteString("请为学习者设计一门课程的完整骨架。现在只规划单元与每单元的关键知识点、讲数，不写每一讲正文。\n")
+	out.WriteString("课程规模：" + limits.Label + "。\n")
 	out.WriteString("学习目标：" + value.Goal + "\n")
 	if value.Intake != nil {
 		for _, question := range value.Intake.Questions {
@@ -98,13 +131,14 @@ func buildSkeletonPrompt(value course.Course) string {
 		}
 	}
 	out.WriteString(`要求：
-- 按完整学科体系规划约 6–12 个单元，单元顺序严格遵守先修关系，覆盖该目标应学的全部核心内容，不堆砌重复单元。
-- 每个单元给出 title、summary、1–4 条可观测 objectives、4–12 个关键知识点 points，以及建议讲数 lessons（建议每单元 4–12 讲，全课不超过 120 讲）。
-- 每讲约 15–25 分钟只讲一个核心概念；先直觉再定义、推导与应用。
-- 写 1–3 个真实应用项目，projects 中说明 title、kind、brief、skills、unitIndex（0-based）、milestones、rubric（合计 100 分）。
+- 只做简洁的单元级规划，不写任何讲次正文，不展开长篇论证。
+- 规划 ` + fmt.Sprint(limits.RecommendedMin) + `–` + fmt.Sprint(limits.RecommendedMax) + ` 个单元（最多 ` + fmt.Sprint(limits.MaxUnits) + ` 个），顺序严格遵守先修关系，覆盖目标核心内容。
+- 本课程总讲数约 ` + fmt.Sprint(limits.TargetMin) + `–` + fmt.Sprint(limits.TargetMax) + ` 讲。
+- 每个单元只返回 title、summary（不超过 80 字）、lessons（1–` + fmt.Sprint(limits.MaxPerUnit) + ` 的整数）。不要返回 objectives、points 或逐讲标题。
+- 只写 ` + limits.Projects + `精简项目：title、kind、brief（不超过 100 字）、skills、unitIndex（0-based）。里程碑和评分细则由插件补全，不要展开。
 - level 只能是 beginner、intermediate、advanced 之一；kind 只能是 code、writing、analysis、design、practice、other 之一。
 返回结构：
-{"title":"…","subtitle":"…","emoji":"🧮","summary":"…","level":"intermediate","units":[{"title":"…","summary":"…","objectives":["…"],"points":["…"],"lessons":6}],"projects":[{"title":"…","kind":"practice","brief":"…","skills":["…"],"unitIndex":0,"milestones":[{"title":"…","detail":"…"}],"rubric":[{"criterion":"…","points":40,"detail":"…"}]}]}`)
+{"title":"…","subtitle":"…","emoji":"🧮","summary":"…","level":"intermediate","units":[{"title":"…","summary":"…","lessons":3}],"projects":[{"title":"…","kind":"practice","brief":"…","skills":["…"],"unitIndex":0}]}`)
 	return out.String()
 }
 
@@ -116,26 +150,35 @@ func constructSkeleton(existing course.Course, raw json.RawMessage) (course.Cour
 	if len(wire.Units) == 0 {
 		return course.Course{}, errors.New("the skeleton has no units")
 	}
-	if len(wire.Units) > 24 {
-		wire.Units = wire.Units[:24]
+	size := strings.ToLower(strings.TrimSpace(existing.Settings.Size))
+	if size == "" {
+		size = "standard"
+	}
+	limits := skeletonLimitsForSize(size)
+	if len(wire.Units) > limits.MaxUnits {
+		wire.Units = wire.Units[:limits.MaxUnits]
+	}
+	scope := ""
+	if size == "system" {
+		scope = "system"
 	}
 	value := course.Course{
 		ID: existing.ID, Title: firstNonEmpty(wire.Title, existing.Title), Subtitle: wire.Subtitle, Emoji: firstNonEmpty(wire.Emoji, "📘"),
-		Summary: wire.Summary, Level: wire.Level, Goal: existing.Goal, Language: "zh-CN", Status: "skeleton", Scope: "system",
+		Summary: wire.Summary, Level: wire.Level, Goal: existing.Goal, Language: "zh-CN", Status: "skeleton", Scope: scope,
 		Settings: existing.Settings, Intake: existing.Intake, Materials: existing.Materials, CreatedAt: existing.CreatedAt,
 	}
-	value.Settings.Size = "system"
+	value.Settings.Size = size
 	totalLessons := 0
 	for _, unit := range wire.Units {
 		count := unit.Lessons
 		if count < 1 {
 			count = 1
 		}
-		if count > 18 {
-			count = 18
+		if count > limits.MaxPerUnit {
+			count = limits.MaxPerUnit
 		}
-		if totalLessons+count > 160 {
-			count = 160 - totalLessons
+		if totalLessons+count > limits.MaxTotal {
+			count = limits.MaxTotal - totalLessons
 		}
 		if count <= 0 {
 			break
@@ -178,6 +221,12 @@ func constructSkeleton(existing course.Course, raw json.RawMessage) (course.Cour
 				continue
 			}
 			out.Rubric = append(out.Rubric, course.RubricCriterion{Criterion: criterion.Criterion, Points: firstPositive(criterion.Points, criterion.Weight), Detail: firstNonEmpty(criterion.Detail, criterion.Descriptor, criterion.Description)})
+		}
+		if len(out.Milestones) == 0 {
+			out.Milestones = []course.Milestone{{Title: "明确问题与输入", Detail: "写下目标、已知条件与预期结果。"}, {Title: "完成核心任务", Detail: "用课程方法分步求解并记录关键选择。"}, {Title: "检查与反思", Detail: "核对结果、解释理由并总结易错点。"}}
+		}
+		if len(out.Rubric) == 0 {
+			out.Rubric = []course.RubricCriterion{{Criterion: "核心概念运用", Points: 40, Detail: "方法正确、步骤完整。"}, {Criterion: "结果与检验", Points: 35, Detail: "结果可验证，能解释关键步骤。"}, {Criterion: "表达与反思", Points: 25, Detail: "结构清晰，能指出局限与改进。"}}
 		}
 		value.Projects = append(value.Projects, out)
 	}

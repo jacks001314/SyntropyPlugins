@@ -265,6 +265,10 @@ app:
       description: Read one library material with its full text.
     - method: teacher.material_delete
       description: Remove a library material.
+    - method: teacher.material_search
+      description: Full-text search across saved library material content.
+    - method: teacher.course_import
+      description: Import a DSH aha-tutor coursepack JSON as a ready course.
     - method: teacher.material_digest
       description: Generate and save a structured digest for a library material.
     - method: teacher.studio_generate

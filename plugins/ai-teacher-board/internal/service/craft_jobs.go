@@ -182,10 +182,6 @@ func (s *Service) finishJobResponse(ctx context.Context, tracker *jobTracker, re
 }
 
 func (s *Service) resumeQuestionsJob(ctx context.Context, job storage.CraftJob) (any, error) {
-	var request craftJobStartRequest
-	if len(job.Request) > 0 {
-		_ = json.Unmarshal(job.Request, &request)
-	}
 	if job.CourseID == "" {
 		return nil, errors.New("job is missing its course id")
 	}
@@ -203,16 +199,42 @@ func (s *Service) resumeQuestionsJob(ctx context.Context, job storage.CraftJob) 
 		_, _ = s.store.UpdateJob(ctx, job, now)
 		return map[string]any{"ok": true, "course": s.courseViewFor(existing), "questions": existing.Intake.Questions, "job": job}, nil
 	}
-	request.Goal = existing.Goal
-	return s.craftStartWithJob(ctx, mustRaw(request))
+	jobCtx, tracker, err := s.resumeJobTracker(ctx, job, 2, "设计针对学习目标的访谈题")
+	if err != nil {
+		return nil, err
+	}
+	if s.hostCaller != nil {
+		jobCtx = pluginruntime.WithHostCaller(jobCtx, s.hostCaller)
+	}
+	tracker.setPhase("questions", 0, 2, "正在设计针对学习目标的访谈题")
+	questions, genErr := s.generateIntakeQuestions(jobCtx, existing)
+	if genErr != nil {
+		return s.finishJobResponse(jobCtx, tracker, map[string]any{"course": s.courseViewFor(existing)}, genErr)
+	}
+	answers := map[string]course.IntakeAnswer{}
+	if existing.Intake != nil && existing.Intake.Answers != nil {
+		answers = existing.Intake.Answers
+	}
+	existing.Intake = &course.Intake{Questions: questions, Answers: answers, At: s.now()}
+	if err := existing.Normalize(); err != nil {
+		return s.finishJobResponse(jobCtx, tracker, map[string]any{"course": s.courseViewFor(existing)}, err)
+	}
+	existing.UpdatedAt = s.now()
+	updated, updateErr := s.store.UpdateCourse(jobCtx, existing, s.now())
+	if updateErr != nil {
+		return s.finishJobResponse(jobCtx, tracker, map[string]any{"course": s.courseViewFor(existing)}, updateErr)
+	}
+	tracker.setPhase("questions", 2, 2, "访谈题已准备好")
+	return s.finishJobResponse(jobCtx, tracker, map[string]any{"ok": true, "course": s.courseViewFor(updated), "questions": updated.Intake.Questions}, nil)
 }
 
 type craftSkeletonRequest struct {
-	CourseID      string `json:"courseId"`
-	Timeline      string `json:"timeline,omitempty"`
-	Size          string `json:"size,omitempty"`
-	WeeklyMinutes int    `json:"weeklyMinutes,omitempty"`
-	Deadline      string `json:"deadline,omitempty"`
+	CourseID      string                         `json:"courseId"`
+	Answers       map[string]course.IntakeAnswer `json:"answers,omitempty"`
+	Timeline      string                         `json:"timeline,omitempty"`
+	Size          string                         `json:"size,omitempty"`
+	WeeklyMinutes int                            `json:"weeklyMinutes,omitempty"`
+	Deadline      string                         `json:"deadline,omitempty"`
 }
 
 // craftSkeleton builds only the durable unit skeleton for a systematic course.
@@ -242,8 +264,25 @@ func (s *Service) craftSkeleton(ctx context.Context, raw json.RawMessage) (any, 
 	if existing.Status != "intake" && existing.Status != "blueprint" && existing.Status != "draft" {
 		return nil, errors.New("course has already been confirmed")
 	}
-	if existing.Settings.Size != "system" {
-		existing.Settings.Size = "system"
+	if requested := strings.ToLower(strings.TrimSpace(request.Size)); requested != "" {
+		existing.Settings.Size = requested
+	}
+	if strings.TrimSpace(existing.Settings.Size) == "" {
+		existing.Settings.Size = "standard"
+	}
+	// Save the interview answers before the model call. A failed or canceled
+	// skeleton can then be retried with the exact same learner context.
+	if len(request.Answers) > 0 {
+		if existing.Intake == nil {
+			existing.Intake = &course.Intake{}
+		}
+		if existing.Intake.Answers == nil {
+			existing.Intake.Answers = map[string]course.IntakeAnswer{}
+		}
+		for key, answer := range request.Answers {
+			existing.Intake.Answers[key] = answer
+		}
+		existing.Intake.At = s.now()
 	}
 	if request.Timeline != "" {
 		existing.Settings.Timeline = request.Timeline
@@ -260,7 +299,12 @@ func (s *Service) craftSkeleton(ctx context.Context, raw json.RawMessage) (any, 
 	if _, err := s.store.UpdateCourse(ctx, existing, s.now()); err != nil {
 		return nil, err
 	}
-	jobCtx, tracker, err := s.beginJob(ctx, "skeleton", existing.ID, request, 1, "设计系统课骨架")
+	label := "设计课程骨架"
+	if existing.Settings.Size == "system" {
+		label = "设计系统课骨架"
+	}
+	s.supersedeRecoverableJobs(ctx, existing.ID, "skeleton", "已由新一轮课程骨架生成接管")
+	jobCtx, tracker, err := s.beginJob(ctx, "skeleton", existing.ID, request, 1, label)
 	if err != nil {
 		return nil, err
 	}

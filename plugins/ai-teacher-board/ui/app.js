@@ -1,4 +1,8 @@
 import { template } from './template.js'
+import { chartSvg } from './vendor/dsh/charts.js'
+import { plotSvg, preparePlot } from './vendor/dsh/plot.js'
+import { normalizePlot, defaultValues, plotCurveLabels } from './vendor/dsh/plot-core.js'
+import { sanitizeSvg, animationDocument, reportedAnimationError, reportedAnimationHeight, ANIMATION_MAX_HEIGHT } from './vendor/dsh/sanitize.js'
 
 const root = document.getElementById('app-root')
 const abort = new AbortController()
@@ -31,6 +35,7 @@ const $all = (selector) => root.querySelectorAll(selector)
     pending: [],
     course: null,
     courseTab: 'outline',
+    courseFilter: 'all',
     intake: null,
     courseProposal: null,
     job: null,
@@ -66,7 +71,7 @@ const $all = (selector) => root.querySelectorAll(selector)
     chatDraft: '',
     sideChatDraft: '',
     refreshToken: 0,
-    boardTheme: 'dark',
+    boardTheme: 'auto',
     captionsVisible: true,
     muted: false,
     assistMode: 'explain',
@@ -106,6 +111,11 @@ const $all = (selector) => root.querySelectorAll(selector)
     planMeta: null,
     planMonth: '',
     planSelected: '',
+    boardPage: 0,
+    lastBoardActivePage: -1,
+    compactBoardPage: 0,
+    lastCompactBoardActivePage: -1,
+    materialSearchResults: null,
   }
   let playbackTimer = null
   let playbackFinishTimer = null
@@ -113,7 +123,8 @@ const $all = (selector) => root.querySelectorAll(selector)
   try {
     state.navFolded = localStorage.getItem('teacher.navFolded') === '1'
     state.homeDraft = localStorage.getItem('teacher.homeDraft') || ''
-    state.boardTheme = localStorage.getItem('teacher.boardTheme') === 'light' ? 'light' : 'dark'
+    const storedBoardTheme = localStorage.getItem('teacher.boardTheme')
+    state.boardTheme = ['auto', 'light', 'dark'].includes(storedBoardTheme) ? storedBoardTheme : 'auto'
     state.textSize = localStorage.getItem('teacher.textSize') || 'normal'
     state.voiceAuto = localStorage.getItem('teacher.voiceAuto') !== 'off'
     state.boardFont = localStorage.getItem('teacher.boardFont') === 'standard' ? 'standard' : 'hand'
@@ -151,6 +162,13 @@ const $all = (selector) => root.querySelectorAll(selector)
     if (className) element.className = className
     if (text !== undefined) element.textContent = String(text)
     return element
+  }
+
+  function localDay(date = new Date()) {
+    const y = date.getFullYear()
+    const m = String(date.getMonth() + 1).padStart(2, '0')
+    const d = String(date.getDate()).padStart(2, '0')
+    return `${y}-${m}-${d}`
   }
 
   function clear(element) {
@@ -301,7 +319,7 @@ const $all = (selector) => root.querySelectorAll(selector)
     $all('[data-view]').forEach((button) => button.classList.toggle('active', button.dataset.view === view))
     document.body?.setAttribute('data-teacher-view', view)
     if (view === 'courses') renderCourses()
-    if (view === 'home' || view === 'course') renderJobPanel()
+    renderJobPanel()
     if (view === 'practice') renderPractice()
     if (view === 'plan') renderPlan()
     if (view === 'library') renderLibrary()
@@ -367,6 +385,7 @@ const $all = (selector) => root.querySelectorAll(selector)
       call('teacher.studio_list'),
       call('teacher.short_list'),
       call('teacher.paper_list', {}),
+      call('teacher.job_list', { limit: 20 }),
     ])
     if (signal.aborted || token !== state.refreshToken) return
     const failures = []
@@ -401,6 +420,7 @@ const $all = (selector) => root.querySelectorAll(selector)
       if (index === 8) state.studioItems = result.value.items || []
       if (index === 9) state.shortsItems = result.value.items || []
       if (index === 10) state.papers = result.value.papers || []
+      if (index === 11) state.jobs = result.value.jobs || []
     })
     if (state.settingsRemote) {
       const remote = state.settingsRemote
@@ -417,8 +437,51 @@ const $all = (selector) => root.querySelectorAll(selector)
       const updatedCourse = state.courses.find((course) => course.id === state.course.id)
       if (updatedCourse) state.course = updatedCourse
     }
+    restoreUnfinishedJob()
     renderAll()
     if (failures.length) showToast(failures[0].message)
+  }
+
+  function jobIsStaleForCourse(job) {
+    const course = (state.courses || []).find((item) => item.id === job.courseId)
+    if (!course) return false
+    if (job.kind === 'blueprint' && course.status !== 'intake') return true
+    if (job.kind === 'skeleton' && (course.skeleton?.length || 0) > 0) return true
+    if (job.kind === 'questions' && (course.intake?.questions?.length || 0) > 0) return true
+    if (job.kind === 'expand' && course.skeleton?.length && (course.units?.length || 0) >= course.skeleton.length) return true
+    return false
+  }
+
+  function restoreUnfinishedJob() {
+    if (state.job && state.job.status === 'running') return
+    const unfinished = (state.jobs || []).find((job) => ['queued', 'interrupted', 'failed', 'canceled'].includes(job.status) && !jobIsStaleForCourse(job))
+    if (!unfinished) return
+    state.job = { ...unfinished }
+  }
+
+  function isTransientJobError(error) {
+    const message = String(error?.message || error || '').toLowerCase()
+    return /(超时|timed out|timeout|连接.*中断|连接.*断|已中断|context canceled|host request canceled|already running|正在运行)/.test(message)
+  }
+
+  function retryWait(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms))
+  }
+
+  async function retryTransientJob(work, { attempts = 2, signal: abortSignal, onRetry } = {}) {
+    let lastError = null
+    for (let attempt = 0; attempt <= attempts; attempt += 1) {
+      if (abortSignal?.aborted) throw new DOMException('已停止生成', 'AbortError')
+      try {
+        return await work(attempt)
+      } catch (error) {
+        lastError = error
+        if (abortSignal?.aborted || error?.name === 'AbortError' || attempt >= attempts || !isTransientJobError(error)) throw error
+        onRetry?.(attempt + 1, error)
+        await retryWait(attempt === 0 ? 900 : 1600)
+      }
+    }
+    throw lastError
   }
 
   function renderAll() {
@@ -441,6 +504,7 @@ const $all = (selector) => root.querySelectorAll(selector)
     if (state.view === 'studio') renderStudio()
     if (state.view === 'shorts') renderShorts()
     if (state.view === 'settings') renderSettings()
+    renderJobPanel()
     applyDisplayPrefs()
     updateTopbar()
   }
@@ -459,11 +523,11 @@ const $all = (selector) => root.querySelectorAll(selector)
   function renderStatus() {
     const stats = aggregateStats()
     if ($('#sidebar-lessons')) $('#sidebar-lessons').textContent = `${state.courses.length || 0} 门课程`
-    $('#stat-due').textContent = String(stats.openMistakes || 0)
-    $('#stat-pending').textContent = String(stats.pendingReviews || 0)
-    $('#due-card-count').textContent = String(state.cards.length)
-    $('#due-mistake-count').textContent = String(stats.openMistakes || 0)
-    $('#pending-review-count').textContent = String(stats.pendingReviews || 0)
+    if ($('#stat-due')) $('#stat-due').textContent = String(stats.openMistakes || 0)
+    if ($('#stat-pending')) $('#stat-pending').textContent = String(stats.pendingReviews || 0)
+    if ($('#due-card-count')) $('#due-card-count').textContent = String(state.cards.length)
+    if ($('#due-mistake-count')) $('#due-mistake-count').textContent = String(stats.openMistakes || 0)
+    if ($('#pending-review-count')) $('#pending-review-count').textContent = String(stats.pendingReviews || 0)
   }
 
   function courseEmoji(course) {
@@ -482,41 +546,62 @@ const $all = (selector) => root.querySelectorAll(selector)
     renderToday()
     renderSamples()
     renderPending()
+    const row = $('#attachment-row')
+    if (row) {
+      clear(row)
+      row.hidden = !state.attachments.length
+      ;(state.attachments || []).forEach((file) => row.appendChild(node('span', 'aha-tag', `${file.name || '资料'} · ${Math.ceil((file.size || 0) / 1024)} KB`)))
+    }
+  }
+
+  function courseProgressPercent(course) {
+    if (!course) return 0
+    if (Number.isFinite(Number(course.progressPercent))) return Math.max(0, Math.min(100, Number(course.progressPercent)))
+    const total = Number(course.totalLessons) || 0
+    return total ? Math.round((Number(course.completedLessons) || 0) * 100 / total) : 0
   }
 
   function renderContinue() {
     const grid = $('#continue-grid')
     clear(grid)
-    const readyCourses = state.courses.filter((course) => course.status === 'ready' || course.status === 'archived')
-    const items = state.dashboard?.continueLearning?.length ? state.dashboard.continueLearning : readyCourses.slice(0, 3)
+    const active = state.courses.filter((course) => !course.archived && (course.status !== 'ready' || courseProgressPercent(course) < 100)).slice(0, 3)
+    const pending = state.courses.filter((course) => !course.archived && course.status !== 'ready').slice(0, 2)
+    const items = active.length || pending.length ? [...new Map([...pending, ...active].map((course) => [course.id, course])).values()] : (state.dashboard?.continueLearning || []).slice(0, 3)
     if (!items.length) {
-      const empty = node('div', 'empty-card')
+      const empty = node('div', 'empty-card aha-empty')
       empty.appendChild(node('strong', '', '还没有课程'))
       empty.appendChild(node('p', '', '在首页写下学习目标，或让老师在对话中创建第一门课。'))
-      const sample = node('button', 'btn primary small', '开始定制第一门课')
+      const sample = node('button', 'btn small primary', '开始定制第一门课')
       sample.addEventListener('click', () => { switchView('home'); $('#home-goal')?.focus() })
       empty.appendChild(sample)
       grid.appendChild(empty)
       return
     }
     for (const course of items) {
-      const card = node('article', 'continue-card')
-      const top = node('div', 'continue-top')
-      top.appendChild(node('span', 'course-emoji', courseEmoji(course)))
+      const card = node('article', 'continue-card aha-courseCard')
+      const top = node('div', 'continue-top aha-courseHead')
+      top.appendChild(node('span', 'course-emoji aha-courseEmoji', courseEmoji(course)))
       const copy = node('div', 'continue-copy')
-      copy.appendChild(node('h3', '', course.title))
-      copy.appendChild(node('p', '', course.nextLessonTitle || course.subtitle || '课程已全部完成'))
+      const title = node('h3', 'aha-courseTitle', course.title)
+      title.title = course.title
+      copy.appendChild(title)
+      const subtitle = course.subtitle || course.summary || ''
+      if (subtitle) { const p = node('p', 'aha-courseSub', subtitle); p.title = subtitle; copy.appendChild(p) }
       top.appendChild(copy)
       card.appendChild(top)
-      const track = node('div', 'progress-track')
-      const fill = node('div', 'progress-fill')
-      fill.style.width = `${course.progressPercent || 0}%`
-      track.appendChild(fill)
-      card.appendChild(track)
-      const meta = node('div', 'continue-meta')
-      meta.append(node('span', '', `${course.completedLessons || 0}/${course.totalLessons || 0} 讲`), node('span', '', `${course.progressPercent || 0}%`))
-      card.appendChild(meta)
-      const action = node('button', 'btn primary full', course.status === 'intake' ? '继续访谈' : (course.status === 'blueprint' ? '查看蓝图' : (course.activeSessionID ? '继续学习' : (course.nextLessonReady ? '开始下一讲' : '进入课程'))))
+      if (course.status === 'ready') {
+        const track = node('div', 'progress-track aha-progress')
+        const fill = node('div', 'progress-fill')
+        fill.style.width = `${courseProgressPercent(course)}%`
+        track.appendChild(fill)
+        card.appendChild(track)
+        const meta = node('div', 'continue-meta')
+        meta.append(node('span', '', `${course.completedLessons || 0}/${course.totalLessons || 0} 讲`), node('span', '', `${courseProgressPercent(course)}%`))
+        card.appendChild(meta)
+      } else {
+        card.appendChild(node('span', 'aha-tag', courseStatusLabel(course.status)))
+      }
+      const action = node('button', 'btn primary full', course.status === 'intake' ? '继续访谈' : (course.status === 'blueprint' ? '查看蓝图' : (course.status === 'skeleton' ? '继续展开' : (course.activeSessionID ? '继续学习' : (course.nextLessonReady ? '开始下一讲' : '进入课程')))))
       action.addEventListener('click', () => withBusy(action, async () => {
         if (course.nextLessonId && course.nextLessonReady) await startLesson(course.nextLessonId)
         else await openCourse(course.id)
@@ -579,14 +664,14 @@ const $all = (selector) => root.querySelectorAll(selector)
       },
     ]
     for (const sample of samples) {
-      const card = node('article', 'sample-card')
-      const top = node('div', 'sample-card-top')
-      top.appendChild(node('span', 'course-emoji large', sample.emoji))
-      top.appendChild(node('span', 'status-badge ready', '示例'))
+      const card = node('article', 'sample-card aha-courseCard')
+      const top = node('div', 'sample-card-top aha-courseHead')
+      top.appendChild(node('span', 'course-emoji aha-courseEmoji', sample.emoji))
+      top.appendChild(node('h3', 'aha-courseTitle', sample.title))
+      top.appendChild(node('span', 'aha-tag', '示例'))
       card.appendChild(top)
-      card.appendChild(node('h3', '', sample.title))
-      card.appendChild(node('p', '', sample.summary))
-      const button = node('button', 'btn small', sample.action)
+      card.appendChild(node('p', 'aha-hint aha-courseSub', sample.summary))
+      const button = node('button', 'aha-btn', sample.action)
       button.addEventListener('click', () => withBusy(button, sample.run))
       card.appendChild(button)
       grid.appendChild(card)
@@ -823,74 +908,58 @@ const $all = (selector) => root.querySelectorAll(selector)
     if (!grid) return
     clear(grid)
     const search = ($('#course-search')?.value || '').trim().toLowerCase()
+    const filter = state.courseFilter || 'all'
+    $all('[data-course-filter]').forEach((button) => button.classList.toggle('active', (button.dataset.courseFilter || 'all') === filter))
     const courses = state.courses.filter((course) => {
+      const archived = course.archived || course.status === 'archived'
+      if (filter === 'archived') { if (!archived) return false }
+      else if (archived) return false
+      if (filter === 'active' && course.status === 'ready' && courseProgressPercent(course) >= 100) return false
+      if (filter === 'done' && !(course.status === 'ready' && courseProgressPercent(course) >= 100)) return false
       if (!search) return true
       return [course.title, course.subtitle, course.summary, course.goal, ...(course.units || []).map((unit) => unit.title)]
         .join(' ').toLowerCase().includes(search)
     })
     if (!courses.length) {
-      const empty = node('div', 'empty-card wide')
+      const empty = node('div', 'aha-empty')
       empty.appendChild(node('strong', '', search ? '没有找到匹配课程' : '课程库还是空的'))
       empty.appendChild(node('p', '', search ? '换个关键词试试。' : '回首页写下学习目标，老师会先访谈，再生成可确认的课程蓝图。'))
       grid.appendChild(empty)
       return
     }
     for (const course of courses) {
-      const card = node('article', 'course-card')
-      const top = node('div', 'course-card-top')
-      top.appendChild(node('span', 'course-emoji large', courseEmoji(course)))
-      top.appendChild(node('span', `status-badge ${course.status}`, courseStatusLabel(course.status)))
+      const card = node('article', 'course-card aha-card aha-courseCard')
+      card.dataset.click = 'true'
+      card.addEventListener('click', (event) => { if (!event.target.closest?.('button,a,input,select')) withBusy(null, () => openCourse(course.id)) })
+      const top = node('div', 'course-card-top aha-courseHead')
+      top.appendChild(node('span', 'course-emoji aha-courseEmoji', courseEmoji(course)))
+      const copy = node('div', 'course-card-copy')
+      const h2 = node('h2', 'aha-cardTitle aha-courseTitle', course.title); h2.title = course.title
+      copy.appendChild(h2)
+      if (course.subtitle) { const sub = node('p', 'course-subtitle aha-courseSub', course.subtitle); sub.title = course.subtitle; copy.appendChild(sub) }
+      top.appendChild(copy)
       card.appendChild(top)
-      card.appendChild(node('h2', '', course.title))
-      if (course.subtitle) card.appendChild(node('p', 'course-subtitle', course.subtitle))
-      card.appendChild(node('p', 'course-summary', course.summary || course.goal || '老师还未完成课程设计。'))
-      if (course.status === 'intake') {
-        card.appendChild(node('p', 'muted tiny', '草稿已保存。继续回答老师的针对性问题，即可生成蓝图。'))
+      if (course.summary) card.appendChild(node('p', 'course-summary aha-hint', course.summary))
+      if (course.status === 'ready') {
+        const pct = courseProgressPercent(course)
+        const track = node('div', 'progress-track aha-progress')
+        const fill = node('div', 'progress-fill'); fill.style.width = `${pct}%`; track.appendChild(fill); card.appendChild(track)
+        const nextTitle = course.nextLessonTitle || (course.nextLessonId ? '下一讲待开始' : '')
+        card.appendChild(node('div', 'course-meta aha-hint', `${course.completedLessons || 0}/${course.totalLessons || 0} 讲${nextTitle ? ` · 下一讲：${nextTitle}` : ''}`))
       } else {
-        const track = node('div', 'progress-track')
-        const fill = node('div', 'progress-fill')
-        fill.style.width = `${course.progressPercent || 0}%`
-        track.appendChild(fill)
-        card.appendChild(track)
-        const meta = node('div', 'course-meta')
-        meta.append(
-          node('span', '', `${course.units?.length || 0} 单元`),
-          node('span', '', `${course.totalLessons || 0} 讲 · ${course.totalMinutes || 0} 分钟`),
-        )
-        if (course.status === 'ready') meta.appendChild(node('span', '', `${course.completedLessons || 0}/${course.totalLessons || 0} 已完成`))
-        card.appendChild(meta)
+        card.appendChild(node('p', 'aha-hint', course.status === 'intake' ? '草稿已保存。继续回答老师的针对性问题，即可生成蓝图。' : course.status === 'skeleton' ? '课程骨架已保存，可按单元逐步展开。' : '核对蓝图后确认开课。'))
       }
-      const actions = node('div', 'card-actions')
-      const open = node('button', 'btn small', course.status === 'intake' ? '继续访谈' : '查看蓝图')
-      open.addEventListener('click', () => withBusy(open, () => openCourse(course.id)))
-      actions.appendChild(open)
-      if (course.status === 'skeleton') {
-        const expand = node('button', 'btn small primary', '继续展开下一单元')
-        expand.addEventListener('click', () => withBusy(expand, async () => {
-          await openCourse(course.id)
-          state.courseTab = 'outline'
-          renderCourseDetail()
-          await expandSystemCourse(course.id)
-          await refreshAll()
-          renderCourseDetail()
-        }))
-        actions.appendChild(expand)
+      const actions = node('div', 'card-actions aha-courseFoot')
+      if (course.status === 'intake') {
+        const open = node('button', 'aha-btn', '继续访谈'); open.type = 'button'; open.addEventListener('click', () => withBusy(open, () => openCourse(course.id))); actions.appendChild(open)
+      } else if (course.status === 'skeleton') {
+        const expand = node('button', 'aha-btn', '继续展开'); expand.type = 'button'; expand.addEventListener('click', () => withBusy(expand, async () => { await openCourse(course.id); await expandSystemCourse(course.id, 0); await refreshAll(); renderCourseDetail() })); actions.appendChild(expand)
       } else if (course.status === 'blueprint') {
-        const confirm = node('button', 'btn small primary', '确认并开课')
-        confirm.addEventListener('click', () => withBusy(confirm, async () => {
-          await openCourse(course.id)
-          state.courseTab = 'outline'
-          renderCourseDetail()
-          await confirmCourse(state.course)
-        }))
-        actions.appendChild(confirm)
+        const open = node('button', 'aha-btn', '查看蓝图'); open.type = 'button'; open.addEventListener('click', () => withBusy(open, () => openCourse(course.id))); actions.appendChild(open)
       } else if (course.status === 'ready') {
-        const next = node('button', 'btn small primary', course.nextLessonReady ? '继续学习' : '进入课程')
-        next.addEventListener('click', () => withBusy(next, async () => {
-          if (course.nextLessonId && course.nextLessonReady) return startLesson(course.nextLessonId)
-          await openCourse(course.id)
-        }))
-        actions.appendChild(next)
+        const next = node('button', 'aha-btn', '▶ 继续学习'); next.type = 'button'; next.addEventListener('click', () => withBusy(next, async () => { if (course.nextLessonId && course.nextLessonReady) return startLesson(course.nextLessonId); await openCourse(course.id) })); actions.appendChild(next)
+      } else {
+        const open = node('button', 'aha-btn', '打开课程'); open.type = 'button'; open.addEventListener('click', () => withBusy(open, () => openCourse(course.id))); actions.appendChild(open)
       }
       card.appendChild(actions)
       grid.appendChild(card)
@@ -898,7 +967,7 @@ const $all = (selector) => root.querySelectorAll(selector)
   }
 
   function courseStatusLabel(status) {
-    return { intake: '待回答问题', skeleton: '系统课骨架', blueprint: '待确认蓝图', draft: '蓝图草稿', ready: '可学习', archived: '已归档' }[status] || '课程'
+    return { intake: '待回答问题', skeleton: '课程骨架', blueprint: '待确认蓝图', draft: '蓝图草稿', ready: '可学习', archived: '已归档' }[status] || '课程'
   }
 
   async function openCourse(id) {
@@ -1088,139 +1157,98 @@ const $all = (selector) => root.querySelectorAll(selector)
     const intake = state.intake
     if (!intake?.courseId || intake.busy) return
     const chosenSize = intake.size || 'auto'
-    if (chosenSize === 'system') {
-      // A system course is intentionally two explicit stages:
-      // 1) create the durable skeleton, 2) expand one unit per app request.
-      // The skeleton request never triggers a multi-unit model loop.
-      state.intake = null
-      renderIntake()
-      if (state.course) {
-        state.course.settings = { ...(state.course.settings || {}), size: 'system' }
-      }
-      const controller = new AbortController()
-      state.jobAbort = controller
-      state.job = {
-        id: `skeleton-${Date.now()}`, courseId: intake.courseId, kind: 'skeleton', status: 'running',
-        phase: 'skeleton', done: 0, total: 1, label: '正在设计系统课骨架', partial: '', preview: null, startedAt: Date.now(), error: '',
-      }
-      renderJobPanel()
-      try {
-        let result = null
-        result = await call('teacher.craft_skeleton', {
-          courseId: intake.courseId, timeline: intake.timeline || 'balanced', size: 'system',
-          weeklyMinutes: Number(intake.weeklyMinutes) || 180, deadline: intake.deadline || '',
-        }, {
-          signal: controller.signal,
-          onEvent: (event) => applyJobEvent(null, event),
-        })
-        if (signal.aborted) return
-        if (result?.job) state.job = { ...(state.job || {}), ...result.job, preview: result.job.preview || state.job?.preview }
-        if (result?.course) state.course = result.course
-        if (result?.ok === false) {
-          state.job = { ...(state.job || {}), status: 'failed', label: '系统课骨架生成失败', error: result.error || '' }
-          renderJobPanel()
-          showToast(result.error || '系统课骨架没有生成成功，访谈答案已保存。')
-          await refreshAll()
-          return
-        }
-        state.courseTab = 'outline'
-        state.courseProposal = null
-        updateExpandingCourse(result)
-        const expanded = await expandSystemCourse(intake.courseId, 1)
-        await refreshAll()
-        if (state.course?.id === intake.courseId) {
-          state.courseTab = 'outline'
-          state.courseProposal = null
-          renderCourseDetail()
-          switchView('course')
-        }
-        if (expanded?.ok === false && !expanded.canceled) showToast(expanded.error || '骨架已保存，可稍后继续展开')
-        else showToast('系统课骨架已保存，已展开第一个单元；可随时继续展开余下单元。')
-      } catch (error) {
-        if (signal.aborted) return
-        if (controller.signal.aborted) {
-          state.job = { ...(state.job || {}), status: 'canceled', label: '已取消系统课骨架，进度已保留', error: '已停止生成' }
-          renderJobPanel()
-          return
-        }
-        state.job = { ...(state.job || {}), status: 'failed', label: '系统课骨架生成失败', error: error.message }
-        renderJobPanel()
-        showToast(`生成系统课骨架失败：${error.message}`)
-        await refreshAll()
-      } finally {
-        if (state.jobAbort === controller) state.jobAbort = null
-      }
-      return
-    }
+    const isSystem = chosenSize === 'system'
+    const skeletonKindLabel = isSystem ? '系统课骨架' : '课程骨架'
+    // DSH's long-course flow is staged: one compact skeleton call followed by
+    // one persisted model call per unit. This keeps each host request short,
+    // shows live progress, and makes stop/resume lossless.
     intake.busy = true
     renderIntake()
     const controller = new AbortController()
     state.jobAbort = controller
     state.job = {
-      id: `blueprint-${Date.now()}`, courseId: intake.courseId, kind: chosenSize === 'system' ? 'skeleton' : 'blueprint',
-      status: 'running', phase: chosenSize === 'system' ? 'skeleton' : 'blueprint', done: 0, total: chosenSize === 'system' ? 1 : 1,
-      label: chosenSize === 'system' ? '正在设计系统课骨架' : '正在生成课程蓝图', partial: '', preview: null, startedAt: Date.now(), error: '',
+      id: `skeleton-${Date.now()}`, courseId: intake.courseId, kind: 'skeleton', status: 'running',
+      phase: 'skeleton', done: 0, total: 1, label: `正在设计${skeletonKindLabel}`, partial: '', preview: null, startedAt: Date.now(), error: '', retryCount: 0, retryLimit: 2,
     }
     renderJobPanel()
     try {
-      const result = await call('teacher.craft_blueprint', {
+      const skeletonPayload = {
         courseId: intake.courseId,
         answers: selectedAnswers(intake.answers),
-        size: chosenSize,
         timeline: intake.timeline || 'balanced',
+        size: chosenSize,
         weeklyMinutes: Number(intake.weeklyMinutes) || 180,
         deadline: intake.deadline || '',
+      }
+      const result = await retryTransientJob(async () => {
+        const response = await call('teacher.craft_skeleton', skeletonPayload, {
+          signal: controller.signal,
+          onEvent: (event) => applyJobEvent(null, event),
+        })
+        if (response?.ok === false && isTransientJobError(new Error(response.error || ''))) throw new Error(response.error || '生成连接已中断')
+        return response
       }, {
+        attempts: 2,
         signal: controller.signal,
-        onEvent: (event) => applyJobEvent(null, event),
+        onRetry: (attempt) => {
+          state.job = { ...(state.job || {}), status: 'running', phase: 'retrying', retryCount: attempt, retryLimit: 2, error: '', label: `模型响应较慢，正在自动继续生成${skeletonKindLabel}（${attempt}/2）` }
+          renderJobPanel()
+        },
       })
       if (signal.aborted) return
       if (result?.job) state.job = { ...(state.job || {}), ...result.job, preview: result.job.preview || state.job?.preview }
       if (result?.course) state.course = result.course
       if (result?.ok === false) {
         intake.busy = false
-        if (result?.course?.intake?.questions?.length) intake.questions = result.course.intake.questions
+        state.job = { ...(state.job || {}), ...(result.job || {}), status: 'failed', label: `${skeletonKindLabel}生成失败`, error: result.error || '' }
         renderJobPanel()
-        showToast(result?.error || '蓝图没有生成成功，答案已保存，可以重试。')
+        showToast(result.error || `${skeletonKindLabel}没有生成成功，访谈答案已保存，可以重试。`)
         await refreshAll()
         renderIntake()
         return
       }
       state.intake = null
       renderIntake()
-      await refreshAll()
-      if (result?.course?.status === 'skeleton') {
-        updateExpandingCourse(result)
-        const expanded = await expandSystemCourse(result.course.id, 1)
-        await refreshAll()
-        if (state.course?.id === result.course.id) {
-          state.courseTab = 'outline'
-          state.courseProposal = null
-          renderCourseDetail()
-          switchView('course')
-        }
-        if (expanded?.ok === false && !expanded.canceled) showToast(expanded.error || '系统课骨架已保存，可稍后继续展开')
-        else showToast('系统课骨架已保存，已展开第一个单元；可随时继续展开余下单元。')
-        return
-      }
       state.courseTab = 'outline'
       state.courseProposal = null
-      if (state.job) { state.job.status = 'completed'; state.job.label = '课程蓝图已生成'; renderJobPanel() }
-      await openCourse(result.course.id)
-      renderCourseDetail()
-      showToast('课程蓝图已生成，请看大纲后确认开课。')
+      updateExpandingCourse(result, { keepRunning: true })
+      const expanded = await expandSystemCourse(intake.courseId, 0)
+      await refreshAll()
+      if (state.course?.id === intake.courseId) {
+        state.courseTab = 'outline'
+        state.courseProposal = null
+        renderCourseDetail()
+        switchView('course')
+      }
+      if (expanded?.canceled) {
+        showToast('已停止生成，已完成的单元已保存，可以随时继续。')
+      } else if (expanded?.ok === false) {
+        showToast(expanded.error || '骨架已保存，可稍后继续展开剩余的单元。')
+      } else {
+        showToast('课程蓝图已生成，请看大纲后确认开课。')
+      }
     } catch (error) {
       if (signal.aborted) return
       if (controller.signal.aborted) {
-        state.job = { ...(state.job || {}), status: 'canceled', label: '已取消生成，进度已保留', error: '已停止生成' }
+        state.intake = state.intake || intake
+        intake.busy = false
+        state.job = { ...(state.job || {}), status: 'canceled', label: `已取消${skeletonKindLabel}，进度已保留`, error: '已停止生成' }
         renderJobPanel()
+        renderIntake()
         return
       }
-      intake.busy = false
-      state.job = { ...(state.job || {}), status: 'failed', label: '生成蓝图失败', error: error.message }
+      state.job = { ...(state.job || {}), status: 'failed', label: '生成课程蓝图失败', error: error.message }
       renderJobPanel()
-      showToast(`生成蓝图失败：${error.message}`)
-      renderIntake()
+      showToast(`生成课程蓝图失败：${error.message}`)
+      await refreshAll()
+      if (state.course?.id === intake.courseId && state.course?.status !== 'intake') {
+        state.courseTab = 'outline'
+        renderCourseDetail()
+        switchView('course')
+      } else {
+        intake.busy = false
+        renderIntake()
+      }
     } finally {
       if (state.jobAbort === controller) state.jobAbort = null
       intake.busy = false
@@ -1275,7 +1303,7 @@ const $all = (selector) => root.querySelectorAll(selector)
     const hero = node('div', 'course-detail-hero')
     hero.appendChild(node('span', 'course-emoji xlarge', courseEmoji(course)))
     const copy = node('div', 'course-detail-copy')
-    const heroEyebrow = course.status === 'ready' ? '已确认 · 课程蓝图' : course.status === 'skeleton' ? `系统课 · 已展开 ${course.units?.length || 0}/${course.skeleton?.length || 0} 单元` : '待确认 · 课程提案'
+    const heroEyebrow = course.status === 'ready' ? '已确认 · 课程蓝图' : course.status === 'skeleton' ? `课程骨架 · 已展开 ${course.units?.length || 0}/${course.skeleton?.length || 0} 单元` : '待确认 · 课程提案'
     copy.appendChild(node('p', 'eyebrow accent', heroEyebrow))
     copy.appendChild(node('h2', '', course.title))
     if (course.subtitle) copy.appendChild(node('h3', 'course-subtitle', course.subtitle))
@@ -1299,10 +1327,10 @@ const $all = (selector) => root.querySelectorAll(selector)
     hero.appendChild(copy)
     if (course.status === 'skeleton') {
       const remaining = Math.max(0, (course.skeleton?.length || 0) - (course.units?.length || 0))
-      const expand = node('button', 'btn primary', remaining > 0 ? `继续展开下一单元（剩余 ${remaining}）` : '展开完成')
+      const expand = node('button', 'btn primary', remaining > 0 ? `继续展开剩余单元（${remaining}）` : '展开完成')
       expand.disabled = remaining <= 0
       expand.addEventListener('click', () => withBusy(expand, async () => {
-        await expandSystemCourse(course.id)
+        await expandSystemCourse(course.id, 0)
         await refreshAll()
         renderCourseDetail()
       }))
@@ -1427,8 +1455,8 @@ const $all = (selector) => root.querySelectorAll(selector)
     propose.addEventListener('click', () => withBusy(propose, async () => {
       const request = text.value.trim() || ({ '': '', quick: '把当前蓝图调整得紧凑一些，但保留完整先修链和必要例题。', foundation: '加强基础和直觉，拆慢难点的推导，并减少跳跃。', project: '增加一个贴近学习目标的动手项目，补充里程碑与评分标准。', focus: '缩短内容并聚焦学习者最想学的主题，把相关前置讲清楚，去掉非必要的支线。' }[quick.value] || '')
       if (!request) return showToast('先写一句你想怎样修改')
-      const result = await call('teacher.blueprint_revise', { courseId: state.course.id, instruction: request })
-      if (signal.aborted) return
+      const result = await runDurableJob('teacher.blueprint_revise', { courseId: state.course.id, instruction: request }, { doneLabel: '修改提案已生成' })
+      if (signal.aborted || !result) return
       if (!result?.ok) return showToast(result?.error || '修改提案没有生成，请稍后重试')
       state.courseProposal = result
       state.course = result.course || state.course
@@ -1515,15 +1543,15 @@ const $all = (selector) => root.querySelectorAll(selector)
       const expanded = course.units?.length || 0
       const bar = node('div', 'course-proposal-bar skeleton-bar')
       const copy = node('div')
-      copy.appendChild(node('strong', '', `系统课骨架已生成 · 已展开 ${expanded}/${skeleton.length} 个单元`))
+      copy.appendChild(node('strong', '', `课程骨架已生成 · 已展开 ${expanded}/${skeleton.length} 个单元`))
       copy.appendChild(node('span', '', '每个单元单独生成并立即保存。你可以停下来，之后从下一个未完成单元继续，不需要重做整门课。'))
       bar.appendChild(copy)
       const actions = node('div', 'toolbar')
       const remaining = Math.max(0, skeleton.length - expanded)
-      const expand = node('button', 'btn small primary', remaining > 0 ? `继续展开下一单元（剩余 ${remaining}）` : '全部单元已展开')
+      const expand = node('button', 'btn small primary', remaining > 0 ? `继续展开剩余单元（${remaining}）` : '全部单元已展开')
       expand.disabled = remaining <= 0
       expand.addEventListener('click', () => withBusy(expand, async () => {
-        await expandSystemCourse(course.id)
+        await expandSystemCourse(course.id, 0)
         await refreshAll()
         renderCourseDetail()
       }))
@@ -1663,16 +1691,20 @@ const $all = (selector) => root.querySelectorAll(selector)
     if (!course || course.status !== 'ready' || !item) return showToast('先确认课程蓝图')
     const outlineLessonId = item.id || ''
     if (!outlineLessonId) return showToast('这一讲缺少大纲 ID，无法备课')
-    const result = await call('teacher.lesson_generate', {
-      courseId: course.id, outlineLessonId,
-      idempotencyKey: `lesson-${course.id}-${outlineLessonId}-${newId('attempt')}`,
-    })
-    if (signal.aborted) return
-    if (result && result.ok === false) return showToast(result.error || '这一讲暂时没有生成成功，可以重试。')
-    if (!result?.id) return showToast('老师没有返回可播放的讲次，请重试。')
-    await refreshAll()
-    await startLesson(result.id)
-    showToast('这一讲已备好，开始吧。')
+    try {
+      const result = await runDurableJob('teacher.lesson_generate', {
+        courseId: course.id, outlineLessonId,
+        idempotencyKey: `lesson-${course.id}-${outlineLessonId}-${newId('attempt')}`,
+      }, { doneLabel: '这一讲已备好' })
+      if (signal.aborted || !result) return
+      if (result && result.ok === false) return showToast(result.error || '这一讲暂时没有生成成功，可以重试。')
+      if (!result?.id) return showToast('老师没有返回可播放的讲次，请重试。')
+      await refreshAll()
+      await startLesson(result.id)
+      showToast('这一讲已备好，开始吧。')
+    } catch (error) {
+      showToast(`备课失败：${error.message}`)
+    }
   }
 
   async function generateUnitPractice(course, unit, mode = 'quiz', lesson = null, focus = '', count = null, conceptIds = null) {
@@ -1684,25 +1716,33 @@ const $all = (selector) => root.querySelectorAll(selector)
     else params.unitId = unit?.id || ''
     if (focus) params.focus = focus
     if (conceptIds?.length) params.conceptIds = conceptIds
-    const result = await call('teacher.practice_generate', params)
-    if (signal.aborted) return
-    if (result?.ok === false) return showToast(result.error || '练习没有生成成功，可以重试。')
-    if (!result?.id) return showToast('老师没有返回可用的练习集，请重试。')
-    await refreshAll()
-    await startPractice(result.id)
-    showToast(lesson ? '短练已准备好，开始吧。' : '单元测验已生成，共 10 题。')
+    try {
+      const result = await runDurableJob('teacher.practice_generate', params, { doneLabel: lesson ? '短练已备好' : '单元测验已生成' })
+      if (signal.aborted || !result) return
+      if (result?.ok === false) return showToast(result.error || '练习没有生成成功，可以重试。')
+      if (!result?.id) return showToast('老师没有返回可用的练习集，请重试。')
+      await refreshAll()
+      await startPractice(result.id)
+      showToast(lesson ? '短练已准备好，开始吧。' : '单元测验已生成，共 10 题。')
+    } catch (error) {
+      showToast(`命题失败：${error.message}`)
+    }
   }
 
   async function generateUnitDeck(course, unit) {
     if (!course || course.status !== 'ready') return showToast('先确认课程蓝图，再生成闪卡')
     const key = `deck-${course.id}-${unit.id}-${newId('attempt')}`
-    const result = await call('teacher.flashcard_generate', { courseId: course.id, unitId: unit.id, count: 20, idempotencyKey: key })
-    if (signal.aborted) return
-    if (result?.ok === false) return showToast(result.error || '闪卡没有生成成功，可以重试。')
-    if (!(result?.cards?.length || result?.count)) return showToast('老师没有返回闪卡，请重试。')
-    await refreshAll()
-    switchView('practice')
-    showToast(`「${unit.title}」的复习闪卡已准备好。`)
+    try {
+      const result = await runDurableJob('teacher.flashcard_generate', { courseId: course.id, unitId: unit.id, count: 20, idempotencyKey: key }, { doneLabel: '单元闪卡已生成' })
+      if (signal.aborted || !result) return
+      if (result?.ok === false) return showToast(result.error || '闪卡没有生成成功，可以重试。')
+      if (!(result?.cards?.length || result?.count)) return showToast('老师没有返回闪卡，请重试。')
+      await refreshAll()
+      switchView('practice')
+      showToast(`「${unit.title}」的复习闪卡已准备好。`)
+    } catch (error) {
+      showToast(`闪卡生成失败：${error.message}`)
+    }
   }
 
   function renderCoursePracticeTab(container, course) {
@@ -1798,8 +1838,8 @@ const $all = (selector) => root.querySelectorAll(selector)
         const action = node('button', 'btn small primary', course.status === 'blueprint' ? '确认后生成速查表' : '生成速查表')
         action.disabled = course.status !== 'ready'
         action.addEventListener('click', () => withBusy(action, async () => {
-          const result = await call('teacher.sheet_create', { courseId: course.id, unitId: unit.id })
-          if (signal.aborted) return
+          const result = await runDurableJob('teacher.sheet_create', { courseId: course.id, unitId: unit.id }, { doneLabel: '速查表已生成' })
+          if (signal.aborted || !result) return
           if (result?.course) state.course = result.course
           if (!result?.ok) return showToast(result?.error || '速查表没有生成成功，可以重试。')
           await refreshAll()
@@ -1837,7 +1877,11 @@ const $all = (selector) => root.querySelectorAll(selector)
       ;(project.rubric || []).forEach((item) => { const li = document.createElement('li'); li.appendChild(node('strong', '', `${item.criterion} · ${item.points || 0} 分`)); if (item.detail) li.appendChild(node('span', '', ` · ${item.detail}`)); ul.appendChild(li) })
       rubric.appendChild(ul); grid.appendChild(rubric); card.appendChild(grid)
       if (project.starterFiles?.length) {
-        const files = node('div', 'concept-pills'); project.starterFiles.forEach((file) => files.appendChild(node('span', 'concept-pill', file))); card.appendChild(files)
+        const files = node('div', 'concept-pills starter-files-row')
+        files.style.flexWrap = 'wrap'
+        files.style.marginBottom = '10px'
+        project.starterFiles.forEach((file) => files.appendChild(node('span', 'concept-pill', file)))
+        card.appendChild(files)
       }
       const open = node('button', 'btn small primary', '打开项目')
       open.type = 'button'
@@ -1990,18 +2034,25 @@ const $all = (selector) => root.querySelectorAll(selector)
     appendRich(prompt, item.prompt)
     card.appendChild(prompt)
     const body = node('div', 'runner-body')
-    if (item.kind === 'choice') {
+    if (item.kind === 'choice' || item.kind === 'multi') {
       const grid = node('div', 'choice-grid')
+      if (item.kind === 'multi' && !Array.isArray(state.practiceChoice)) state.practiceChoice = []
       ;(item.options || []).forEach((option, index) => {
         const choice = node('button', 'choice')
         choice.type = 'button'
-        choice.classList.toggle('selected', state.practiceChoice === index)
+        choice.classList.toggle('selected', item.kind === 'multi' ? state.practiceChoice.includes(index) : state.practiceChoice === index)
         const optionCopy = node('span', 'choice-copy')
         appendOption(optionCopy, option)
         choice.append(node('span', 'choice-key', String.fromCharCode(65 + index)), optionCopy)
         choice.addEventListener('click', () => {
-          state.practiceChoice = index
-          grid.querySelectorAll('.choice').forEach((button) => button.classList.toggle('selected', button === choice))
+          if (item.kind === 'multi') {
+            if (!Array.isArray(state.practiceChoice)) state.practiceChoice = []
+            state.practiceChoice = state.practiceChoice.includes(index) ? state.practiceChoice.filter((v) => v !== index) : [...state.practiceChoice, index].sort((a, b) => a - b)
+            grid.querySelectorAll('.choice').forEach((button, i) => button.classList.toggle('selected', state.practiceChoice.includes(i)))
+          } else {
+            state.practiceChoice = index
+            grid.querySelectorAll('.choice').forEach((button) => button.classList.toggle('selected', button === choice))
+          }
         })
         grid.appendChild(choice)
       })
@@ -2096,8 +2147,10 @@ const $all = (selector) => root.querySelectorAll(selector)
 
   async function submitPracticeAnswer(item) {
     let answer
-    if (item.kind === 'choice') {
-      if (state.practiceChoice === null) return showToast('先选择一个答案')
+    if (item.kind === 'choice' || item.kind === 'multi') {
+      if (item.kind === 'multi') {
+        if (!Array.isArray(state.practiceChoice) || !state.practiceChoice.length) return showToast('至少选择一个答案')
+      } else if (state.practiceChoice === null) return showToast('先选择一个答案')
       answer = state.practiceChoice
     } else {
       const input = $('#practice-answer')
@@ -2196,6 +2249,10 @@ const $all = (selector) => root.querySelectorAll(selector)
     }
   }
 
+  function planWeekdayName(day) {
+    return ['周日','周一','周二','周三','周四','周五','周六'][day] || ''
+  }
+
   function renderPlan() {
     const days = state.plan || []
     const meta = state.planMeta || {}
@@ -2207,39 +2264,44 @@ const $all = (selector) => root.querySelectorAll(selector)
       if (!exists) { const opt = document.createElement('option'); opt.value = String(weekly); opt.textContent = `${weekly} 分钟`; weeklySelect.appendChild(opt) }
       weeklySelect.value = String(weekly)
     }
-    const dayNames = ['周日','周一','周二','周三','周四','周五','周六']
+    const todayDay = localDay(new Date())
+    const confirmed = days.filter((d) => d.label !== '今天' && d.date >= todayDay).flatMap((d) => d.items || [])
+    const dueReviewLine = $('#plan-review-line')
+    if (dueReviewLine) {
+      const count = (state.dashboard?.mistakes || []).filter((item) => !item.resolvedAt).length + (state.cards || []).length
+      dueReviewLine.textContent = count ? `有 ${count} 项复习或错题等待处理` : '今天没有到期复习'
+    }
+    const startReview = $('#plan-start-review')
+    if (startReview) {
+      const count = (state.dashboard?.mistakes || []).filter((item) => !item.resolvedAt).length + (state.cards || []).length
+      startReview.disabled = !count
+      startReview.onclick = () => { if (count) switchView('practice') }
+    }
     const daysBox = $('#plan-study-days')
     if (daysBox) {
       clear(daysBox)
+      const activeDays = Array.isArray(settings.studyDays) ? settings.studyDays : [1,2,3,4,5,6,0]
       ;[1,2,3,4,5,6,0].forEach((day) => {
-        const button = node('button', `chip-button${(settings.studyDays || []).includes(day) ? ' active' : ''}`, dayNames[day])
+        const button = node('button', `aha-chip${activeDays.includes(day) ? ' active' : ''}`, planWeekdayName(day))
         button.type = 'button'; button.dataset.planDay = String(day)
+        button.setAttribute('data-active', String(activeDays.includes(day)))
         button.addEventListener('click', () => button.classList.toggle('active'))
         daysBox.appendChild(button)
       })
     }
-    const summary = $('#plan-summary')
-    clear(summary)
-    const total = days.reduce((sum, day) => sum + (day.minutes || 0), 0)
-    const lessons = days.reduce((sum, day) => sum + day.items.filter((item) => item.kind === 'lesson').length, 0)
-    const reviews = days.reduce((sum, day) => sum + day.items.filter((item) => item.kind !== 'lesson').length, 0)
-    summary.append(
-      metricTile('未来两周', `${total} 分钟`, '预计学习时间'),
-      metricTile('下一批课程', `${lessons} 讲`, '按每周可用时间排入'),
-      metricTile('复习任务', `${reviews} 项`, '错题和到期闪卡优先'),
-    )
+
     const exams = meta.exams || []
     const examList = $('#plan-exam-list')
     if (examList) {
       clear(examList)
-      if (!exams.length) examList.appendChild(node('p', 'muted tiny', '还没有考试。添加一个日期后，计划和复习提醒会把它算进去。'))
+      if (!exams.length) examList.appendChild(node('p', 'aha-hint', '还没有考试。添加一个日期后，计划和复习提醒会把它算进去。'))
       exams.forEach((exam) => {
-        const row = node('div', 'plan-exam-row')
-        const copy = node('div'); copy.append(node('strong', '', exam.title), node('span', '', `${exam.day}${exam.courseId ? ' · ' + ((state.courses || []).find((c) => c.id === exam.courseId)?.title || exam.courseId) : ''}`))
-        const actions = node('div', 'toolbar')
-        const prep = node('button', 'btn small primary', '备考'); prep.type = 'button'
+        const row = node('div', 'plan-exam-row aha-spread')
+        const copy = node('span', '', `${exam.title} · ${exam.day}${exam.courseId ? ' · ' + ((state.courses || []).find((c) => c.id === exam.courseId)?.title || exam.courseId) : ''}`)
+        const actions = node('span', 'aha-row')
+        const prep = node('button', 'aha-btn small', '备考'); prep.type = 'button'
         prep.addEventListener('click', () => { state.exam = exam; switchView('exam') })
-        const del = node('button', 'btn small ghost', '删除'); del.type = 'button'; del.addEventListener('click', () => withBusy(del, async () => { const res = await call('teacher.plan_remove_exam', { id: exam.id }); if (res?.ok) await refreshAll() }))
+        const del = node('button', 'aha-btn small ghost', '删除'); del.type = 'button'; del.addEventListener('click', () => { if (!globalThis.confirm?.(`删除考试「${exam.title}」？考试准备和模拟卷会一并移除。`)) return; withBusy(del, async () => { const res = await call('teacher.plan_remove_exam', { id: exam.id }); if (res?.ok) await refreshAll() }) })
         actions.append(prep, del); row.append(copy, actions); examList.appendChild(row)
       })
     }
@@ -2252,64 +2314,78 @@ const $all = (selector) => root.querySelectorAll(selector)
     const container = $('#plan-days')
     clear(container)
     if (!days.length) {
-      container.appendChild(node('p', 'empty-inline', '还没有可排程的课程。'))
+      container.appendChild(node('p', 'aha-empty', '还没有可排程的课程。'))
       return
     }
-    const today = days[0]?.date || ''
     const checked = meta.checkedItems || {}
-    // Simple month calendar over the plan window and next exam dates.
-    const cal = node('section', 'panel plan-calendar')
-    const heading = node('div', 'panel-heading')
-    heading.append(node('h3', '', '近两周日历'), node('span', 'muted tiny', `${days[0].date} — ${days[days.length - 1].date}`))
-    cal.appendChild(heading)
-    const calGrid = node('div', 'cal-grid')
-    days.forEach((day) => {
-      const date = new Date(`${day.date}T00:00:00`)
-      const isToday = day.date === today
-      const hasExam = exams.some((exam) => exam.day === day.date)
-      const cell = node('div', `cal-day${isToday ? ' today' : ''}${hasExam ? ' exam' : ''}`)
-      cell.append(node('strong', '', `${date.getMonth() + 1}/${date.getDate()}`), node('span', '', `${day.label} · ${day.minutes || 0} 分钟`))
-      if (hasExam) cell.appendChild(node('small', '', '考试'))
-      calGrid.appendChild(cell)
+    const selectedDate = state.planSelected || days[0]?.date || ''
+    // Month calendar: weeks start on Monday, selected day drives the day list.
+    const anchorDate = new Date(`${selectedDate}T00:00:00`)
+    const year = anchorDate.getFullYear()
+    const month = anchorDate.getMonth()
+    const first = new Date(year, month, 1)
+    const monthLen = new Date(year, month + 1, 0).getDate()
+    const cells = [...Array((first.getDay() + 6) % 7).fill(null), ...Array.from({ length: monthLen }, (_, i) => `${year}-${String(month + 1).padStart(2, '0')}-${String(i + 1).padStart(2, '0')}`)]
+    const byDay = new Map(days.map((entry) => [entry.date, entry]))
+    const cal = node('section', 'aha-card plan-calendar')
+    const calHead = node('div', 'aha-spread')
+    const prev = node('button', 'aha-btn ghost small', '‹'); prev.type = 'button'; prev.setAttribute('aria-label', '上个月')
+    const next = node('button', 'aha-btn ghost small', '›'); next.type = 'button'; next.setAttribute('aria-label', '下个月')
+    const navMonth = (delta) => { const d = new Date(year, month + delta, 1); state.planSelected = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-01`; renderPlan() }
+    prev.addEventListener('click', () => navMonth(-1)); next.addEventListener('click', () => navMonth(1))
+    calHead.append(prev, node('b', '', `${year} 年 ${month + 1} 月`), next)
+    cal.appendChild(calHead)
+    const calGrid = node('div', 'aha-calGrid')
+    ;[1,2,3,4,5,6,0].forEach((day) => calGrid.appendChild(node('span', 'aha-calHead', planWeekdayName(day))))
+    cells.forEach((date) => {
+      if (!date) { calGrid.appendChild(document.createElement('span')); return }
+      const entry = byDay.get(date)
+      const items = entry?.items || []
+      const btn = node('button', `aha-calDay${date === selectedDate ? ' selected' : ''}`)
+      btn.type = 'button'
+      btn.dataset.today = date === todayDay ? 'true' : undefined
+      btn.dataset.selected = date === selectedDate ? 'true' : undefined
+      btn.dataset.past = date < todayDay ? 'true' : undefined
+      btn.append(node('span', 'aha-calNum', Number(date.slice(8)) + (items.length && items.every((i) => i.checked) ? ' ✓' : '')))
+      items.slice(0,3).forEach((item) => { const chip = node('span', 'aha-calItem', item.title); chip.dataset.kind = item.kind || 'lesson'; chip.dataset.checked = item.checked ? 'true' : undefined; btn.appendChild(chip) })
+      if (items.length > 3) btn.appendChild(node('span', 'aha-calMore', `+${items.length - 3}`))
+      btn.addEventListener('click', () => { state.planSelected = date; renderPlan() })
+      calGrid.appendChild(btn)
     })
-    cal.appendChild(calGrid)
-    container.appendChild(cal)
-    for (const day of days) {
-      const card = node('section', `plan-day${day.label === '今天' ? ' today' : ''}`)
-      const head = node('div', 'plan-day-head')
-      head.append(node('strong', '', day.label), node('span', '', `${day.minutes || 0} 分钟`), node('small', '', day.date))
-      card.appendChild(head)
-      if (!day.items.length) card.appendChild(node('p', 'muted tiny', '留白，或用来补上临时发现的问题。'))
-      for (const item of day.items || []) {
-        const key = `${day.date}:${item.kind}:${item.refId || item.lessonId || item.title}`
-        const done = Boolean(checked[key])
-        const row = node('div', `plan-item${done ? ' is-checked' : ''}`)
-        const check = node('input', 'plan-check'); check.type = 'checkbox'; check.checked = done
-        check.addEventListener('change', () => withBusy(null, async () => {
-          const res = await call('teacher.plan_toggle_item', { key, checked: check.checked })
-          if (res?.ok) { state.planMeta = { ...(state.planMeta || {}), checkedItems: res.checkedItems || {} }; renderPlan() }
-        }))
-        const marker = node('span', `schedule-marker ${item.kind}`)
-        marker.textContent = item.kind === 'review' ? '↻' : item.kind === 'flashcards' ? '▣' : '▶'
-        const copy = node('div', 'schedule-copy')
-        copy.append(marker, node('strong', '', item.title))
-        if (item.courseTitle) copy.appendChild(node('span', '', item.courseTitle))
-        const action = node('button', 'btn small ghost', item.kind === 'lesson' ? '打开' : '去复习')
-        action.addEventListener('click', () => withBusy(action, async () => {
-          if (item.kind === 'lesson' && item.lessonId && item.lessonReady) return startLesson(item.lessonId)
-          if (item.kind === 'lesson' && item.courseId) return openCourse(item.courseId)
-          return switchView('practice')
-        }))
-        row.append(check, copy, node('span', 'schedule-minutes', `${item.minutes || 5} 分钟`), action)
-        card.appendChild(row)
-      }
-      container.appendChild(card)
+    cal.appendChild(calGrid); container.appendChild(cal)
+    const selectedDay = byDay.get(selectedDate) || { date: selectedDate, label: selectedDate, minutes: 0, items: [] }
+    const dayCard = node('section', 'aha-card plan-day-card')
+    dayCard.appendChild(node('b', '', `${selectedDay.label === '今天' ? '今天 · ' : ''}${selectedDay.label || selectedDate} · ${selectedDay.minutes || 0} 分钟`))
+    if (!selectedDay.items?.length) dayCard.appendChild(node('p', 'aha-hint', '这一天还没有安排。'))
+    for (const item of selectedDay.items || []) {
+      const key = `${selectedDay.date}:${item.kind}:${item.refId || item.lessonId || item.title}`
+      const done = Boolean(checked[key])
+      const row = node('div', `plan-item${done ? ' is-checked' : ''}`)
+      const check = node('input', 'plan-check'); check.type = 'checkbox'; check.checked = done
+      check.addEventListener('change', () => withBusy(null, async () => {
+        const res = await call('teacher.plan_toggle_item', { key, checked: check.checked })
+        if (res?.ok) { state.planMeta = { ...(state.planMeta || {}), checkedItems: res.checkedItems || {} }; renderPlan() }
+      }))
+      const marker = node('span', `schedule-marker ${item.kind}`)
+      marker.textContent = item.kind === 'review' ? '↻' : item.kind === 'flashcards' ? '▣' : '▶'
+      const copy = node('div', 'schedule-copy')
+      copy.append(node('strong', '', item.title))
+      if (item.courseTitle) copy.appendChild(node('span', '', item.courseTitle))
+      const action = node('button', 'aha-btn small', item.kind === 'lesson' ? '打开' : '去复习')
+      action.addEventListener('click', () => withBusy(action, async () => {
+        if (item.kind === 'lesson' && item.lessonId && item.lessonReady) return startLesson(item.lessonId)
+        if (item.kind === 'lesson' && item.courseId) return openCourse(item.courseId)
+        return switchView('practice')
+      }))
+      row.append(check, marker, copy, node('span', 'schedule-minutes', `${item.minutes || 5} 分钟`), action)
+      dayCard.appendChild(row)
     }
+    container.appendChild(dayCard)
   }
 
   function metricTile(label, value, note) {
-    const card = node('section', 'metric-card')
-    card.append(node('span', '', label), node('strong', '', value), node('small', '', note))
+    const card = node('section', 'metric-card aha-card')
+    card.append(node('span', 'aha-hint', label), node('strong', '', value), node('small', 'aha-hint', note))
     return card
   }
 
@@ -2335,13 +2411,16 @@ const $all = (selector) => root.querySelectorAll(selector)
 
   function renderProfile() {
     const profile = state.profile || {}
-    if (!$('#profile-form')) return
-    $('#profile-name').value = profile.displayName || ''
-    $('#profile-goals').value = (profile.goals || []).join('\n')
-    $('#profile-preferences').value = (profile.preferences || []).join('\n')
-    $('#profile-strengths').value = (profile.strengths || []).join('\n')
-    $('#profile-weaknesses').value = (profile.weaknesses || []).join('\n')
-    $('#profile-notes').value = profile.notes || ''
+    const form = $('#profile-form')
+    if (!form || !$('#profile-name')) return
+    $('#profile-name').value = profile.displayName || profile.name || ''
+    const listValue = (value) => Array.isArray(value) ? value.join('\n') : String(value || '')
+    $('#profile-goals').value = listValue(profile.goals)
+    $('#profile-strengths').value = listValue(profile.strengths)
+    $('#profile-weaknesses').value = listValue(profile.weaknesses)
+    const pref = profile.preferences
+    $('#profile-preferences').value = Array.isArray(pref) ? pref.join('；') : String(pref?.style || pref || '')
+    $('#profile-notes').value = listValue(profile.notes)
   }
 
   async function saveProfile() {
@@ -2371,15 +2450,199 @@ const $all = (selector) => root.querySelectorAll(selector)
     return Array.isArray(step?.ops) ? step.ops : []
   }
 
+  // Canvas board camera (DSH's Board.jsx): drag to pan, ctrl/⌘+wheel or
+  // buttons to zoom, double-click to fit the page. The camera is stored on
+  // the board element so it survives innerHTML re-renders for playback.
+  const boardCamera = { zoom: 1 }
+
+  function renderBoardCameraButtons(boardHost) {
+    const host = boardHost?.classList?.contains('board-shell') ? boardHost : (boardHost?.parentElement || boardHost)
+    if (!host || !host.classList?.contains('board-shell')) return
+    let bar = host.querySelector('.board-canvas-bar')
+    if (!bar) {
+      bar = node('div', 'board-canvas-bar')
+      bar.title = '拖动平移 · Ctrl/⌘ + 滚轮缩放 · 双击适配页面'
+      bar.setAttribute('role', 'toolbar')
+      bar.setAttribute('aria-label', '白板画布工具')
+      const zoomOut = node('button', '', '−'); zoomOut.type = 'button'; zoomOut.title = '缩小'; zoomOut.setAttribute('aria-label', '缩小')
+      const zoomLabel = node('button', 'board-canvas-zoom', '100%'); zoomLabel.type = 'button'; zoomLabel.title = '重置缩放'
+      const zoomIn = node('button', '', '+'); zoomIn.type = 'button'; zoomIn.title = '放大'; zoomIn.setAttribute('aria-label', '放大')
+      const fit = node('button', '', '适配'); fit.type = 'button'; fit.title = '适配页面'
+      bar.append(zoomOut, zoomLabel, zoomIn, fit)
+      host.appendChild(bar)
+      const world = () => host.querySelector('.aha-canvasWorld, .aha-boardScroll, .board-body')
+      const apply = (zoom, panX, panY) => {
+        boardCamera.zoom = Math.max(0.5, Math.min(2.5, zoom))
+        const w = world(); if (!w) return
+        w.style.transformOrigin = '0 0'
+        w.style.transform = `translate(${panX}px, ${panY}px) scale(${boardCamera.zoom})`
+        host.dataset.zoom = String(boardCamera.zoom)
+        const label = bar.querySelector('.board-canvas-zoom'); if (label) label.textContent = `${Math.round(boardCamera.zoom * 100)}%`
+        try { w.scrollLeft = 0; w.scrollTop = 0 } catch { /* ignore */ }
+      }
+      const reset = () => { boardCamera.zoom = 1; apply(1, 0, 0); host.classList.remove('is-panning') }
+      zoomOut.addEventListener('click', () => { const stateNow = host.__pan || { x: 0, y: 0 }; apply(boardCamera.zoom / 1.15, stateNow.x, stateNow.y) })
+      zoomIn.addEventListener('click', () => { const stateNow = host.__pan || { x: 0, y: 0 }; apply(boardCamera.zoom * 1.15, stateNow.x, stateNow.y) })
+      zoomLabel.addEventListener('click', reset)
+      fit.addEventListener('click', reset)
+    }
+  }
+
+  function installBoardCamera(host) {
+    if (!host || host.__cameraInstalled) return
+    host.__cameraInstalled = true
+    const world = () => host.querySelector('.aha-canvasWorld, .aha-boardScroll, .board-body')
+    const apply = () => {
+      const w = world(); if (!w) return
+      const pan = host.__pan || { x: 0, y: 0 }
+      w.style.transformOrigin = '0 0'
+      w.style.transform = `translate(${pan.x}px, ${pan.y}px) scale(${boardCamera.zoom})`
+      const label = host.querySelector('.board-canvas-zoom'); if (label) label.textContent = `${Math.round(boardCamera.zoom * 100)}%`
+    }
+    host.__cameraApply = apply
+    host.addEventListener('wheel', (event) => {
+      if (!(event.ctrlKey || event.metaKey)) return
+      event.preventDefault()
+      const next = Math.max(0.5, Math.min(2.5, boardCamera.zoom * (event.deltaY < 0 ? 1.12 : 1 / 1.12)))
+      if (Math.abs(next - boardCamera.zoom) < 0.005) return
+      boardCamera.zoom = next
+      apply()
+    }, { passive: false })
+    host.addEventListener('pointerdown', (event) => {
+      if (event.button !== 0 || event.target.closest?.('button,a,input,textarea,select,iframe,.board-canvas-bar')) return
+      host.__drag = { x: event.clientX, y: event.clientY, pan: { ...(host.__pan || { x: 0, y: 0 }) } }
+      host.classList.add('is-panning')
+      try { host.setPointerCapture(event.pointerId) } catch { /* ignore */ }
+    })
+    host.addEventListener('pointermove', (event) => {
+      if (!host.__drag) return
+      const pan = { x: host.__drag.pan.x + event.clientX - host.__drag.x, y: host.__drag.pan.y + event.clientY - host.__drag.y }
+      host.__pan = pan
+      apply()
+    })
+    const endDrag = (event) => { if (!host.__drag) return; host.__drag = null; host.classList.remove('is-panning'); try { host.releasePointerCapture(event.pointerId) } catch { /* ignore */ } }
+    host.addEventListener('pointerup', endDrag)
+    host.addEventListener('pointercancel', endDrag)
+    host.addEventListener('dblclick', () => {
+      boardCamera.zoom = 1; host.__pan = { x: 0, y: 0 }; apply()
+    })
+  }
+
+  function opType(op) { return String(op?.t || op?.type || '').toLowerCase() }
+
+  function normalizeBoardOp(raw) {
+    const type = opType(raw)
+    let op = { ...(raw || {}), t: type }
+    if (type === 'chart' && raw?.chart && typeof raw.chart === 'object') op = { ...op, ...raw.chart, t: 'chart' }
+    if (type === 'plot' && raw?.plot && typeof raw.plot === 'object') op = { ...op, ...raw.plot, t: 'plot' }
+    if (type === 'anim' && raw?.anim && typeof raw.anim === 'object') op = { ...op, ...raw.anim, t: 'anim' }
+    if (type === 'math') op.tex = raw?.tex || raw?.latex || raw?.formula || raw?.text || ''
+    op.t = type
+    return op
+  }
+
+  function boardLines(value, perLine) { return Math.max(1, Math.ceil(String(value ?? '').length / perLine)) }
+
+  function estimateBoardOpHeight(op) {
+    switch (op.t) {
+      case 'title': return 1.6
+      case 'h': return 1.4
+      case 'p': return boardLines(op.text, 26) * 1.05
+      case 'math': { const length = String(op.tex || '').length; return length <= 40 ? 2 : 2 + (Math.ceil(length / 28) - 1) * 1.2 }
+      case 'list': return (op.items || []).reduce((sum, item) => sum + boardLines(item, 24), 0) * 1.05
+      case 'note': return boardLines(op.text, 24) + 1
+      case 'table': return ((op.rows || []).length + 1) * 1.1 + 0.6
+      case 'code': return Math.min(14, String(op.code || '').split('\n').length * 0.8 + 1)
+      case 'svg': case 'chart': return 8.5
+      case 'plot': return (op.equal ? 10 : 9) + (Array.isArray(op.params) ? op.params.length : 0) * 1.1
+      case 'anim': return Math.round((Number(op.height) || 300) / 34)
+      case 'missing': return op.of === 'plot' ? 9 : 8.5
+      default: return 0
+    }
+  }
+
+  // DSH's two-column pages: explicit col/page/title are honored and estimated
+  // heights break columns and pages automatically so nothing runs off the board.
+  function layoutBoardOps(steps) {
+    const pages = []
+    const where = new Map()
+    let page = null
+    let column = 0
+    let used = 0
+    let overflowed = false
+    const newPage = (title = '') => {
+      page = { title, columns: [[], []], titleOp: null }
+      pages.push(page); column = 0; used = 0; overflowed = false
+    }
+    newPage('')
+    ;(steps || []).forEach((step, stepIndex) => {
+      const ops = Array.isArray(step?.ops) ? step.ops : []
+      ops.forEach((rawOp, opIndex) => {
+        const op = normalizeBoardOp(rawOp)
+        if (!op.id) op.id = `s${stepIndex}-o${opIndex}`
+        if (op.t === 'page') {
+          if (page.columns[0].length || page.columns[1].length) newPage(op.title || op.text || '')
+          else page.title = op.title || op.text || page.title
+          where.set(op.id, { page: pages.length - 1, column })
+          return
+        }
+        if (op.t === 'col') {
+          if (column === 0) { column = 1; used = 0 }
+          else if (overflowed) overflowed = false
+          else newPage('')
+          where.set(op.id, { page: pages.length - 1, column })
+          return
+        }
+        if (op.t === 'mark') {
+          if (where.has(op.ref)) where.set(op.id, where.get(op.ref))
+          return
+        }
+        if (op.t === 'title') {
+          if (page.columns[0].length || page.columns[1].length) newPage(op.text || '')
+          else { page.title = op.text || page.title; page.titleOp = op }
+          where.set(op.id, { page: pages.length - 1, column: 0, title: true })
+          return
+        }
+        if (op.t === 'empty') return
+        const height = estimateBoardOpHeight(op)
+        if (used > 0 && used + height > 26) {
+          if (column === 0) { column = 1; used = 0; overflowed = true }
+          else newPage('')
+        }
+        page.columns[column].push({ op, stepIndex, opIndex, id: op.id })
+        where.set(op.id, { page: pages.length - 1, column })
+        used += height
+      })
+    })
+    return { pages, where }
+  }
+
+  function renderBoardMark(mark) {
+    const style = mark.style === 'circle' ? 'aha-markRing' : mark.style === 'box' ? 'aha-markBox' : 'aha-markLine'
+    return node('span', style)
+  }
+
+  function resolvedBoardTheme() {
+    if (state.boardTheme === 'light') return 'light'
+    if (state.boardTheme === 'dark') return 'dark'
+    return globalThis.matchMedia?.('(prefers-color-scheme: light)').matches ? 'light' : 'dark'
+  }
+
   function renderBoard() {
-    if (!$('#board-body')) return
-    const board = $('#board-body')
+    const body = $('#board-body')
+    if (!body) return
+    const boardHost = body.parentElement
+    if (boardHost) {
+      renderBoardCameraButtons(body)
+      installBoardCamera(boardHost)
+      if (boardHost.__cameraApply) boardHost.__cameraApply()
+    }
     const goals = $('#goal-list')
-    clear(board)
+    clear(body)
     clear(goals)
     const session = state.session
     if (!session) {
-      renderEmptyBoard(board)
+      renderEmptyBoard(body)
       $('#next-step').disabled = true
       $('#prev-step').disabled = true
       $('#play-step').disabled = true
@@ -2388,7 +2651,8 @@ const $all = (selector) => root.querySelectorAll(selector)
       return
     }
     const lesson = session.lesson
-    const total = session.totalSteps || lesson.steps?.length || 0
+    const allSteps = Array.isArray(lesson.steps) ? lesson.steps : []
+    const total = session.totalSteps || allSteps.length || 0
     const currentIndex = session.session.currentIndex || 0
     const completed = session.session.state === 'completed'
     const step = completed ? null : session.currentStep
@@ -2397,11 +2661,10 @@ const $all = (selector) => root.querySelectorAll(selector)
     const titleText = completed ? `${lesson.title} · 完成` : (step?.title || lesson.title || 'AI 教师黑板')
     const boardTitle = $('#board-title')
     clear(boardTitle)
-    const titleMark = node('span', '', titleText)
-    boardTitle.appendChild(titleMark)
+    boardTitle.appendChild(node('span', '', titleText))
     $('#classroom-title').textContent = lesson.title || '课堂'
     $('#board-step-chip').textContent = completed ? `${total} / ${total}` : `${Math.min(currentIndex + 1, total)} / ${total}`
-    $('#step-print').textContent = completed ? `${total} / ${total}` : `${Math.min(currentIndex + 1, total)} / ${total}`
+    $('#step-print').textContent = completed ? `第 ${total} / ${total} 步` : `第 ${Math.min(currentIndex + 1, total)} / ${total} 步`
     const captionBar = $('#caption-bar')
     captionBar.replaceChildren()
     appendRich(captionBar, completed ? '这节课的板书已经讲完，可以导出讲义或回看任意一步。' : (step?.say || '老师正在准备板书。'))
@@ -2415,12 +2678,14 @@ const $all = (selector) => root.querySelectorAll(selector)
     $('#prev-step').disabled = completed ? total === 0 : currentIndex <= 0
     $('#play-step').disabled = completed || !session.currentStep
     $('#replay').disabled = completed || !session.currentStep
-    if (completed) board.appendChild(renderCompletion(session))
-    else if (step) {
+
+    if (completed) {
+      body.appendChild(renderCompletion(session))
+    } else if (step) {
       const asides = Array.isArray(session.asides) ? session.asides : []
-      const anchorId = step.aside?.anchorStepId || state.session.session?.currentStepId || step.id
+      const anchorId = step.aside?.anchorStepId || session.session?.currentStepId || step.id
       const related = asides.filter((aside) => aside.anchorStepId === anchorId && Array.isArray(aside.steps) && aside.steps.length)
-        if (step.aside) board.appendChild(node('span', 'aside-badge', `${asideLabel(step.aside.kind)} · 延伸讲解`))
+      if (step.aside) body.appendChild(node('span', 'aside-badge', `${asideLabel(step.aside.kind)} · 延伸讲解`))
       const liveAside = state.asidePreviewId ? asides.find((aside) => aside.id === state.asidePreviewId) : null
       if (liveAside) state.session.asidePreview = liveAside
       if (related.length) {
@@ -2430,10 +2695,10 @@ const $all = (selector) => root.querySelectorAll(selector)
           const open = node('button', 'aside-pill', `${aside.kind === 'reexplain' ? '🔄' : aside.kind === 'challenge' || aside.kind === 'correction' ? '🧐' : '✋'} ${clip(aside.label || asideKindLabel(aside.kind), 28)}`)
           open.type = 'button'
           open.addEventListener('click', () => withBusy(open, async () => {
-            const stepsList = state.session.lesson?.steps || []
-            const hit = stepsList.find((s) => aside.steps && (s.id === aside.steps[0].id || s.id === aside.id))
+            const list = state.session.lesson?.steps || []
+            const hit = list.find((s) => aside.steps && (s.id === aside.steps[0].id || s.id === aside.id))
             if (hit) {
-              const index = stepsList.indexOf(hit)
+              const index = list.indexOf(hit)
               if (index >= 0 && index <= state.session.session.currentIndex) { await seekTo(index); return }
             }
             state.asidePreviewId = aside.id || ''
@@ -2442,21 +2707,100 @@ const $all = (selector) => root.querySelectorAll(selector)
           }))
           before.appendChild(open)
         })
-        board.appendChild(before)
+        body.appendChild(before)
       }
-      const ops = stepOperations(step)
-      let visible = Number.isFinite(state.revealedOps) ? ops.slice(0, state.revealedOps) : ops
-      if (state.boardView === 'pages' && visible.length > 1) {
-        const p = Math.max(0, Math.min(visible.length - 1, state.pageOpIndex || 0))
-        visible = [visible[p]]
+
+      const visibleSteps = allSteps.slice(0, currentIndex + 1)
+      const layout = layoutBoardOps(visibleSteps)
+      const currentOps = stepOperations(step)
+      const revealedLimit = Number.isFinite(state.revealedOps) ? state.revealedOps : Number.POSITIVE_INFINITY
+      const isVisible = (entry) => entry.stepIndex < currentIndex || (entry.stepIndex === currentIndex && entry.opIndex < revealedLimit)
+      const marks = new Map()
+      visibleSteps.forEach((entryStep, stepIndex) => {
+        ;(entryStep.ops || []).forEach((raw, opIndex) => {
+          const op = normalizeBoardOp(raw)
+          if (op.t !== 'mark' || !op.ref || !(stepIndex < currentIndex || (stepIndex === currentIndex && opIndex < revealedLimit))) return
+          const list = marks.get(op.ref) || []
+          list.push({ id: op.id || `s${stepIndex}-o${opIndex}`, style: op.style || 'underline' })
+          marks.set(op.ref, list)
+        })
+      })
+      let activePage = 0
+      currentOps.forEach((raw, index) => {
+        if (index >= revealedLimit) return
+        const id = raw.id || `s${currentIndex}-o${index}`
+        const hit = layout.where.get(id)
+        if (hit) activePage = Math.max(activePage, hit.page)
+      })
+      const pageCount = Math.max(1, layout.pages.length)
+      const pagesView = state.boardView === 'pages'
+      if (state.lastBoardActivePage !== activePage) {
+        state.lastBoardActivePage = activePage
+        state.boardPage = activePage
       }
-      visible.forEach((op, idx) => board.appendChild(renderOp(op, idx === visible.length - 1 && state.playing)))
-      if (!visible.length) {
-        const box = node('div', 'board-empty')
-        box.appendChild(node('strong', '', state.playing ? '老师正在讲解' : '这一页没有板书'))
-        box.appendChild(node('p', '', state.playing ? '本步骤只有讲解文本。' : '按「开讲」播放，或直接进入下一步。'))
-        board.appendChild(box)
+      const shownPage = Math.max(0, Math.min(pageCount - 1, Number.isFinite(state.boardPage) ? state.boardPage : activePage))
+      const shownPages = pagesView
+        ? [layout.pages[shownPage]].filter(Boolean)
+        : layout.pages.filter((_, index) => index <= activePage)
+
+      const boardRoot = node('div', 'aha-board')
+      boardRoot.dataset.theme = resolvedBoardTheme()
+      boardRoot.dataset.font = state.boardFont === 'standard' ? 'standard' : 'hand'
+      boardRoot.dataset.view = pagesView ? 'pages' : 'canvas'
+
+      if (pagesView && pageCount > 1) {
+        const pager = node('div', 'aha-pager')
+        for (let index = 0; index <= Math.max(activePage, shownPage); index += 1) {
+          const button = node('button', '', String(index + 1))
+          button.type = 'button'
+          button.dataset.active = String(index === shownPage)
+          button.setAttribute('aria-label', `第 ${index + 1} 页`)
+          button.addEventListener('click', () => { state.boardPage = index; renderBoard() })
+          pager.appendChild(button)
+        }
+        boardRoot.appendChild(pager)
       }
+
+      const world = node('div', pagesView ? 'aha-boardScroll' : 'aha-canvasWorld')
+      let renderedAny = false
+      shownPages.forEach((pageData, pageOffset) => {
+        const pageIndex = pagesView ? shownPage : layout.pages.indexOf(pageData)
+        const frame = node('section', pagesView ? 'aha-boardPage' : 'aha-frame')
+        frame.dataset.frame = String(pageIndex)
+        if (pageData.title) {
+          const headingTitle = normalizeBoardOp({ ...(pageData.titleOp || {}), t: 'title', text: pageData.title })
+          const h = node('h2', 'aha-boardTitle')
+          const span = node('span')
+          appendRich(span, pageData.title)
+          h.appendChild(span)
+          frame.appendChild(h)
+          renderedAny = true
+        }
+        const cols = node('div', 'aha-cols')
+        pageData.columns.forEach((columnEntries, columnIndex) => {
+          const col = node('div', 'aha-colBody')
+          col.dataset.col = String(columnIndex)
+          columnEntries.forEach((entry) => {
+            if (!isVisible(entry)) return
+            const opMarks = marks.get(entry.id) || marks.get(entry.op.id) || []
+            col.appendChild(renderOp(entry.op, entry.stepIndex === currentIndex && entry.opIndex === Math.min(revealedLimit - 1, currentOps.length - 1), opMarks, Boolean(step.aside)))
+            renderedAny = true
+          })
+          cols.appendChild(col)
+        })
+        frame.appendChild(cols)
+        world.appendChild(frame)
+      })
+      boardRoot.appendChild(world)
+
+      if (!renderedAny) {
+        const hint = node('div', 'board-writing-hint')
+        hint.appendChild(node('strong', '', state.playing ? '老师正在写第一行…' : '老师正在讲解'))
+        hint.appendChild(node('p', '', step.say || '这一步以口述讲解为主，请听老师说完。'))
+        boardRoot.appendChild(hint)
+      }
+      body.appendChild(boardRoot)
+
       if (state.session.asidePreview) {
         const preview = state.session.asidePreview
         const box = node('section', 'aside-preview')
@@ -2468,11 +2812,11 @@ const $all = (selector) => root.querySelectorAll(selector)
         ;(preview.steps || []).forEach((asideStep) => {
           const item = node('article', 'aside-step')
           if (asideStep.title) item.appendChild(node('h4', '', asideStep.title))
-          ;(asideStep.ops || []).forEach((op, idx) => item.appendChild(renderOp(op, idx === (asideStep.ops || []).length - 1)))
+          ;(asideStep.ops || []).forEach((op, index) => item.appendChild(renderOp(normalizeBoardOp(op), index === (asideStep.ops || []).length - 1, [], true)))
           if (asideStep.say) { const asideSay = node('p', 'aside-say'); appendRich(asideSay, asideStep.say); item.appendChild(asideSay) }
           box.appendChild(item)
         })
-        board.appendChild(box)
+        body.appendChild(box)
       }
     }
     renderGoals(lesson, session)
@@ -2641,20 +2985,32 @@ const $all = (selector) => root.querySelectorAll(selector)
       retryHead.appendChild(retryPrompt)
       body.prepend(retryHead)
     }
-    if (check.kind === 'choice') {
+    if (check.kind === 'choice' || check.kind === 'multi') {
       const grid = node('div', 'choice-grid')
       ;(check.options || []).forEach((option, index) => {
         const choice = node('button', 'choice')
         choice.type = 'button'
-        choice.classList.toggle('selected', state.choice === index)
+        if (check.kind === 'multi') {
+          if (!Array.isArray(state.choice)) state.choice = []
+          choice.classList.toggle('selected', state.choice.includes(index))
+        } else {
+          choice.classList.toggle('selected', state.choice === index)
+        }
         const optionCopy = node('span', 'choice-copy')
         appendOption(optionCopy, option)
         choice.append(node('span', 'choice-key', String.fromCharCode(65 + index)), optionCopy)
         choice.addEventListener('click', () => {
-          state.choice = index
-          grid.querySelectorAll('.choice').forEach((item) => item.classList.toggle('selected', item === choice))
+          if (check.kind === 'multi') {
+            if (!Array.isArray(state.choice)) state.choice = []
+            if (state.choice.includes(index)) state.choice = state.choice.filter((value) => value !== index)
+            else state.choice = [...state.choice, index].sort((a, b) => a - b)
+            grid.querySelectorAll('.choice').forEach((item, itemIndex) => item.classList.toggle('selected', state.choice.includes(itemIndex)))
+          } else {
+            state.choice = index
+            grid.querySelectorAll('.choice').forEach((item) => item.classList.toggle('selected', item === choice))
+          }
           const submit = slot.querySelector('.check-actions .btn.primary')
-          if (submit) submit.disabled = false
+          if (submit) submit.disabled = check.kind === 'multi' ? !(Array.isArray(state.choice) && state.choice.length) : state.choice === null
         })
         grid.appendChild(choice)
       })
@@ -2714,6 +3070,7 @@ const $all = (selector) => root.querySelectorAll(selector)
     const submit = node('button', 'btn primary', retry ? '再次提交' : '提交答案')
     submit.type = 'button'
     if (!retry && check.kind === 'choice' && state.choice === null) submit.disabled = true
+    if (!retry && check.kind === 'multi' && !(Array.isArray(state.choice) && state.choice.length)) submit.disabled = true
     submit.addEventListener('click', () => withBusy(submit, () => submitAnswer(check)))
     actions.appendChild(submit)
     if (!retry) {
@@ -2728,13 +3085,14 @@ const $all = (selector) => root.querySelectorAll(selector)
   }
 
   function checkKind(kind) {
-    return { choice: '选择', blank: '填空', number: '计算', short: '简答', work: '过程题' }[kind] || '理解'
+    return { choice: '选择', multi: '多选', blank: '填空', number: '计算', short: '简答', work: '过程题' }[kind] || '理解'
   }
 
   function answerPlaceholder(check) {
     if (check.kind === 'number') return check.unit ? `输入数字（单位：${check.unit}）` : '输入数字或分数'
     if (check.kind === 'blank') return '填写关键词'
     if (check.kind === 'short') return '用自己的话回答'
+    if (check.kind === 'multi') return '选择所有正确选项'
     return '写下你的推导过程'
   }
 
@@ -2742,33 +3100,183 @@ const $all = (selector) => root.querySelectorAll(selector)
     return { question: '举手提问', reexplain: '换个讲法', correction: '订正' }[kind] || '延伸'
   }
 
-  function renderSvgFigure(op, isLatest) {
-    const wrapper = node('div', `board-section board-figure-wrap${isLatest ? ' is-now' : ''}`)
-    const holder = node('div', 'board-svg')
+  // Chart data is normalized the way DSH's board does it: points may be
+  // [x, y] pairs or {x, y} objects, and non-finite values are dropped.
+  function normalizeChartOp(op) {
+    const raw = op.chart && typeof op.chart === 'object' ? { ...op, ...op.chart } : op
+    const cleanPoint = (point) => {
+      if (Array.isArray(point) && point.length >= 2) {
+        const x = Number(point[0]); const y = Number(point[1])
+        return Number.isFinite(x) && Number.isFinite(y) ? [x, y] : null
+      }
+      if (point && typeof point === 'object') {
+        const x = Number(point.x); const y = Number(point.y)
+        return Number.isFinite(x) && Number.isFinite(y) ? [x, y] : null
+      }
+      return null
+    }
+    const series = (Array.isArray(raw.series) ? raw.series : []).slice(0, 12).map((item) => {
+      const source = item && typeof item === 'object' ? item : {}
+      const points = (Array.isArray(source.points) ? source.points : []).slice(0, 400).map(cleanPoint).filter(Boolean)
+      return { name: String(source.name || ''), points }
+    }).filter((item) => item.points.length)
+    const data = (Array.isArray(raw.data) ? raw.data : []).slice(0, 60).map((item) => {
+      if (!item || typeof item !== 'object') return null
+      const value = Number(item.value)
+      if (!Number.isFinite(value)) return null
+      if (item.label !== undefined) return { label: String(item.label), value }
+      if (item.x !== undefined) return { label: String(item.x), value }
+      if (item.name !== undefined) return { label: String(item.name), value }
+      return null
+    }).filter(Boolean)
+    return {
+      kind: ['line', 'bar', 'scatter', 'pie', 'area'].includes(String(raw.kind || '').toLowerCase()) ? String(raw.kind).toLowerCase() : 'line',
+      title: String(raw.title || ''),
+      xLabel: String(raw.xLabel || raw?.x?.label || ''),
+      yLabel: String(raw.yLabel || raw?.y?.label || ''),
+      series, data,
+    }
+  }
+
+  function renderChartFigure(op, isLatest) {
+    const figure = node('div', 'aha-op-figure board-figure-wrap')
     try {
-      const doc = new DOMParser().parseFromString(String(op.svg || ''), 'image/svg+xml')
+      const raw = normalizeChartOp(op)
+      if (!raw.series.length && !raw.data.length) throw new Error('empty chart')
+      const markup = chartSvg(raw)
+      const safe = sanitizeSvg(markup)
+      if (!safe) throw new Error('empty chart')
+      const holder = node('div', 'aha-op-figureInner board-svg board-chart')
+      holder.innerHTML = safe
+      if (isLatest) animateSvgStrokes(holder)
+      figure.appendChild(holder)
+    } catch {
+      figure.appendChild(node('div', 'aha-op-missing board-figure-missing', '图表加载失败，老师会用文字继续讲解。'))
+    }
+    const caption = op.caption || op.title
+    if (caption) figure.appendChild(node('span', 'aha-figCaption caption-op', caption))
+    return figure
+  }
+
+  function renderPlotFigure(op, isLatest) {
+    const raw = op.plot && typeof op.plot === 'object' ? { ...op, ...op.plot } : op
+    const figure = node('div', 'aha-plot board-plot-wrap')
+    try {
+      const normalized = normalizePlot(raw)
+      if (!normalized) throw new Error('invalid plot')
+      const prepared = preparePlot(normalized)
+      if (!prepared) throw new Error('plot cannot be prepared')
+      const values = defaultValues(normalized)
+      const holder = node('div', 'aha-op-figureInner board-svg board-plot')
+      const paint = () => {
+        const safe = sanitizeSvg(plotSvg(normalized, values, { prepared }))
+        if (safe) holder.innerHTML = safe
+      }
+      paint()
+      figure.appendChild(holder)
+      if (normalized.params?.length) {
+        const sliders = node('div', 'aha-plotSliders plot-sliders')
+        normalized.params.forEach((param, index) => {
+          const row = node('label', 'aha-plotSlider plot-slider')
+          const name = node('span', 'aha-plotName plot-slider-name', param.label || param.name)
+          const input = document.createElement('input')
+          input.type = 'range'
+          input.min = String(param.min); input.max = String(param.max); input.step = String(param.step)
+          input.value = String(values[index] ?? param.value)
+          const out = node('span', 'aha-plotValue plot-slider-value', formatPlotValue(values[index] ?? param.value))
+          input.addEventListener('input', () => {
+            values[index] = Number(input.value)
+            out.textContent = formatPlotValue(values[index])
+            paint()
+          })
+          row.append(name, input, out)
+          sliders.appendChild(row)
+        })
+        figure.appendChild(sliders)
+      }
+      if (normalized.caption || normalized.title) figure.appendChild(node('span', 'aha-figCaption caption-op', normalized.caption || normalized.title))
+    } catch {
+      figure.appendChild(node('div', 'aha-op-missing board-figure-missing', '函数图像加载失败，老师会用文字继续讲解。'))
+    }
+    return figure
+  }
+
+  function formatPlotValue(value) {
+    const n = Number(value)
+    if (!Number.isFinite(n)) return ''
+    return Math.abs(n) >= 100 ? n.toFixed(0) : Number(n.toFixed(2)).toString()
+  }
+
+  const animationFrames = new Set()
+  globalThis.addEventListener('message', (event) => {
+    const frame = [...animationFrames].find((item) => item.isConnected && item.contentWindow === event.source)
+    if (!frame) return
+    if (reportedAnimationError(event.data)) {
+      animationFrames.delete(frame)
+      frame.hidden = true
+      const fallback = frame.__animFallback
+      if (fallback) fallback.hidden = false
+      return
+    }
+    const height = reportedAnimationHeight(event.data)
+    if (height) frame.style.height = `${Math.max(Number(frame.__animBase) || 200, Math.min(ANIMATION_MAX_HEIGHT, height))}px`
+  })
+
+  function renderAnimFigure(op, isLatest) {
+    const raw = op.anim && typeof op.anim === 'object' ? { ...op, ...op.anim } : op
+    const figure = node('div', 'aha-op-figure board-figure-wrap')
+    const dark = resolvedBoardTheme() !== 'light'
+    const fallback = node('div', 'aha-op-missing board-figure-missing board-anim-fallback', '动画未能播放，继续用文字讲解。')
+    fallback.hidden = true
+    if (!raw?.html || String(raw.html).length > 64000) {
+      figure.appendChild(node('div', 'aha-op-missing board-figure-missing', '动画内容为空或过大。'))
+      return figure
+    }
+    const base = Math.max(120, Math.min(560, Number(raw.height) || 300))
+    const frame = document.createElement('iframe')
+    frame.className = 'aha-op-anim board-anim'
+    frame.setAttribute('sandbox', 'allow-scripts')
+    frame.setAttribute('referrerpolicy', 'no-referrer')
+    frame.setAttribute('title', op.caption || raw.caption || '板书动画')
+    frame.style.height = `${base}px`
+    frame.__animBase = base
+    frame.__animFallback = fallback
+    frame.srcdoc = animationDocument(String(raw.html), dark ? 'dark' : 'light')
+    animationFrames.add(frame)
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(() => {
+      if (!frame.isConnected) { observer.disconnect(); animationFrames.delete(frame); return }
+      const scaled = Math.round(base * Math.max(0.55, Math.min(1, frame.clientWidth / 560)))
+      if (scaled && frame.style.height !== `${Math.max(base, scaled)}px`) frame.style.height = `${Math.max(scaled, 120)}px`
+    }) : null
+    if (observer) { const mount = () => { if (frame.isConnected) observer.observe(frame); else setTimeout(mount, 40) }; mount() }
+    if (raw.poster) { try { const poster = sanitizeSvg(String(raw.poster)); if (poster) fallback.innerHTML = poster } catch { /* keep text fallback */ } }
+    figure.appendChild(frame)
+    figure.appendChild(fallback)
+    const caption = op.caption || raw.caption
+    if (caption) figure.appendChild(node('span', 'aha-figCaption caption-op', caption))
+    return figure
+  }
+
+  function renderSvgFigure(op, isLatest) {
+    const figure = node('div', 'aha-op-figure board-figure-wrap')
+    try {
+      const safe = sanitizeSvg(String(op.svg || ''))
+      if (!safe) throw new Error('unsafe svg')
+      const doc = new DOMParser().parseFromString(safe, 'image/svg+xml')
       const svg = doc.documentElement
       if (!svg || svg.nodeName.toLowerCase() !== 'svg' || doc.querySelector('parsererror')) throw new Error('bad svg')
-      ;[...svg.querySelectorAll('script,foreignObject,iframe,object,embed,style,link,image,use')].forEach((el) => el.remove())
-      ;[...svg.querySelectorAll('*')].forEach((el) => {
-        ;[...el.attributes].forEach((attr) => {
-          const name = attr.name.toLowerCase()
-          const value = String(attr.value)
-          if (name.startsWith('on') || /(?:javascript:|data:|url\(|expression\(|@import|<|>)/i.test(value) && !/^url\(\s*#[\w-]+\s*\)$/i.test(value.trim())) el.removeAttribute(attr.name)
-          if ((name === 'href' || name === 'xlink:href') && !/^#[\w-]+$/.test(value.trim())) el.removeAttribute(attr.name)
-        })
-      })
       svg.classList.add('board-figure-svg')
       svg.setAttribute('role', 'img')
       svg.setAttribute('aria-label', op.caption || '板书示意图')
+      const holder = node('div', 'aha-op-figureInner board-svg')
       holder.appendChild(document.importNode(svg, true))
-      wrapper.appendChild(holder)
+      figure.appendChild(holder)
       if (isLatest) animateSvgStrokes(holder)
     } catch {
-      wrapper.appendChild(node('div', 'board-figure-missing', '图示加载失败，老师会用文字继续讲解。'))
+      figure.appendChild(node('div', 'aha-op-missing board-figure-missing', '图示加载失败，老师会用文字继续讲解。'))
     }
-    if (op.caption) wrapper.appendChild(node('span', 'caption-op', op.caption))
-    return wrapper
+    if (op.caption) figure.appendChild(node('span', 'aha-figCaption caption-op', op.caption))
+    return figure
   }
 
   function animateSvgStrokes(holder) {
@@ -2781,84 +3289,77 @@ const $all = (selector) => root.querySelectorAll(selector)
       try { length = shape.getTotalLength() } catch { length = 0 }
       if (!length) return
       try {
-        const duration = 650
-        const delay = Math.min(420, index * 110)
-        shape.style.strokeDasharray = `${length}`
-        shape.style.strokeDashoffset = `${length}`
+        const duration = 650; const delay = Math.min(420, index * 110)
+        shape.style.strokeDasharray = `${length}`; shape.style.strokeDashoffset = `${length}`
         shape.getBoundingClientRect()
         shape.style.transition = `stroke-dashoffset ${duration}ms ease ${delay}ms`
         shape.style.strokeDashoffset = '0'
         setTimeout(() => { shape.style.strokeDasharray = ''; shape.style.strokeDashoffset = ''; shape.style.transition = '' }, duration + delay + 30)
-      } catch { /* SVG animation is best effort. */ }
+      } catch { /* best effort */ }
     })
   }
 
-  function renderOp(op, isLatest = false) {
-    const type = op.type || op.t
-    if (type === 'title' || type === 'h' || type === 'p' || type === 'note') {
-      const section = node('div', `board-section${type === 'note' ? ' note-op' : ''}${isLatest ? ' is-now' : ''}`)
-      if (type === 'title' || type === 'h') {
-        const title = node(type === 'title' ? 'h2' : 'h4')
-        appendRich(title, op.text)
-        section.appendChild(title)
-      } else {
-        const paragraph = node('p')
-        appendRich(paragraph, op.text)
-        section.appendChild(paragraph)
-      }
-      return section
+  function renderOp(rawOp, isLatest = false, marks = [], isAside = false) {
+    const op = normalizeBoardOp(rawOp)
+    const type = op.t
+    if (!type || type === 'mark' || type === 'col' || type === 'page' || type === 'empty') return document.createDocumentFragment()
+    const wrapper = node('div', `aha-op board-section aha-op-${type}${isLatest ? ' is-now' : ''}`)
+    wrapper.dataset.t = type
+    wrapper.dataset.op = op.id || ''
+    if (isLatest) wrapper.dataset.now = 'true'
+    if (isAside) wrapper.dataset.aside = 'true'
+    if (op.at !== undefined) wrapper.dataset.at = String(op.at)
+    if (type === 'missing') {
+      const label = op.of === 'anim' ? '动画未能播放，继续用文字讲解。' : '图示暂时无法绘制，老师会用文字继续讲解。'
+      const missing = node('div', 'aha-op-missing')
+      const head = node('div', 'aha-op-missingHead'); head.append(node('span', '', '⚠'), node('span', '', label))
+      missing.appendChild(head)
+      if (op.caption) { const cap = node('div', 'aha-figCaption'); appendRich(cap, op.caption); missing.appendChild(cap) }
+      if (op.formula) missing.appendChild(node('code', 'aha-op-missingFormula', op.formula))
+      wrapper.appendChild(missing)
     }
-    if (type === 'math') {
-      const formula = node('div', `formula${isLatest ? ' is-now' : ''}`)
-      appendFormula(formula, op.tex || op.text || '')
-      if (op.caption) formula.appendChild(node('span', 'caption-op', op.caption))
-      return formula
-    }
-    if (type === 'list') {
-      const list = node(op.ordered ? 'ol' : 'ul', `board-section${isLatest ? ' is-now' : ''}`)
-      for (const item of op.items || []) {
-        const row = document.createElement('li')
-        appendRich(row, item)
-        list.appendChild(row)
-      }
-      return list
-    }
-    if (type === 'table') {
-      const wrapper = node('div', `board-section${isLatest ? ' is-now' : ''}`)
-      const table = node('table', 'board-table')
-      ;(op.rows || []).forEach((row, rowIndex) => {
+    else if (type === 'chart') wrapper.appendChild(renderChartFigure(op, isLatest))
+    else if (type === 'plot') wrapper.appendChild(renderPlotFigure(op, isLatest))
+    else if (type === 'anim') wrapper.appendChild(renderAnimFigure(op, isLatest))
+    else if (type === 'svg') wrapper.appendChild(renderSvgFigure(op, isLatest))
+    else if (type === 'title' || type === 'h' || type === 'p' || type === 'note') {
+      const textValue = String(op.text ?? op.content ?? '')
+      if (!textValue.trim()) return document.createDocumentFragment()
+      const inner = type === 'note' ? node('div', 'aha-op-note note-op') : type === 'h' ? node('div', 'aha-op-h') : type === 'title' ? node('div', 'aha-op-h aha-op-title') : node('div', 'aha-op-p')
+      if (type === 'note') { inner.dataset.tone = op.tone || 'key'; inner.classList.add(`note-${op.tone || 'key'}`) }
+      if (type === 'h') { const span = node('span'); appendRich(span, textValue); inner.appendChild(span) }
+      else appendRich(inner, textValue)
+      wrapper.appendChild(inner)
+    } else if (type === 'math') {
+      const tex = op.tex || op.latex || op.formula || op.text || ''
+      if (!String(tex).trim()) return document.createDocumentFragment()
+      const inner = node('div', 'aha-op-math formula')
+      appendFormula(inner, tex)
+      if (op.caption) inner.appendChild(node('span', 'aha-figCaption caption-op', op.caption))
+      wrapper.appendChild(inner)
+    } else if (type === 'list') {
+      const list = node(op.ordered ? 'ol' : 'ul', 'aha-op-list board-list')
+      ;(op.items || []).forEach((item) => { const li = document.createElement('li'); appendRich(li, item); list.appendChild(li) })
+      wrapper.appendChild(list)
+    } else if (type === 'table') {
+      const table = node('table', 'aha-op-table board-table')
+      let rows = Array.isArray(op.rows) ? op.rows : []
+      if (Array.isArray(op.head) && op.head.length) rows = [op.head, ...rows]
+      rows.forEach((row, rowIndex) => {
         const tr = document.createElement('tr')
-        for (const cell of row) {
-          const td = document.createElement(rowIndex === 0 ? 'th' : 'td')
-          appendRich(td, cell)
-          tr.appendChild(td)
-        }
+        ;(row || []).forEach((cell) => { const td = document.createElement(rowIndex === 0 ? 'th' : 'td'); appendRich(td, cell); tr.appendChild(td) })
         table.appendChild(tr)
       })
       wrapper.appendChild(table)
-      if (op.caption) wrapper.appendChild(node('span', 'caption-op', op.caption))
-      return wrapper
+      if (op.caption) wrapper.appendChild(node('span', 'aha-figCaption caption-op', op.caption))
+    } else if (type === 'code') {
+      const pre = node('pre', 'aha-op-code board-code', op.code || op.text || '')
+      if (op.lang) pre.dataset.lang = String(op.lang)
+      wrapper.appendChild(pre)
+      if (op.caption) wrapper.appendChild(node('span', 'aha-figCaption caption-op', op.caption))
     }
-    if (type === 'code') {
-      const wrapper = node('div', `board-section${isLatest ? ' is-now' : ''}`)
-      wrapper.appendChild(node('pre', 'board-code', op.code || op.text || ''))
-      if (op.caption) wrapper.appendChild(node('span', 'caption-op', op.caption))
-      return wrapper
-    }
-    if (type === 'svg' && op.svg) return renderSvgFigure(op, isLatest)
-    if (type === 'page') {
-      const wrapper = node('div', 'board-section page-break')
-      wrapper.appendChild(node('div', 'page-rule'))
-      if (op.title || op.text) wrapper.appendChild(node('h4', '', op.title || op.text))
-      return wrapper
-    }
-    if (type === 'col') {
-      const wrapper = node('div', `board-section board-col${isLatest ? ' is-now' : ''}`)
-      ;(op.items || []).forEach((item) => wrapper.appendChild(node('p', '', item)))
-      return wrapper
-    }
-    if (type === 'mark' && op.text) return node('div', 'note-op', op.text)
-    return document.createDocumentFragment()
+    for (const mark of marks) wrapper.appendChild(renderBoardMark(mark))
+    return wrapper
   }
 
   async function startLesson(lessonId, options = {}) {
@@ -2880,7 +3381,12 @@ const $all = (selector) => root.querySelectorAll(selector)
     state.hintsShown = 0
     state.revealedOps = Number.POSITIVE_INFINITY
     state.pageOpIndex = 0
+    state.boardPage = 0
+    state.lastBoardActivePage = -1
     state.checkExplanation = ''
+    const boardShell = $('#board-body')?.parentElement
+    if (boardShell) { boardShell.__pan = { x: 0, y: 0 }; boardShell.__cameraApply?.() }
+    boardCamera.zoom = 1
     switchView('classroom')
     closeClassMenus()
     renderBoard()
@@ -2901,8 +3407,10 @@ const $all = (selector) => root.querySelectorAll(selector)
 
   async function submitAnswer(check) {
     let answer
-    if (check.kind === 'choice') {
-      if (state.choice === null) return showToast('先选择一个答案')
+    if (check.kind === 'choice' || check.kind === 'multi') {
+      if (check.kind === 'multi') {
+        if (!Array.isArray(state.choice) || !state.choice.length) return showToast('至少选择一个答案')
+      } else if (state.choice === null) return showToast('先选择一个答案')
       answer = state.choice
     } else {
       const input = $('#check-answer')
@@ -3000,7 +3508,7 @@ const $all = (selector) => root.querySelectorAll(selector)
   function updatePlayButton() {
     const button = $('#play-step')
     if (!button) return
-    button.textContent = state.playing ? '❚❚ 暂停' : '▶ 开讲'
+    button.textContent = state.playing ? '⏸ 暂停' : '▶ 播放'
   }
 
   function beginPlayback(withVoice = true) {
@@ -3014,30 +3522,43 @@ const $all = (selector) => root.querySelectorAll(selector)
     stopPlayback()
     const step = state.session.currentStep
     state.playing = true
-    state.revealedOps = 0
-    renderBoard()
     const ops = stepOperations(step)
+    state.revealedOps = ops.length ? 1 : 0
+    renderBoard()
     const speed = Number($('#speed').value) || 1
-    const visibleOps = state.boardView === 'pages' ? [ops[state.pageOpIndex || 0] || ops[0]].filter(Boolean) : ops
-    const interval = Math.max(480, Math.min(2200, ((step.say?.length || 40) * 60) / Math.max(1, Math.min(visibleOps.length, 8)) / speed))
-    let revealed = 0
+    // DSH ops carry "at" = 0-based sentence index. Reveal each op when its
+    // sentence starts so the writing follows the narration; fall back to a
+    // steady per-op interval for older lessons without "at".
+    const sentences = String(step.say || '').split(/(?<=[。！？；.!?;])/).map((x) => x.trim()).filter(Boolean)
+    const sentenceCount = Math.max(1, sentences.length)
+    const owner = (op, index) => Number.isFinite(Number(op?.at)) && op.at !== null && op.at !== undefined ? Math.max(0, Math.min(sentenceCount - 1, Number(op.at))) : Math.min(sentenceCount - 1, Math.floor(index * sentenceCount / Math.max(1, ops.length)))
+    const atForOp = ops.map((op, idx) => owner(op, idx))
+    const sentenceDuration = Math.max(320, Math.min(2400, ((step.say?.length || 40) * 60) / sentenceCount / speed))
+    let sentence = 0
+    const revealBySentence = () => {
+      let count = 1
+      for (let i = 0; i < ops.length; i += 1) if (atForOp[i] <= sentence) count = i + 1
+      state.revealedOps = count
+      renderBoard()
+    }
     if (ops.length) {
       playbackTimer = setInterval(() => {
         if (!state.playing) return
-        revealed += 1
-        state.revealedOps = revealed
-        state.pageOpIndex = revealed - 1
-        renderBoard()
-        if (revealed >= ops.length) {
-          clearInterval(playbackTimer)
-          playbackTimer = null
-          playbackFinishTimer = setTimeout(() => {
-            state.playing = false
-            state.revealedOps = Number.POSITIVE_INFINITY
-            renderBoard()
-          }, 900 / speed)
+        if (sentence < sentenceCount - 1) {
+          sentence += 1
+          revealBySentence()
+          return
         }
-      }, interval)
+        clearInterval(playbackTimer)
+        playbackTimer = null
+        state.revealedOps = ops.length
+        renderBoard()
+        playbackFinishTimer = setTimeout(() => {
+          state.playing = false
+          state.revealedOps = Number.POSITIVE_INFINITY
+          renderBoard()
+        }, 900 / speed)
+      }, sentenceDuration)
     } else {
       playbackFinishTimer = setTimeout(() => {
         state.playing = false
@@ -3099,7 +3620,7 @@ const $all = (selector) => root.querySelectorAll(selector)
   }
 
   function jobLabel(status) {
-    return { running: '进行中', completed: '已完成', failed: '生成失败', canceled: '已取消', interrupted: '已中断，可继续' }[status] || status || '任务状态'
+    return { running: '进行中', completed: '已完成', failed: '生成失败', canceled: '已取消', interrupted: '已中断，可继续', superseded: '已由新任务接管' }[status] || status || '任务状态'
   }
 
   function jobProgressPercent(job) {
@@ -3120,24 +3641,25 @@ const $all = (selector) => root.querySelectorAll(selector)
 
   function currentJobPanelHost() {
     if (state.view === 'course') return $('#course-job-panel') || $('#handoff-note')
-    return $('#handoff-note') || $('#course-job-panel')
+    if (state.view === 'home') return $('#home-job-panel') || $('#handoff-note')
+    return $('#global-job-panel') || $('#handoff-note') || $('#course-job-panel')
   }
 
   function renderJobPanel(container = currentJobPanelHost()) {
     if (!container) return
     const job = state.job
-    if (!job || !job.id) {
-      for (const host of [$('#handoff-note'), $('#course-job-panel')]) {
-        if (!host) continue
+    const allHosts = [$('#handoff-note'), $('#course-job-panel'), $('#home-job-panel'), $('#global-job-panel'), $('#paper-create-job')].filter(Boolean)
+    if (!job || !job.id || job.status === 'completed') {
+      for (const host of allHosts) {
         host.hidden = true
         clear(host)
       }
       return
     }
-    for (const host of [$('#handoff-note'), $('#course-job-panel')]) {
-      if (host && host !== container) {
+    for (const host of allHosts) {
+      if (host !== container) {
         host.hidden = true
-        if (host.dataset.role === 'job-panel') clear(host)
+        clear(host)
       }
     }
     container.dataset.role = 'job-panel'
@@ -3147,7 +3669,7 @@ const $all = (selector) => root.querySelectorAll(selector)
     const head = node('div', 'job-head')
     const copy = node('div', 'job-copy')
     copy.appendChild(node('strong', '', job.label || jobLabel(job.status)))
-    const phaseLine = [job.phase ? `阶段 ${job.phase}` : '', job.total ? `${job.done || 0}/${job.total}` : '', jobElapsedLabel(job)].filter(Boolean).join(' · ')
+    const phaseLine = [job.phase ? `阶段 ${job.phase}` : '', job.total ? `${job.done || 0}/${job.total}` : '', jobElapsedLabel(job), job.retryCount ? `自动续跑 ${job.retryCount}/${job.retryLimit || 2}` : ''].filter(Boolean).join(' · ')
     if (phaseLine) copy.appendChild(node('span', 'job-meta', phaseLine))
     head.appendChild(copy)
     const status = node('span', `status-badge job-status ${job.status || 'running'}`, jobLabel(job.status))
@@ -3258,7 +3780,7 @@ const $all = (selector) => root.querySelectorAll(selector)
         total: Number(result.total) || skeleton.length || 0,
         elapsedMs: result.job?.elapsedMs || state.job?.elapsedMs || 0,
         error: result.error || '',
-        label: finished ? '系统课蓝图已全部展开' : `第 ${stageDone}/${Number(result.total) || skeleton.length} 单元已完成`,
+        label: finished ? '课程蓝图已全部展开' : `第 ${stageDone}/${Number(result.total) || skeleton.length} 单元已完成`,
         preview: {
           title: result.course.title, unit: unitTitle,
           units: skeleton.map((unit) => unit.title || '未命名单元'),
@@ -3279,7 +3801,7 @@ const $all = (selector) => root.querySelectorAll(selector)
       const skeleton = before?.skeleton || []
       const done = before?.units?.length || 0
       if (skeleton.length && done >= skeleton.length) {
-        state.job = { ...(state.job || {}), id: state.job?.id || `expand-${courseId}`, courseId, kind: 'expand', status: 'completed', phase: 'done', label: '系统课蓝图已全部展开', done, total: skeleton.length }
+        state.job = { ...(state.job || {}), id: state.job?.id || `expand-${courseId}`, courseId, kind: 'expand', status: 'completed', phase: 'done', label: '课程蓝图已全部展开', done, total: skeleton.length }
         renderJobPanel()
         return { ok: true, course: before, complete: true }
       }
@@ -3288,7 +3810,7 @@ const $all = (selector) => root.querySelectorAll(selector)
       state.job = {
         ...(state.job || {}), id: state.job?.id || `expand-${courseId}`, courseId, kind: 'expand', status: 'running',
         phase: 'expand', done, total: skeleton.length || 1, label: `正在逐单元展开（${done + 1}/${skeleton.length || '?'}）`,
-        startedAt: Date.now(), partial: '', error: '', preview: { title: before?.title || '', units: skeleton.map((unit) => unit.title), expandedUnits: done },
+        startedAt: Date.now(), partial: '', error: '', retryCount: 0, retryLimit: 2, preview: { title: before?.title || '', units: skeleton.map((unit) => unit.title), expandedUnits: done },
       }
       renderJobPanel()
       let result = null
@@ -3298,9 +3820,20 @@ const $all = (selector) => root.querySelectorAll(selector)
         requestJobId = `expand-${courseId}-${done + 1}-${Date.now()}`
         state.job = { ...state.job, id: requestJobId }
         renderJobPanel()
-        result = await call('teacher.craft_expand', { courseId }, {
+        result = await retryTransientJob(async () => {
+          const response = await call('teacher.craft_expand', { courseId }, {
+            signal: controller.signal,
+            onEvent: (event) => applyJobEvent(null, event),
+          })
+          if (response?.ok === false && isTransientJobError(new Error(response.error || ''))) throw new Error(response.error || '单元展开连接已中断')
+          return response
+        }, {
+          attempts: 2,
           signal: controller.signal,
-          onEvent: (event) => applyJobEvent(null, event),
+          onRetry: (attempt) => {
+            state.job = { ...(state.job || {}), status: 'running', phase: 'retrying', retryCount: attempt, retryLimit: 2, error: '', label: `模型响应较慢，正在自动继续第 ${done + 1}/${skeleton.length || '?'} 单元（${attempt}/2）` }
+            renderJobPanel()
+          },
         })
       } catch (error) {
         if (signal.aborted) return { ok: false, canceled: true }
@@ -3325,7 +3858,7 @@ const $all = (selector) => root.querySelectorAll(selector)
       updateExpandingCourse(result, { keepRunning: moreUnits && batchWillContinue })
       expanded += 1
       if (result.complete || result.remaining === 0) {
-        state.job = { ...(state.job || {}), status: 'completed', phase: 'done', label: '系统课蓝图已全部展开', done: result.done, total: result.total }
+        state.job = { ...(state.job || {}), status: 'completed', phase: 'done', label: '课程蓝图已全部展开', done: result.done, total: result.total }
         renderJobPanel()
         return result
       }
@@ -3359,6 +3892,80 @@ const $all = (selector) => root.querySelectorAll(selector)
     showToast('已停止当前生成，已完成内容已保存。')
   }
 
+  function parseRawResult(raw) {
+    if (typeof raw !== 'string' || !raw.trim()) return raw
+    try { return JSON.parse(raw) } catch { return raw }
+  }
+
+  function extractJobResult(result) {
+    if (!result) return null
+    if (result.complete && result.job?.result) return parseRawResult(result.job.result)
+    if (result.result && typeof result.result === 'object') return result.result
+    if (result.job?.result) return parseRawResult(result.job.result)
+    return result
+  }
+
+  function jobResultOf(res) {
+    const direct = extractJobResult(res)
+    return direct || res
+  }
+
+  async function runDurableJob(method, params, options = {}) {
+    if (state.jobAbort && !state.jobAbort.signal.aborted) state.jobAbort.abort()
+    const controller = new AbortController()
+    state.jobAbort = controller
+    const queued = await call(method, { ...params, async: true })
+    if (signal.aborted) return null
+    if (queued?.ok === false) throw new Error(queued.error || '生成任务未能创建')
+    const job = queued?.job
+    if (!job?.id) {
+      // Compatibility with hosts/mocks that still answer synchronously.
+      if (queued && (queued.item || queued.id || queued.cards || queued.lesson || queued.paper || queued.course || queued.ok === true)) return jobResultOf(queued)
+      throw new Error('生成任务没有返回可继续的任务 ID')
+    }
+    state.job = { ...job, status: 'running', phase: job.phase || 'queued', startedAt: Date.now(), partial: '', error: '' }
+    renderJobPanel()
+    try {
+      let activeJobId = job.id
+      const result = await retryTransientJob(async () => {
+        const response = await call('teacher.job_resume', { jobId: activeJobId }, {
+          signal: controller.signal,
+          onEvent: (event) => {
+            const rawId = event?.data?.jobId || event?.jobId
+            if (rawId && /^job[-_]/.test(String(rawId))) activeJobId = String(rawId)
+            applyJobEvent(activeJobId, event)
+          },
+        })
+        if (response?.ok === false && isTransientJobError(new Error(response.error || ''))) throw new Error(response.error || '生成连接已中断')
+        return response
+      }, {
+        attempts: 2,
+        signal: controller.signal,
+        onRetry: (attempt) => {
+          state.job = { ...(state.job || {}), id: activeJobId, status: 'running', phase: 'retrying', retryCount: attempt, retryLimit: 2, error: '', label: `模型响应较慢，正在自动继续生成（${attempt}/2）` }
+          renderJobPanel()
+        },
+      })
+      if (signal.aborted) return null
+      if (result?.ok === false) { state.job = { ...(state.job || {}), ...result.job, status: 'failed', error: result.error || '生成失败' }; renderJobPanel(); throw new Error(result.error || '生成失败') }
+      state.job = { ...(state.job || {}), ...(result?.job || {}), status: 'completed', label: options.doneLabel || '已完成' }
+      renderJobPanel()
+      return jobResultOf(result)
+    } catch (error) {
+      if (signal.aborted) return null
+      if (controller.signal.aborted || error?.name === 'AbortError') {
+        state.job = { ...(state.job || {}), status: 'canceled', label: '已取消生成，进度已保留', error: '已停止生成' }
+        renderJobPanel()
+        return null
+      }
+      state.job = { ...(state.job || {}), status: 'failed', label: '生成失败', error: error.message }
+      renderJobPanel()
+      throw error
+    } finally {
+      if (state.jobAbort === controller) state.jobAbort = null
+    }
+  }
+
   async function resumeJobOnce(job = state.job) {
     if (!job?.id) return null
     const controller = new AbortController()
@@ -3366,12 +3973,29 @@ const $all = (selector) => root.querySelectorAll(selector)
     state.job = { ...job, status: 'running', phase: 'resuming', label: '正在继续未完成的生成', error: '', startedAt: Date.now() }
     renderJobPanel()
     try {
-      const params = /^job[-_]/.test(String(job.id))
-        ? { jobId: job.id }
-        : { courseId: job.courseId || '', kind: job.kind || '' }
-      const result = await call('teacher.job_resume', params, {
+      let activeJobId = job.id
+      const result = await retryTransientJob(async () => {
+        const targetId = state.job?.id && /^job[-_]/.test(String(state.job.id)) ? state.job.id : activeJobId
+        const params = /^job[-_]/.test(String(targetId))
+          ? { jobId: targetId }
+          : { courseId: job.courseId || '', kind: job.kind || '' }
+        const response = await call('teacher.job_resume', params, {
+          signal: controller.signal,
+          onEvent: (event) => {
+            const rawId = event?.data?.jobId || event?.jobId
+            if (rawId && /^job[-_]/.test(String(rawId))) activeJobId = String(rawId)
+            applyJobEvent(activeJobId, event)
+          },
+        })
+        if (response?.ok === false && isTransientJobError(new Error(response.error || ''))) throw new Error(response.error || '继续生成连接已中断')
+        return response
+      }, {
+        attempts: 2,
         signal: controller.signal,
-        onEvent: (event) => applyJobEvent(null, event),
+        onRetry: (attempt) => {
+          state.job = { ...(state.job || job), id: activeJobId, status: 'running', phase: 'retrying', retryCount: attempt, retryLimit: 2, error: '', label: `模型响应较慢，正在自动继续生成（${attempt}/2）` }
+          renderJobPanel()
+        },
       })
       if (result?.job) state.job = { ...(state.job || job), ...result.job, preview: result.job.preview || state.job?.preview }
       if (result?.course) state.course = result.course
@@ -3522,17 +4146,28 @@ const $all = (selector) => root.querySelectorAll(selector)
       // The UI then chooses the next explicit model stage (blueprint or skeleton).
       let current = result
       if ((result.job?.kind === 'questions' || result.job?.kind === 'start') && result.skipQuestions) {
-        const blueprintJobId = `blueprint-${Date.now()}`
+        const skeletonJobId = `skeleton-${Date.now()}`
         state.job = {
-          id: blueprintJobId, courseId: course.id, kind: 'blueprint', status: 'running',
-          phase: 'blueprint', done: 0, total: 1, label: '正在设计课程蓝图', partial: '', preview: null, startedAt: Date.now(), error: '',
+          id: skeletonJobId, courseId: course.id, kind: 'skeleton', status: 'running',
+          phase: 'skeleton', done: 0, total: 1, label: '正在设计课程骨架', partial: '', preview: null, startedAt: Date.now(), error: '',
         }
         renderJobPanel()
         const bpController = new AbortController()
         state.jobAbort = bpController
         try {
-          current = await call('teacher.craft_blueprint', { courseId: course.id, size: 'standard', timeline: 'balanced', weeklyMinutes: 180 }, {
-            signal: bpController.signal, onEvent: (event) => applyJobEvent(null, event),
+          current = await retryTransientJob(async () => {
+            const response = await call('teacher.craft_skeleton', { courseId: course.id, size: 'standard', timeline: 'balanced', weeklyMinutes: 180 }, {
+              signal: bpController.signal, onEvent: (event) => applyJobEvent(null, event),
+            })
+            if (response?.ok === false && isTransientJobError(new Error(response.error || ''))) throw new Error(response.error || '课程骨架连接已中断')
+            return response
+          }, {
+            attempts: 2,
+            signal: bpController.signal,
+            onRetry: (attempt) => {
+              state.job = { ...(state.job || {}), status: 'running', phase: 'retrying', retryCount: attempt, retryLimit: 2, error: '', label: `模型响应较慢，正在自动继续生成课程骨架（${attempt}/2）` }
+              renderJobPanel()
+            },
           })
         } catch (error) {
           if (signal.aborted) return
@@ -3546,23 +4181,23 @@ const $all = (selector) => root.querySelectorAll(selector)
         if (current?.job) state.job = { ...(state.job || {}), ...current.job, preview: current.job.preview || state.job?.preview }
         if (current?.ok === false) {
           renderJobPanel()
-          showToast(current.error || '蓝图没有生成成功，草稿已保留')
+          showToast(current.error || '课程骨架没有生成成功，草稿已保留')
           await refreshAll()
           return
         }
         if (current?.course) state.course = current.course
-        await refreshAll()
-      }
-      if (current.course?.settings?.size === 'system' && current.course?.status === 'skeleton') {
-        updateExpandingCourse(current)
-        await expandSystemCourse(current.course.id, current.remaining > 0 ? 1 : 0)
+        updateExpandingCourse(current, { keepRunning: true })
+        const expanded = await expandSystemCourse(course.id, 0)
         await refreshAll()
         if (state.course) {
           state.courseTab = 'outline'
+          state.courseProposal = null
           renderCourseDetail()
           switchView('course')
         }
-        showToast('系统课骨架已生成，已展开首个单元；可继续展开余下单元。')
+        if (expanded?.canceled) showToast('已停止生成，已完成的单元已保存，可以随时继续。')
+        else if (expanded?.ok === false) showToast(expanded.error || '课程骨架已保存，可稍后继续展开。')
+        else showToast('课程蓝图已生成，请看大纲后确认开课。')
         return
       }
       if (current.course?.id) {
@@ -3609,11 +4244,11 @@ const $all = (selector) => root.querySelectorAll(selector)
     const button = $('#send-classroom-request')
     if (button) { button.disabled = true; button.textContent = '老师正在写旁支…' }
     try {
-      const result = await call('teacher.lesson_aside', {
+      const result = await runDurableJob('teacher.lesson_aside', {
         lessonId, anchorStepId, kind, prompt,
         style,
-      })
-      if (signal.aborted) return
+      }, { doneLabel: '旁支讲解已追加' })
+      if (signal.aborted || !result) return
       if (result?.ok === false) throw new Error(result.error || '老师暂时没能生成旁支')
       if (input) input.value = ''
       if (result?.aside) {
@@ -3669,8 +4304,8 @@ const $all = (selector) => root.querySelectorAll(selector)
 
   function applyDisplayPrefs() {
     const rootEl = root.querySelector('.plugin-root') || root
-    rootEl.classList.toggle('theme-light', state.boardTheme === 'light')
-    rootEl.classList.toggle('theme-dark', state.boardTheme !== 'light')
+    rootEl.classList.toggle('theme-light', resolvedBoardTheme() === 'light')
+    rootEl.classList.toggle('theme-dark', resolvedBoardTheme() !== 'light')
     rootEl.dataset.textSize = state.textSize || 'normal'
     rootEl.dataset.boardFont = state.boardFont || 'hand'
     rootEl.dataset.boardView = state.boardView || 'canvas'
@@ -3938,7 +4573,7 @@ const $all = (selector) => root.querySelectorAll(selector)
       const scoreStrong = node('strong', '', `${score} / ${paper.totalPoints || 100}`)
       const sub = node('span', '', `${paper.finished ? '已完成 · ' : ''}已作答 ${answered}/${paper.items.length} 题${paper.needsReview ? ` · ${paper.needsReview} 题待老师复核` : ''}`)
       const retry = node('button', 'btn small ghost', '再做一次'); retry.type = 'button'
-      retry.addEventListener('click', () => withBusy(retry, async () => { const res = await call('teacher.paper_create', { examId: paper.examId || undefined, courseId: paper.courseId, count: paper.items.length, minutes: paper.requestedMinutes }); if (res?.ok) { state.paperRun = null; state.paperReveal = false; switchView('exam'); await loadPapers() } }))
+      retry.addEventListener('click', () => withBusy(retry, async () => { const res = await runDurableJob('teacher.paper_create', { examId: paper.examId || undefined, courseId: paper.courseId, count: paper.items.length, minutes: paper.requestedMinutes }, { doneLabel: '模拟卷已生成' }); if (res?.ok) { state.paperRun = null; state.paperReveal = false; switchView('exam'); await loadPapers() } }))
       summary.append(scoreStrong, sub, retry)
       body.appendChild(summary)
     }
@@ -4054,31 +4689,101 @@ const $all = (selector) => root.querySelectorAll(selector)
     const version = $('#setting-version')
     if (version) version.textContent = state.dashboard?.status?.version || '0.5.0'
     const storage = $('#setting-storage')
-    if (storage) storage.textContent = `SQLite · schema ${state.dashboard?.status?.databaseSchema || 6}`
+    if (storage) storage.textContent = `SQLite · schema ${state.dashboard?.status?.databaseSchema || 9}`
   }
 
   function renderBoardSteps(container, steps, options = {}) {
     clear(container)
     if (!steps || !steps.length) {
-      container.appendChild(node('div', 'empty-inline', options.empty || '还没有可播放的板书。'))
+      container.appendChild(node('div', 'aha-empty', options.empty || '还没有可播放的板书。'))
       return
     }
     const index = Math.max(0, Math.min(steps.length - 1, options.index || 0))
     const step = steps[index]
-    const visible = Number.isFinite(options.opIndex) ? stepOperations(step).slice(0, options.opIndex) : stepOperations(step)
-    const board = node('section', 'board-shell compact-board')
-    if (step.title) board.appendChild(node('h3', 'compact-board-title', step.title))
-    visible.forEach((op, idx) => board.appendChild(renderOp(op, idx === visible.length - 1)))
-    if (!visible.length && step.say) { const compactSay = node('p', 'compact-board-say'); appendRich(compactSay, step.say); board.appendChild(compactSay) }
-    container.appendChild(board)
-    if (step.say) { const compactCaption = node('p', 'compact-board-caption'); appendRich(compactCaption, step.say); container.appendChild(compactCaption) }
-    const controls = node('div', 'board-controls compact-controls')
-    const prev = node('button', 'control', '⏮'); prev.type = 'button'; prev.disabled = index <= 0; prev.title = '上一步'; prev.addEventListener('click', () => options.onStep?.(index - 1))
-    const play = node('button', 'control play', options.playing ? '❚❚ 暂停' : '▶ 播放'); play.type = 'button'; play.addEventListener('click', () => options.onPlay?.(index))
-    const next = node('button', 'control', '⏭'); next.type = 'button'; next.disabled = index >= steps.length - 1; next.title = '下一步'; next.addEventListener('click', () => options.onStep?.(index + 1))
-    const print = node('span', 'stepprint', `第 ${index + 1} / ${steps.length} 步`)
+    const ops = stepOperations(step)
+    const visible = Number.isFinite(options.opIndex) ? Math.max(1, Math.min(ops.length, options.opIndex)) : ops.length
+    const classShell = node('div', 'aha-class compact-aha-class')
+    const classBar = node('div', 'aha-classBar')
+    const crumb = node('div', 'aha-col'); crumb.style.gap = '0'
+    crumb.append(node('span', 'aha-crumb', options.crumb || ''), node('span', 'aha-cardTitle', options.title || ''))
+    classBar.appendChild(crumb)
+    classShell.appendChild(classBar)
+    const classMain = node('div', 'aha-classMain')
+    const boardHost = node('section', 'aha-stage aha-board compact-board board-shell')
+    boardHost.dataset.theme = resolvedBoardTheme()
+    boardHost.dataset.font = state.boardFont === 'standard' ? 'standard' : 'hand'
+    boardHost.dataset.view = state.boardView === 'pages' ? 'pages' : 'canvas'
+    const pageSteps = steps.slice(0, index + 1).map((item, stepIndex) => stepIndex === index ? { ...item, ops: ops.slice(0, visible) } : item)
+    const layout = layoutBoardOps(pageSteps)
+    let activePage = 0
+    ops.slice(0, visible).forEach((raw, opIndex) => {
+      const hit = layout.where.get(raw.id || `s${index}-o${opIndex}`)
+      if (hit) activePage = Math.max(activePage, hit.page)
+    })
+    const boardRoot = state.boardView === 'pages'
+      ? node('div', 'aha-boardScroll')
+      : node('div', 'aha-canvasWorld')
+    const compactPagerKey = `${options.scope || 'compact'}:${index}:${visible}`
+    if (state.lastCompactBoardKey !== compactPagerKey || state.lastCompactBoardActivePage !== activePage) {
+      state.lastCompactBoardKey = compactPagerKey
+      state.lastCompactBoardActivePage = activePage
+      state.compactBoardPage = activePage
+    }
+    const compactShownPage = Math.max(0, Math.min(Math.max(0, layout.pages.length - 1), state.compactBoardPage))
+    if (state.boardView === 'pages' && layout.pages.length > 1) {
+      const pager = node('div', 'aha-pager compact-pager')
+      for (let p = 0; p <= Math.max(activePage, compactShownPage); p += 1) {
+        const button = node('button', '', String(p + 1))
+        button.type = 'button'
+        button.dataset.active = String(p === compactShownPage)
+        button.setAttribute('aria-label', `第 ${p + 1} 页`)
+        button.addEventListener('click', () => { state.compactBoardPage = p; options.onPage?.(p) || renderAssistOrShortsForPager(container) })
+        pager.appendChild(button)
+      }
+      boardHost.appendChild(pager)
+    }
+    const pages = state.boardView === 'pages' ? [layout.pages[compactShownPage]].filter(Boolean) : layout.pages.filter((_, p) => p <= activePage)
+    const marks = new Map()
+    pageSteps.forEach((entryStep, stepIndex) => (entryStep.ops || []).forEach((raw, opIndex) => {
+      const op = normalizeBoardOp(raw)
+      if (op.t === 'mark' && op.ref) marks.set(op.ref, [...(marks.get(op.ref) || []), { id: op.id || `s${stepIndex}-o${opIndex}`, style: op.style || 'underline' }])
+    }))
+    pages.forEach((pageData) => {
+      const frame = node('section', state.boardView === 'pages' ? 'aha-boardPage' : 'aha-frame')
+      if (pageData.title) { const h = node('h2', 'aha-boardTitle'); const sp = node('span'); appendRich(sp, pageData.title); h.appendChild(sp); frame.appendChild(h) }
+      const cols = node('div', 'aha-cols')
+      pageData.columns.forEach((colEntries, columnIndex) => {
+        const col = node('div', 'aha-colBody'); col.dataset.col = String(columnIndex)
+        colEntries.forEach((entry) => {
+          if (entry.stepIndex === index && entry.opIndex >= visible) return
+          col.appendChild(renderOp(entry.op, entry.stepIndex === index && entry.opIndex === visible - 1, marks.get(entry.id) || [], false))
+        })
+        cols.appendChild(col)
+      })
+      frame.appendChild(cols)
+      boardRoot.appendChild(frame)
+    })
+    boardHost.appendChild(boardRoot)
+    renderBoardCameraButtons(boardHost)
+    installBoardCamera(boardHost)
+    boardHost.__cameraApply?.()
+    classMain.appendChild(boardHost)
+    classShell.appendChild(classMain)
+    if (step.say) { const compactCaption = node('p', 'aha-caption compact-board-caption'); appendRich(compactCaption, step.say); classShell.appendChild(compactCaption) }
+    const controls = node('div', 'aha-controls board-controls compact-controls')
+    const prev = node('button', 'aha-btn ghost', '⏮'); prev.type = 'button'; prev.disabled = index <= 0; prev.title = '上一步'; prev.addEventListener('click', () => options.onStep?.(index - 1))
+    const play = node('button', 'aha-btn primary', options.playing ? '⏸ 暂停' : '▶ 播放'); play.type = 'button'; play.addEventListener('click', () => options.onPlay?.(index))
+    const next = node('button', 'aha-btn ghost', '⏭'); next.type = 'button'; next.disabled = index >= steps.length - 1; next.title = '下一步'; next.addEventListener('click', () => options.onStep?.(index + 1))
+    const print = node('span', 'aha-tag stepprint', `第 ${index + 1} / ${steps.length} 步`)
     controls.append(prev, play, next, print)
-    container.appendChild(controls)
+    classShell.appendChild(controls)
+    container.appendChild(classShell)
+  }
+
+  function renderAssistOrShortsForPager(container) {
+    if (container?.closest?.('#view-assist')) renderAssist()
+    else if (container?.closest?.('#view-shorts')) renderShorts()
+    else if (container?.closest?.('.assist-layout')) renderAssist()
   }
 
   function stopCompactPlayback() {
@@ -4113,7 +4818,7 @@ const $all = (selector) => root.querySelectorAll(selector)
 
   function renderAssist() {
     const modes = $('#assist-modes')
-    if (modes) modes.querySelectorAll('.mode').forEach((button) => button.classList.toggle('active', button.dataset.assistMode === state.assistMode))
+    if (modes) modes.querySelectorAll('.mode').forEach((button) => { const on = button.dataset.assistMode === state.assistMode; button.classList.toggle('active', on); button.setAttribute('data-active', String(on)) })
     const note = $('#assist-mode-note')
     if (note) note.textContent = { explain: '讲个概念 · 老师会用白板逐步板书', solve: '陪我解题 · 写出关键步骤和验证', visualize: '画出来看看 · 用图示建立直觉' }[state.assistMode] || '即时答疑'
     const host = $('#assist-classroom-host')
@@ -4121,27 +4826,30 @@ const $all = (selector) => root.querySelectorAll(selector)
       clear(host)
       const current = state.assistItem
       if (current) {
-        const card = node('section', 'panel compact-board-panel')
-        const head = node('div', 'compact-board-head')
-        head.appendChild(node('div', '', ''))
-        head.firstChild.append(node('p', 'eyebrow accent', '即时答疑板书'), node('h3', '', current.title || '老师讲解'))
-        const close = node('button', 'btn small ghost', '关闭板书'); close.type = 'button'; close.addEventListener('click', () => { stopCompactPlayback(); state.assistItem = null; state.assistSteps = []; renderAssist() })
-        head.appendChild(close); card.appendChild(head)
-        renderBoardSteps(card, state.assistSteps, { compact: true, index: state.assistItemIndex, opIndex: state.assistOpIndex, playing: state.assistPlaying,
+        const card = node('section', 'aha-class compact-aha-class')
+        renderBoardSteps(card, state.assistSteps, { compact: true, crumb: '即时答疑', title: current.title || '老师讲解', index: state.assistItemIndex, opIndex: state.assistOpIndex, playing: state.assistPlaying,
           onStep: (idx) => { state.assistItemIndex = Math.max(0, Math.min(state.assistSteps.length - 1, idx)); state.assistOpIndex = Number.POSITIVE_INFINITY; renderAssist() },
           onPlay: (idx) => startCompactPlayback('assist', state.assistSteps, idx, renderAssist) })
+        const close = node('button', 'aha-btn ghost small', '关闭板书'); close.type = 'button'; close.addEventListener('click', () => { stopCompactPlayback(); state.assistItem = null; state.assistSteps = []; renderAssist() })
+        card.querySelector('.aha-classBar')?.appendChild(close)
         host.appendChild(card)
+        const pageTitle = $('#view-assist .page-heading')
+        if (pageTitle) pageTitle.hidden = true
+      } else {
+        const pageTitle = $('#view-assist .page-heading')
+        if (pageTitle) pageTitle.hidden = false
       }
     }
+    const lede = $('#assist-mode-note')
     const history = $('#assist-history-list')
     if (history) {
       clear(history)
       const items = state.studioItems.filter((item) => item.kind === 'assist')
-      if (!items.length) history.appendChild(node('p', 'muted tiny', '还没有答疑记录。输入问题后，老师的白板讲解会保存在这里。'))
+      if (!items.length) history.appendChild(node('div', 'aha-empty', '还没有答疑记录。输入问题后，老师的白板讲解会保存在这里。'))
       items.forEach((item) => {
-        const button = node('button', `history-question${state.assistItem?.id === item.id ? ' active' : ''}`)
+        const button = node('button', `history-question aha-option${state.assistItem?.id === item.id ? ' active' : ''}`)
         button.type = 'button'
-        button.append(node('strong', '', clip(item.title, 46)), node('small', '', clip(item.subtitle || '即时答疑', 66)))
+        button.append(node('b', '', item.title || '老师讲解'), node('small', '', new Date(item.updatedAt || item.createdAt || Date.now()).toLocaleString()))
         button.addEventListener('click', () => withBusy(button, () => openAssistItem(item.id)))
         history.appendChild(button)
       })
@@ -4173,8 +4881,8 @@ const $all = (selector) => root.querySelectorAll(selector)
     stopCompactPlayback()
     renderAssist()
     try {
-      const result = await call('teacher.assist_generate', { mode: state.assistMode, request: text, threadId: state.assistThreadId || '', materialIds: state.assistMaterialIds || [] })
-      if (signal.aborted) return
+      const result = await runDurableJob('teacher.assist_generate', { mode: state.assistMode, request: text, threadId: state.assistThreadId || '', materialIds: state.assistMaterialIds || [] }, { doneLabel: '板书答疑已生成' })
+      if (signal.aborted || !result) return
       if (result?.ok === false) throw new Error(result.error || '老师暂时没能回答')
       const item = result.item || null
       if (item) {
@@ -4199,11 +4907,34 @@ const $all = (selector) => root.querySelectorAll(selector)
     }
   }
 
+  function highlightMatches(text, query) {
+    const value = String(text || '')
+    const container = document.createDocumentFragment()
+    const words = [...new Set(String(query || '').split(/\s+/).filter(Boolean))].sort((a, b) => b.length - a.length)
+    if (!words.length) { container.appendChild(document.createTextNode(value)); return container }
+    const escaped = words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    const pattern = new RegExp(`(${escaped.join('|')})`, 'gi')
+    let last = 0
+    for (const match of value.matchAll(pattern)) {
+      if (match.index > last) container.appendChild(document.createTextNode(value.slice(last, match.index)))
+      const mark = document.createElement('mark')
+      mark.textContent = match[0]
+      container.appendChild(mark)
+      last = match.index + match[0].length
+    }
+    if (last < value.length) container.appendChild(document.createTextNode(value.slice(last)))
+    return container
+  }
+
   function renderMaterials() {
     const grid = $('#material-list')
     if (!grid) return
     clear(grid)
-    document.querySelectorAll('[data-material-filter]').forEach((button) => button.classList.toggle('active', button.dataset.materialFilter === state.materialFilter))
+    document.querySelectorAll('[data-material-filter]').forEach((button) => {
+      const on = (button.dataset.materialFilter === (state.materialFilter || 'all'))
+      button.classList.toggle('active', on)
+      button.setAttribute('data-active', String(on))
+    })
     const query = ($('#material-search')?.value || '').trim().toLowerCase()
     const items = [...(state.library || [])]
     for (const course of state.courses || []) {
@@ -4214,46 +4945,63 @@ const $all = (selector) => root.querySelectorAll(selector)
     let shown = items
     if (state.materialFilter === 'digested') shown = shown.filter((item) => item.persisted && item.summary && item.summary !== '')
     if (state.materialFilter === 'course') shown = shown.filter((item) => item.courseId || item.courseTitle)
-    if (query) shown = shown.filter((item) => [item.title, item.summary, item.courseTitle, item.reference, item.kind].join(' ').toLowerCase().includes(query))
+    if (query && !(state.materialSearchResults && state.materialSearchResults.query === query)) shown = shown.filter((item) => [item.title, item.summary, item.courseTitle, item.reference, item.kind].join(' ').toLowerCase().includes(query))
     const stats = $('#material-stats')
     if (stats) {
       const persisted = items.filter((item) => item.persisted).length
       const digested = state.studioItems.filter((item) => item.kind === 'digest').length
-      stats.innerHTML = ''
-      stats.append(node('strong', '', `${persisted}`), node('span', '', '份已保存资料'), node('strong', '', `${digested}`), node('span', '', '份速记'))
+      stats.textContent = `本地保存 ${persisted} 份资料 · ${digested} 份速记` + (shown.length ? ` · 当前显示 ${shown.length} 份` : '')
     }
+    const hits = $('#material-hits')
+    const found = state.materialSearchResults
+    if (hits && found && found.query === query) {
+      hits.hidden = false
+      clear(hits)
+      const head = node('div', 'aha-spread')
+      head.appendChild(node('b', '', found.results.length ? `找到 ${found.results.length} 条全文匹配` : `没有匹配「${found.query}」`))
+      const close = node('button', 'aha-btn ghost small', '关闭'); close.type = 'button'; close.addEventListener('click', () => { state.materialSearchResults = null; const input = $('#material-search'); if (input) input.value = ''; renderMaterials() }); head.appendChild(close)
+      hits.appendChild(head)
+      found.results.forEach((hit) => {
+        const item = node('button', 'aha-libraryHit')
+        item.type = 'button'
+        item.appendChild(node('span', 'aha-libraryHitWhere', hit.title || '资料'))
+        const snippet = node('span', 'aha-libraryHitText')
+        snippet.replaceChildren(highlightMatches(hit.snippet || '', found.query))
+        item.appendChild(snippet)
+        item.addEventListener('click', () => { state.materialSearchResults = null; document.querySelector(`[data-material="${hit.materialId}"]`)?.scrollIntoView?.({ block: 'center', behavior: 'smooth' }); renderMaterials() })
+        hits.appendChild(item)
+      })
+    } else if (hits) { hits.hidden = true; if (!query) state.materialSearchResults = null }
     if (!shown.length) {
-      grid.appendChild(node('div', 'empty-card wide', query ? '没有匹配的资料。换个关键词试试。' : '还没有资料。点击「添加资料」上传一份讲义、笔记或教材文本，老师会保存并使用它。'))
+      grid.appendChild(node('div', 'aha-empty', query ? '没有匹配的资料。换个关键词试试。' : '还没有资料。点击「添加资料」上传一份讲义、笔记或教材文本，老师会保存并使用它。'))
       return
     }
     shown.forEach((material) => {
-      const row = node('article', 'library-card material-card')
-      const top = node('div', 'library-card-top')
-      top.appendChild(node('span', 'material-kind', (material.kind || 'source').toUpperCase()))
-      if (material.persisted) top.appendChild(node('span', 'saved-tag', '已保存'))
-      if (material.pages) top.appendChild(node('span', 'muted tiny', `${material.pages} 页`))
-      row.appendChild(top)
-      row.appendChild(node('h3', '', material.title || material.reference || '未命名资料'))
-      if (material.summary) row.appendChild(node('p', '', material.summary))
-      const meta = node('div', 'course-meta')
-      if (material.courseTitle || material.courseId) meta.appendChild(node('span', '', material.courseTitle || `课程 ${clip(material.courseId, 12)}`))
-      if (material.reference) meta.appendChild(node('span', 'reference', clip(material.reference, 80)))
-      row.appendChild(meta)
+      const row = node('article', 'aha-card material-card')
+      row.dataset.material = material.id || ''
+      const top = node('div', 'aha-spread')
+      top.style.alignItems = 'flex-start'
+      const copy = node('div', 'aha-col'); copy.style.gap = '2px'; copy.style.flex = '1'; copy.style.minWidth = 'min(220px,100%)'
+      copy.appendChild(node('b', '', material.title || material.reference || '未命名资料'))
+      const metaText = [material.kind ? material.kind.toUpperCase() : 'SOURCE', material.pages ? `${material.pages} 页` : '', material.persisted ? '已保存' : '', material.courseTitle || (material.courseId ? `课程 ${clip(material.courseId, 12)}` : '')].filter(Boolean).join(' · ')
+      copy.appendChild(node('span', 'aha-hint', metaText))
+      top.appendChild(copy)
+      const buttons = node('div', 'aha-row'); buttons.style.gap = '6px'
       if (material.persisted) {
-        const actions = node('div', 'material-actions')
-        const digest = node('button', 'btn small primary', '消化成速记'); digest.type = 'button'
-        digest.addEventListener('click', () => withBusy(digest, () => digestMaterial(material)))
-        const notes = node('button', 'btn small', '做笔记'); notes.type = 'button'
-        notes.addEventListener('click', () => withBusy(notes, () => generateFromMaterial(material, 'notes')))
-        const sheet = node('button', 'btn small', '速查表'); sheet.type = 'button'
-        sheet.addEventListener('click', () => withBusy(sheet, () => generateFromMaterial(material, 'sheet')))
-        const cards = node('button', 'btn small', '闪卡'); cards.type = 'button'
-        cards.addEventListener('click', () => withBusy(cards, () => generateFromMaterial(material, 'cards')))
-        const quiz = node('button', 'btn small', '测验'); quiz.type = 'button'
-        quiz.addEventListener('click', () => withBusy(quiz, () => generateFromMaterial(material, 'quiz')))
-        const remove = node('button', 'btn small ghost', '删除'); remove.type = 'button'
-        remove.addEventListener('click', () => withBusy(remove, () => removeMaterial(material)))
-        actions.append(digest, notes, sheet, cards, quiz, remove)
+        const remove = node('button', 'aha-btn ghost small', '删除'); remove.type = 'button'; remove.addEventListener('click', () => withBusy(remove, () => removeMaterial(material)))
+        buttons.appendChild(remove)
+      }
+      top.appendChild(buttons)
+      row.appendChild(top)
+      if (material.summary) row.appendChild(node('p', 'aha-hint', material.summary))
+      if (material.reference) row.appendChild(node('span', 'aha-hint', clip(material.reference, 100)))
+      if (material.persisted) {
+        const actions = node('div', 'aha-row'); actions.style.gap = '6px'
+        const digest = node('button', 'aha-btn small primary', '消化成速记'); digest.type = 'button'; digest.addEventListener('click', () => withBusy(digest, () => digestMaterial(material)))
+        actions.appendChild(digest)
+        ;[['sheet','速查表'],['cards','闪卡'],['notes','笔记'],['quiz','测验']].forEach(([kind,label], index) => {
+          const tool = node('button', 'aha-btn small', label); tool.type = 'button'; tool.addEventListener('click', () => withBusy(tool, () => generateFromMaterial(material, kind))); actions.appendChild(tool)
+        })
         row.appendChild(actions)
       }
       grid.appendChild(row)
@@ -4270,8 +5018,8 @@ const $all = (selector) => root.querySelectorAll(selector)
   }
 
   async function digestMaterial(material) {
-    const result = await call('teacher.material_digest', { materialId: material.id })
-    if (signal.aborted) return
+    const result = await runDurableJob('teacher.material_digest', { materialId: material.id }, { doneLabel: '资料速记已生成' })
+    if (signal.aborted || !result) return
     if (result?.ok === false) return showToast(result.error || '速记生成失败')
     if (result?.item) state.studioItems = [result.item, ...state.studioItems.filter((item) => item.id !== result.item.id)]
     await refreshAll()
@@ -4281,8 +5029,8 @@ const $all = (selector) => root.querySelectorAll(selector)
   }
 
   async function generateFromMaterial(material, kind) {
-    const result = await call('teacher.studio_generate', { kind, materialIds: [material.id], focus: $('#studio-focus')?.value.trim() || '' })
-    if (signal.aborted) return
+    const result = await runDurableJob('teacher.studio_generate', { kind, materialIds: [material.id], focus: $('#studio-focus')?.value.trim() || '' }, { doneLabel: '学习材料已生成' })
+    if (signal.aborted || !result) return
     if (result?.ok === false) return showToast(result.error || '生成失败')
     if (result?.item) state.studioItems = [result.item, ...state.studioItems.filter((item) => item.id !== result.item.id)]
     await refreshAll()
@@ -4311,7 +5059,6 @@ const $all = (selector) => root.querySelectorAll(selector)
   }
 
   function renderStudio() {
-    const focus = $('#studio-focus')
     const select = $('#studio-course')
     if (select) {
       const ready = (state.courses || []).filter((course) => course.status === 'ready')
@@ -4323,54 +5070,52 @@ const $all = (selector) => root.querySelectorAll(selector)
     const picked = $('#studio-picked')
     if (picked) {
       const persisted = (state.library || []).filter((item) => item.persisted)
-      picked.textContent = persisted.length ? `资料库：${persisted.map((item) => item.title).join('、')}` : (state.studioCourseId ? `当前来源：${state.courses.find((c) => c.id === state.studioCourseId)?.title || ''}` : '下一步请先在资料库添加资料，或在右上角选择一门已确认课程。')
+      const course = (state.courses || []).find((entry) => entry.id === state.studioCourseId)
+      picked.textContent = course ? `当前来源：${course.title} · 点击下方任一工具，老师会生成并保存为课程材料。` : (persisted.length ? `已选资料：${persisted.map((item) => item.title).join('、')}` : '还没有可用资料。先在资料库添加一份文本资料，或选择一门已确认课程。')
     }
     const result = $('#studio-result')
     if (!result) return
     clear(result)
-    const filter = state.studioKind || 'all'
-    const items = (state.studioItems || []).filter((item) => filter === 'all' || item.kind === filter || (filter === 'digest' && item.kind === 'digest'))
-    const title = node('h3', 'studio-result-title', '已保存的学习材料')
-    result.appendChild(title)
-    const tabs = node('div', 'studio-tabs')
-    ;[['all', '全部'], ['sheet', '速查表'], ['notes', '笔记'], ['quiz', '测验'], ['cards', '闪卡'], ['digest', '速记']].forEach(([kind, label]) => {
-      const button = node('button', `chip-button${filter === kind ? ' active' : ''}`, label); button.type = 'button'
-      button.addEventListener('click', () => { state.studioKind = kind; if (kind !== 'all' && state.studioItem?.kind !== kind) state.studioItem = null; renderStudio() })
-      tabs.appendChild(button)
-    })
-    result.appendChild(tabs)
+    const all = state.studioItems || []
+    const kindLabel = { sheet: '速查表', notes: '笔记', cards: '闪卡', quiz: '测验', digest: '速记' }
+    const section = (title, kinds) => {
+      const items = all.filter((item) => kinds.includes(item.kind))
+      const wrap = node('section', 'aha-col')
+      wrap.appendChild(node('h3', 'aha-cardTitle', title))
+      if (!items.length) { wrap.appendChild(node('div', 'aha-empty', '还没有生成记录')); return wrap }
+      const grid = node('div', 'aha-grid')
+      items.forEach((item) => {
+        const card = node('article', 'aha-card')
+        card.dataset.click = 'true'
+        card.appendChild(node('span', 'aha-tag', kindLabel[item.kind] || item.kind || '材料'))
+        const titleB = node('b', '', item.title || '学习材料'); card.appendChild(titleB)
+        const foot = node('div', 'aha-spread aha-cardFoot')
+        foot.appendChild(node('span', 'aha-hint', new Date(item.updatedAt || item.createdAt || Date.now()).toLocaleDateString()))
+        const actions = node('span', 'aha-row'); actions.style.gap = '6px'
+        const open = node('button', 'aha-btn small', '打开'); open.type = 'button'; open.addEventListener('click', (event) => { event.stopPropagation(); state.studioItem = item; state.studioKind = item.kind; renderStudio() })
+        const del = node('button', 'aha-btn ghost small', '删除'); del.type = 'button'; del.addEventListener('click', (event) => { event.stopPropagation(); withBusy(del, async () => { await call('teacher.studio_delete', { itemId: item.id }); state.studioItems = state.studioItems.filter((x) => x.id !== item.id); if (state.studioItem?.id === item.id) state.studioItem = null; renderStudio() }) })
+        actions.append(open, del); foot.appendChild(actions); card.appendChild(foot)
+        card.addEventListener('click', () => { state.studioItem = item; state.studioKind = item.kind; renderStudio() })
+        grid.appendChild(card)
+      })
+      wrap.appendChild(grid)
+      return wrap
+    }
     if (state.studioItem) {
       const item = state.studioItem
       let content = item.content || {}
       if (typeof content === 'string') { try { content = JSON.parse(content) } catch { content = {} } }
-      const detail = node('section', 'panel studio-detail')
-      const head = node('div', 'compact-board-head')
-      const copy = node('div'); copy.append(node('p', 'eyebrow accent', { sheet: '速查表', notes: '学习笔记', quiz: '测验', cards: '闪卡', digest: '长文档速记' }[item.kind] || '学习材料'), node('h3', '', item.title || '学习材料'))
+      const detail = node('section', 'aha-card studio-detail')
+      const head = node('div', 'aha-spread')
+      const copy = node('div'); copy.append(node('span', 'aha-tag', { sheet: '速查表', notes: '学习笔记', quiz: '测验', cards: '闪卡', digest: '长文档速记' }[item.kind] || '学习材料'), node('h3', '', item.title || '学习材料'))
       head.appendChild(copy)
-      const close = node('button', 'btn small ghost', '收起'); close.type = 'button'; close.addEventListener('click', () => { state.studioItem = null; renderStudio() })
+      const close = node('button', 'aha-btn ghost small', '收起'); close.type = 'button'; close.addEventListener('click', () => { state.studioItem = null; renderStudio() })
       head.appendChild(close); detail.appendChild(head)
       renderStudioContent(detail, item, content)
       result.appendChild(detail)
     }
-    if (!items.length && !state.studioItem) {
-      result.appendChild(node('p', 'empty-inline', '还没有生成过学习材料。选择一个工具卡片，老师会生成并保存到这里。'))
-      return
-    }
-    const grid = node('div', 'studio-items-grid')
-    items.forEach((item) => {
-      const card = node('article', 'studio-item')
-      const icon = { sheet: '📑', notes: '📒', quiz: '📝', cards: '🃏', digest: '🧠' }[item.kind] || '📄'
-      card.appendChild(node('span', 'studio-item-icon', icon))
-      const copy = node('div', 'studio-item-copy'); copy.append(node('strong', '', item.title || '学习材料'), node('small', '', `${item.subtitle || ''} · ${new Date(item.updatedAt || Date.now()).toLocaleDateString()}`))
-      card.appendChild(copy)
-      const open = node('button', 'btn small', '打开'); open.type = 'button'; open.addEventListener('click', () => withBusy(open, async () => { state.studioItem = item; state.studioKind = item.kind; renderStudio() }))
-      const del = node('button', 'btn small ghost', '删除'); del.type = 'button'; del.addEventListener('click', () => withBusy(del, async () => {
-        await call('teacher.studio_delete', { itemId: item.id })
-        state.studioItems = state.studioItems.filter((x) => x.id !== item.id); if (state.studioItem?.id === item.id) state.studioItem = null; renderStudio()
-      }))
-      card.append(open, del); grid.appendChild(card)
-    })
-    if (items.length) result.appendChild(grid)
+    result.appendChild(section('速查表 · 笔记', ['sheet', 'notes']))
+    result.appendChild(section('闪卡 · 测验', ['cards', 'quiz', 'digest']))
   }
 
   function renderStudioContent(container, item, content) {
@@ -4425,7 +5170,8 @@ const $all = (selector) => root.querySelectorAll(selector)
         const course = (state.courses || []).find((c) => c.id === courseId)
         const unit = (course?.units || [])[0]
         if (!unit) return showToast('这门课还没有单元')
-        result = await call('teacher.studio_generate', { kind, courseId, unitId: unit.id, focus })
+        result = await runDurableJob('teacher.studio_generate', { kind, courseId, unitId: unit.id, focus }, { doneLabel: '学习材料已生成' })
+        if (!result) return
         if (result?.ok === false) return showToast(result.error || '生成失败')
         await refreshAll()
         if (kind === 'sheet' || kind === 'cards' || kind === 'quiz') {
@@ -4439,7 +5185,8 @@ const $all = (selector) => root.querySelectorAll(selector)
         const materials = (state.library || []).filter((item) => item.persisted).slice(0, 4)
         const materialIds = materials.map((item) => item.id)
         if (!materialIds.length) { switchView('library'); return showToast('先添加一份资料，或选择一门已确认课程。') }
-        result = await call('teacher.studio_generate', { kind, materialIds, focus })
+        result = await runDurableJob('teacher.studio_generate', { kind, materialIds, focus }, { doneLabel: '学习材料已生成' })
+        if (!result) return
         if (result?.ok === false) return showToast(result.error || '生成失败')
       }
       if (result?.item) {
@@ -4461,9 +5208,9 @@ const $all = (selector) => root.querySelectorAll(selector)
     clear(stage)
     const current = state.shortsCurrent || state.shortsItems[0] || null
     if (state.shortsBusy) {
-      stage.appendChild(node('div', 'empty-inline', '老师正在为你准备两分钟白板短片…'))
+      stage.appendChild(node('div', 'aha-empty', '老师正在为你准备两分钟白板短片…'))
     } else if (!current) {
-      stage.appendChild(node('div', 'empty-inline', '输入一个主题，老师会生成可播放的白板短片。'))
+      stage.appendChild(node('div', 'aha-empty', '输入一个主题，老师会生成可播放的白板短片。'))
     } else {
       let content = current.content || {}
       if (typeof content === 'string') { try { content = JSON.parse(content) } catch { content = {} } }
@@ -4471,21 +5218,24 @@ const $all = (selector) => root.querySelectorAll(selector)
       state.shortsCurrent = current
       state.shortsSteps = steps
       if (state.shortsItemIndex >= steps.length) state.shortsItemIndex = 0
-      renderBoardSteps(stage, steps, { compact: false, index: state.shortsItemIndex, opIndex: state.shortsOpIndex, playing: state.shortsPlaying,
+      renderBoardSteps(stage, steps, { compact: false, crumb: '讲解短片', title: current.title || '两分钟白板短片', index: state.shortsItemIndex, opIndex: state.shortsOpIndex, playing: state.shortsPlaying,
         onStep: (idx) => { state.shortsItemIndex = Math.max(0, Math.min(steps.length - 1, idx)); state.shortsOpIndex = Number.POSITIVE_INFINITY; renderShorts() },
         onPlay: (idx) => startCompactPlayback('shorts', steps, idx, renderShorts) })
     }
     const history = $('#shorts-history-list')
     if (history) {
       clear(history)
-      if (!state.shortsItems.length) history.appendChild(node('p', 'muted tiny', '还没有短片。生成一段后会保存在这里。'))
+      if (!state.shortsItems.length) history.appendChild(node('div', 'aha-empty', '还没有短片。生成一段后会保存在这里。'))
       state.shortsItems.forEach((item) => {
-        const open = node('button', `history-question${state.shortsCurrent?.id === item.id ? ' active' : ''}`); open.type = 'button'
-        open.append(node('strong', '', clip(item.title, 44)), node('small', '', clip(item.subtitle || '约两分钟', 56)))
+        const row = node('div', 'aha-row'); row.style.flexWrap = 'nowrap'; row.style.alignItems = 'flex-start'
+        const open = node('button', `aha-option${state.shortsCurrent?.id === item.id ? ' active' : ''}`); open.type = 'button'; open.style.cssText = 'flex:1;min-width:0'
+        open.append(node('b', '', clip(item.title, 44)), node('small', '', new Date(item.createdAt || item.updatedAt || Date.now()).toLocaleString()))
         open.addEventListener('click', () => withBusy(open, async () => {
           state.shortsCurrent = item; state.shortsSteps = []; state.shortsItemIndex = 0; state.shortsOpIndex = Number.POSITIVE_INFINITY; stopCompactPlayback(); renderShorts()
         }))
-        history.appendChild(open)
+        const del = node('button', 'aha-btn ghost small', '删除'); del.type = 'button'
+        del.addEventListener('click', () => withBusy(del, async () => { await call('teacher.studio_delete', { itemId: item.id }); state.shortsItems = state.shortsItems.filter((x) => x.id !== item.id); if (state.shortsCurrent?.id === item.id) state.shortsCurrent = null; renderShorts() }))
+        row.append(open, del); history.appendChild(row)
       })
     }
   }
@@ -4498,8 +5248,8 @@ const $all = (selector) => root.querySelectorAll(selector)
     stopCompactPlayback()
     renderShorts()
     try {
-      const response = await call('teacher.short_generate', { topic, url })
-      if (signal.aborted) return
+      const response = await runDurableJob('teacher.short_generate', { topic, url }, { doneLabel: '讲解短片已生成' })
+      if (signal.aborted || !response) return
       if (response?.ok === false) throw new Error(response.error || '短片生成失败')
       if (response?.item) {
         state.shortsItems = [response.item, ...state.shortsItems.filter((item) => item.id !== response.item.id)]
@@ -4614,6 +5364,13 @@ const $all = (selector) => root.querySelectorAll(selector)
     $('#assist-new')?.addEventListener('click', () => { state.assistThread = []; renderAssist() })
     // Materials
     $('#material-search')?.addEventListener('input', () => { clearTimeout(state.materialSearchTimer); state.materialSearchTimer = setTimeout(renderMaterials, 120) })
+    $('#material-search-form')?.addEventListener('submit', (event) => { event.preventDefault(); withBusy(event.submitter, async () => {
+      const query = ($('#material-search')?.value || '').trim()
+      if (!query) { state.materialSearchResults = null; renderMaterials(); return }
+      const result = await call('teacher.material_search', { query })
+      state.materialSearchResults = { query, results: result?.results || [] }
+      renderMaterials()
+    }) })
     $('#material-add')?.addEventListener('click', () => $('#material-files')?.click())
     $('#material-files')?.addEventListener('change', (event) => withBusy(null, async () => {
       await uploadMaterialFiles(event.currentTarget.files)
@@ -4629,7 +5386,6 @@ const $all = (selector) => root.querySelectorAll(selector)
     // Studio tools
     $all('[data-studio]').forEach((button) => button.addEventListener('click', () => withBusy(button, () => runStudioTool(button.dataset.studio))))
     $('#studio-course')?.addEventListener('change', (event) => { state.studioCourseId = event.currentTarget.value; renderStudio() })
-    $('#studio-refresh')?.addEventListener('click', (event) => withBusy(event.currentTarget, refreshAll))
     // Shorts
     $('#shorts-make')?.addEventListener('click', (event) => withBusy(event.currentTarget, makeShort))
     $('#shorts-topic')?.addEventListener('keydown', (event) => { if (event.key === 'Enter') withBusy($('#shorts-make'), makeShort) })
@@ -4655,7 +5411,6 @@ const $all = (selector) => root.querySelectorAll(selector)
       const result = await call('teacher.plan_save', { weeklyMinutes: weekly, studyDays: days.length ? days : [1,2,3,4,5,6,0] })
       if (result?.ok) { await refreshAll(); showToast('学习节奏已保存。') }
     }))
-    $all('#plan-study-days [data-plan-day]').forEach((button) => button.addEventListener('click', () => button.classList.toggle('active')))
     $('#plan-exam-form')?.addEventListener('submit', (event) => { event.preventDefault(); withBusy(event.submitter, async () => {
       const title = $('#plan-exam-title')?.value.trim() || ''; const day = $('#plan-exam-day')?.value || ''; const courseId = $('#plan-exam-course')?.value || ''
       if (!title || !day) return showToast('填写考试名称和日期')
@@ -4690,7 +5445,7 @@ const $all = (selector) => root.querySelectorAll(selector)
       if (!state.exam?.id) return showToast('请先在“学习计划”里添加考试')
       const count = Number($('#paper-count')?.value) || 10
       const minutes = Number($('#paper-minutes')?.value) || 45
-      const result = await call('teacher.paper_create', { examId: state.exam.id, count, minutes }, { })
+      const result = await runDurableJob('teacher.paper_create', { examId: state.exam.id, count, minutes }, { doneLabel: '模拟卷已生成' })
       if (result?.ok && result.paper) {
         state.papers = [result.paper, ...(state.papers || [])]
         renderPaperList()
@@ -4755,13 +5510,28 @@ const $all = (selector) => root.querySelectorAll(selector)
     $('#intake-cancel').addEventListener('click', () => { state.intake = null; renderIntake(); switchView('courses') })
     $('#open-help').addEventListener('click', showHelp)
     $('#course-search').addEventListener('input', renderCourses)
+    $all('[data-course-filter]').forEach((button) => button.addEventListener('click', () => { state.courseFilter = button.dataset.courseFilter || 'all'; renderCourses() }))
+    $('#course-new')?.addEventListener('click', () => { switchView('home'); $('#home-goal')?.focus() })
+    $('#course-import')?.addEventListener('click', () => $('#course-import-file')?.click())
+    $('#course-import-file')?.addEventListener('change', (event) => withBusy(null, async () => {
+      const file = event.currentTarget.files?.[0]
+      if (!file) return
+      const note = $('#course-import-note')
+      try {
+        const text = await file.text()
+        const result = await call('teacher.course_import', { json: text })
+        if (result?.course?.id) { await refreshAll(); await openCourse(result.course.id); showToast('课程包已导入。') }
+        else { if (note) { note.hidden = false; note.textContent = '当前宿主未提供课程包导入接口。' } showToast('导入接口不可用。') }
+      } catch (error) { if (note) { note.hidden = false; note.textContent = `导入失败：${error.message}` } }
+      event.currentTarget.value = ''
+    }))
     $('#review-mistakes').addEventListener('click', (event) => {
       const mistakes = (state.dashboard?.mistakes || []).filter((item) => !item.resolvedAt && isMistakeDue(item))
       const next = mistakes[0]
       if (!next) return
       withBusy(event.currentTarget, () => startFromCheck(next.lessonId, next.checkId))
     })
-    $('#plan-refresh').addEventListener('click', (event) => withBusy(event.currentTarget, refreshAll))
+    $('#plan-refresh')?.addEventListener('click', (event) => withBusy(event.currentTarget, refreshAll))
     $('#profile-form').addEventListener('submit', (event) => {
       event.preventDefault()
       withBusy(event.submitter, saveProfile)

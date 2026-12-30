@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"ai_teacher_board/internal/lesson"
 	storage "ai_teacher_board/internal/storage/sqlite"
@@ -54,6 +55,72 @@ func (s *Service) getMaterial(ctx context.Context, raw json.RawMessage) (any, er
 		return nil, err
 	}
 	return map[string]any{"material": record, "ok": true}, nil
+}
+
+func (s *Service) searchMaterials(ctx context.Context, raw json.RawMessage) (any, error) {
+	var request struct {
+		Query  string `json:"query"`
+		Folder string `json:"folder,omitempty"`
+	}
+	if err := decodeStrict(raw, &request); err != nil {
+		return nil, err
+	}
+	query := strings.TrimSpace(request.Query)
+	if query == "" {
+		return map[string]any{"ok": true, "results": []any{}}, nil
+	}
+	items, err := s.store.ListMaterials(ctx)
+	if err != nil {
+		return nil, err
+	}
+	lower := strings.ToLower(query)
+	type result struct {
+		MaterialID string `json:"materialId"`
+		Title      string `json:"title"`
+		Snippet    string `json:"snippet"`
+	}
+	results := make([]result, 0)
+	for _, item := range items {
+		if request.Folder != "" && request.Folder != "all" && item.Kind != request.Folder {
+			continue
+		}
+		// Search each field separately. Using one concatenated haystack and then
+		// slicing item.Content by that byte offset corrupts Chinese snippets
+		// because UTF-8 characters are 3 bytes while rune slices use character
+		// offsets.
+		summaryLower := strings.ToLower(item.Summary)
+		contentLower := strings.ToLower(item.Content)
+		if !strings.Contains(strings.ToLower(item.Title), lower) &&
+			!strings.Contains(summaryLower, lower) &&
+			!strings.Contains(contentLower, lower) {
+			continue
+		}
+		snippet := item.Summary
+		if snippet == "" || !strings.Contains(summaryLower, lower) {
+			if bytePos := strings.Index(contentLower, lower); bytePos >= 0 {
+				runes := []rune(item.Content)
+				idx := utf8.RuneCountInString(contentLower[:bytePos])
+				start := idx - 60
+				if start < 0 {
+					start = 0
+				}
+				end := idx + 140
+				if end > len(runes) {
+					end = len(runes)
+				}
+				if start < end && start < len(runes) {
+					snippet = string(runes[start:end])
+				} else {
+					snippet = strings.Join(strings.Fields(item.Content), " ")
+				}
+			}
+		}
+		if snippet == "" {
+			snippet = item.Title
+		}
+		results = append(results, result{MaterialID: item.ID, Title: item.Title, Snippet: snippet})
+	}
+	return map[string]any{"ok": true, "results": results}, nil
 }
 
 func (s *Service) deleteMaterial(ctx context.Context, raw json.RawMessage) (any, error) {

@@ -420,3 +420,17 @@ func TestGenerateJSONRepairsOnceAndSurfacesInvalidOutput(t *testing.T) {
 		t.Fatalf("model error swallowed: %s", encodedStart)
 	}
 }
+
+func TestDecodeModelStepsDowngradesBrokenFigure(t *testing.T) {
+	raw := json.RawMessage(`{"steps":[{"title":"几何直觉","say":"先看图示，再听解释。","ops":[{"t":"p","text":"保持这一行"},{"t":"svg","caption":"投影示意","svg":"<svg><script>alert(1)</script></svg>"}]}]}`)
+	steps, err := decodeModelSteps(raw)
+	if err != nil {
+		t.Fatalf("decodeModelSteps: %v", err)
+	}
+	if len(steps) != 1 || len(steps[0].Ops) != 2 {
+		t.Fatalf("unexpected steps: %#v", steps)
+	}
+	if steps[0].Ops[0].Type != "p" || steps[0].Ops[1].Type != "missing" || steps[0].Ops[1].Of != "svg" || steps[0].Ops[1].Caption != "投影示意" {
+		t.Fatalf("broken svg was not downgraded in place: %#v", steps[0].Ops)
+	}
+}

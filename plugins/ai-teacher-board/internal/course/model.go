@@ -111,15 +111,16 @@ type RubricCriterion struct {
 }
 
 type Project struct {
-	ID           string            `json:"id,omitempty"`
-	Title        string            `json:"title"`
-	Kind         string            `json:"kind,omitempty"`
-	Brief        string            `json:"brief,omitempty"`
-	Skills       []string          `json:"skills,omitempty"`
-	Milestones   []Milestone       `json:"milestones,omitempty"`
-	Rubric       []RubricCriterion `json:"rubric,omitempty"`
-	StarterFiles []string          `json:"starterFiles,omitempty"`
-	UnitID       string            `json:"unitId,omitempty"`
+	ID                  string            `json:"id,omitempty"`
+	Title               string            `json:"title"`
+	Kind                string            `json:"kind,omitempty"`
+	Brief               string            `json:"brief,omitempty"`
+	Skills              []string          `json:"skills,omitempty"`
+	Milestones          []Milestone       `json:"milestones,omitempty"`
+	Rubric              []RubricCriterion `json:"rubric,omitempty"`
+	StarterFiles        []string          `json:"starterFiles,omitempty"`
+	StarterFileContents map[string]string `json:"starterFileContents,omitempty"`
+	UnitID              string            `json:"unitId,omitempty"`
 }
 
 type SheetSection struct {
@@ -588,6 +589,21 @@ func normalizeProjects(c *Course) error {
 		}
 		project.Rubric = rubric
 		project.StarterFiles = cleanList(project.StarterFiles, 24, 240)
+		if len(project.StarterFileContents) > 0 {
+			kept := make(map[string]string, len(project.StarterFileContents))
+			for path, content := range project.StarterFileContents {
+				path = clean(path, 240)
+				if path == "" {
+					continue
+				}
+				kept[path] = clean(content, 20000)
+			}
+			if len(kept) > 0 {
+				project.StarterFileContents = kept
+			} else {
+				project.StarterFileContents = nil
+			}
+		}
 		seen[project.ID] = struct{}{}
 		projects = append(projects, project)
 	}

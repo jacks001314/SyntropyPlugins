@@ -91,6 +91,7 @@ var methods = []string{
 	"teacher.material_upload",
 	"teacher.material_get",
 	"teacher.material_delete",
+	"teacher.material_search",
 	"teacher.material_digest",
 	"teacher.studio_generate",
 	"teacher.studio_list",
@@ -269,6 +270,10 @@ func (s *Service) Handle(ctx context.Context, method string, raw json.RawMessage
 		return s.getMaterial(ctx, raw)
 	case "teacher.material_delete":
 		return s.deleteMaterial(ctx, raw)
+	case "teacher.material_search":
+		return s.searchMaterials(ctx, raw)
+	case "teacher.course_import":
+		return s.importCoursePack(ctx, raw)
 	case "teacher.material_digest":
 		return s.wrapMaterialDigest(ctx, raw)
 	case "teacher.studio_generate":

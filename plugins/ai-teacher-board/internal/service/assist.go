@@ -67,8 +67,9 @@ func (s *Service) generateAssist(ctx context.Context, raw json.RawMessage) (any,
 	default:
 		b.WriteString("讲概念模式：先用一句话回答核心，再从直觉、准确定义、最小例子三个层次讲清楚，最后给一个自测问题。\n")
 	}
-	b.WriteString("要求：3–6 个教学步骤，每步 1–3 句口语讲解和 1–3 个白板 ops。可用 title/h/p/note/math/list/table/svg。函数图/几何图尽量用 SVG 画出。行内公式用 $…$。最后一步可用 note 总结。\n")
-	b.WriteString("返回 JSON：{\"title\":\"短标题\",\"steps\":[{\"id\":\"assist-1\",\"title\":\"短标题\",\"say\":\"自然的中文口语讲解\",\"ops\":[{\"type\":\"p\",\"text\":\"…\"}],\"goal\":0,\"conceptIds\":[]}]}。只返回合法 JSON，不要代码围栏。")
+	b.WriteString(boardPromptReference("即时答疑白板"))
+	b.WriteString("要求：3–6 个教学步骤，每步 1–3 句口语讲解和 1–3 个白板 ops。可用 title/h/p/note/math/list/table/svg/chart/plot/anim/mark。讲到几何、向量、函数、概率或矩阵变换必须画图；画图模式至少有 svg 或 plot。所有 op 用 t 字段（不是 type），公式用 {\\\"t\\\":\\\"math\\\",\\\"tex\\\":\\\"…\\\"}，行内公式用 $…$。函数图/几何图尽量用 svg，函数曲线用 plot，精确数据用 chart。最后一步可用 note 总结。\n")
+	b.WriteString("返回 JSON：{\"title\":\"短标题\",\"steps\":[{\"id\":\"assist-1\",\"title\":\"短标题\",\"say\":\"自然的中文口语讲解\",\"ops\":[{\"t\":\"p\",\"text\":\"…\"}],\"goal\":0,\"conceptIds\":[]}]}。只返回合法 JSON，不要代码围栏。")
 	value := minimalCourseForLesson(lesson.Lesson{Title: request.Request})
 	parsed, err := s.generateJSON(ctx, "assist", value, b.String(), 6000, func(raw json.RawMessage) error {
 		var wire struct {
@@ -77,8 +78,8 @@ func (s *Service) generateAssist(ctx context.Context, raw json.RawMessage) (any,
 		if err := json.Unmarshal(raw, &wire); err != nil {
 			return err
 		}
-		if len(wire.Steps) < 3 || len(wire.Steps) > 6 {
-			return errors.New("assist board needs 3 to 6 steps")
+		if len(wire.Steps) < 4 || len(wire.Steps) > 7 {
+			return errors.New("assist board needs 4 to 7 steps")
 		}
 		for i := range wire.Steps {
 			wire.Steps[i].Check = nil

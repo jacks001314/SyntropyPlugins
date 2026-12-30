@@ -30,11 +30,14 @@ func (s *Service) generateShort(ctx context.Context, raw json.RawMessage) (any, 
 	}
 	prompt := fmt.Sprintf(`请为「%s」设计一段约两分钟的讲解短片白板脚本。学习者是希望快速抓住核心的中文用户。
 要求：
-- 4–6 个教学步骤，每步 1–3 句口语讲解和 1–3 个白板 ops；
-- 第一步用问题或生活情境开场；中间用直观例子、图示或公式；最后用一句记忆点和自测问题收尾；
-- 语速适合两分钟内讲完，不要写题目检查；
-- ops 可用 title/h/p/note/math/list/table/svg，公式用 $…$。
-返回 JSON：{"title":"短片标题","hook":"一句开场钩子","steps":[{"id":"short-1","title":"短标题","say":"自然的中文口语讲解","ops":[{"type":"p","text":"…"}],"goal":0,"conceptIds":[]}]}。只返回合法 JSON，不要代码围栏。`, subject)
+- 6–9 个教学步骤，每步 1–4 句口语讲解和 1–4 个白板 ops，每个 op 给 at（0-based 句子索引，不下降）；步骤不要超过 2 页（用 col/page 控制）；
+- 白板只写值得停留的标题、关键短语、公式、图和例题；先直觉、再形式化、再一个完整例子；
+- 至少 2–3 步含 svg/chart/plot 图；讲几何、向量、函数、概率、矩阵变换必须画图；
+- 所有 op 用 t 字段（不是 type），可用 title/h/p/note/math/list/table/code/svg/chart/plot/anim/mark/col/page；表格用 head + rows；plot 用 x/y/fns/params；chart 用 series 或 data；
+- 第一步用问题或生活情境开场；最后用一句记忆点和自测问题收尾；
+- 语速适合两分钟内讲完，不要写题目检查。
+返回 JSON：{"title":"短片标题","hook":"一句开场钩子","steps":[{"id":"short-1","title":"短标题","say":"自然的中文口语讲解","ops":[{"t":"p","text":"…","at":0}],"goal":0,"conceptIds":[]}]}。只返回合法 JSON，不要代码围栏。`, subject)
+	prompt += boardPromptReference("讲解短片")
 	value := minimalCourseForLesson(lesson.Lesson{Title: subject})
 	parsed, err := s.generateJSON(ctx, "short", value, prompt, 6000, func(raw json.RawMessage) error {
 		var wire struct {
@@ -44,8 +47,8 @@ func (s *Service) generateShort(ctx context.Context, raw json.RawMessage) (any, 
 		if err := json.Unmarshal(raw, &wire); err != nil {
 			return err
 		}
-		if len(wire.Steps) < 3 || len(wire.Steps) > 6 {
-			return errors.New("short needs 3 to 6 steps")
+		if len(wire.Steps) < 6 || len(wire.Steps) > 9 {
+			return errors.New("short needs 6 to 9 steps")
 		}
 		for i := range wire.Steps {
 			wire.Steps[i].Aside = nil

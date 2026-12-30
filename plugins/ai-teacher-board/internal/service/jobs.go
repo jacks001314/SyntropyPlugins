@@ -31,11 +31,12 @@ func trackerFromContext(ctx context.Context) *jobTracker {
 }
 
 type activeJob struct {
-	id       string
-	courseID string
-	kind     string
-	cancel   context.CancelFunc
-	done     chan struct{}
+	id           string
+	courseID     string
+	kind         string
+	cancel       context.CancelFunc
+	done         chan struct{}
+	userCanceled bool
 }
 
 type jobTracker struct {
@@ -291,7 +292,19 @@ func (t *jobTracker) fail(ctx context.Context, err error) storage.CraftJob {
 	canceled := errors.Is(err, context.Canceled) || t.ctx.Err() != nil
 	message := "已停止生成"
 	status := "canceled"
-	if !canceled {
+	if canceled && t.s != nil {
+		// Only an explicit job_cancel is a learner cancellation. A host request
+		// ending (page reload, transport interruption or the app bridge limit)
+		// keeps the job resumable instead of pretending the learner stopped it.
+		t.s.jobMu.Lock()
+		active := t.s.activeJobs[t.job.ID]
+		userCanceled := active != nil && active.userCanceled
+		t.s.jobMu.Unlock()
+		if !userCanceled {
+			status = "interrupted"
+			message = "生成连接已中断，已保存的进度仍可继续"
+		}
+	} else if !canceled {
 		status = "failed"
 		message = "生成失败"
 		if err != nil {
@@ -307,7 +320,14 @@ func (t *jobTracker) fail(ctx context.Context, err error) storage.CraftJob {
 	t.closed = true
 	t.job.Status = status
 	t.job.Phase = status
-	t.job.Label = map[bool]string{true: "已取消", false: "生成失败"}[canceled]
+	switch status {
+	case "canceled":
+		t.job.Label = "已取消"
+	case "interrupted":
+		t.job.Label = "连接中断，可继续"
+	default:
+		t.job.Label = "生成失败"
+	}
 	t.job.Error = message
 	t.job.FinishedAt = now
 	t.persistLocked()
@@ -346,9 +366,46 @@ func tailRunes(value string, limit int) string {
 	return string(runes[len(runes)-limit:])
 }
 
-// jobGet returns one durable job. A running row that no longer has an active
-// handler (for example after the plugin process restarted) is reported as
-// interrupted so the UI can offer resume instead of polling forever.
+// supersedeRecoverableJobs closes older interrupted attempts when a new staged
+// request takes over the same work. The replacement job becomes the only
+// actionable entry, so refresh never offers to resume a stale attempt.
+func (s *Service) supersedeRecoverableJobs(ctx context.Context, courseID, kind, label string) {
+	courseID = strings.TrimSpace(courseID)
+	if courseID == "" || strings.TrimSpace(kind) == "" {
+		return
+	}
+	items, err := s.store.ListJobs(ctx, courseID, 50)
+	if err != nil {
+		return
+	}
+	now := s.now()
+	for _, item := range items {
+		if item.CourseID != courseID || item.Kind != kind {
+			continue
+		}
+		switch item.Status {
+		case "running", "queued", "interrupted", "failed", "canceled":
+		default:
+			continue
+		}
+		s.jobMu.Lock()
+		_, active := s.activeJobs[item.ID]
+		s.jobMu.Unlock()
+		if active {
+			continue
+		}
+		item.Status = "superseded"
+		item.Phase = "superseded"
+		item.Label = label
+		item.Error = ""
+		item.FinishedAt = now
+		_, _ = s.store.UpdateJob(context.WithoutCancel(ctx), item, now)
+	}
+}
+
+// jobGet returns one durable job. A running or queued row that no longer has
+// an active handler (for example after the plugin process restarted) is
+// reported as interrupted so the UI can offer resume instead of polling forever.
 func (s *Service) jobGet(ctx context.Context, raw json.RawMessage) (any, error) {
 	var request struct {
 		JobID string `json:"jobId"`
@@ -389,7 +446,7 @@ func (s *Service) jobList(ctx context.Context, raw json.RawMessage) (any, error)
 }
 
 func (s *Service) reconcileStaleJob(ctx context.Context, job *storage.CraftJob) {
-	if job == nil || job.Status != "running" {
+	if job == nil || (job.Status != "running" && job.Status != "queued") {
 		return
 	}
 	s.jobMu.Lock()
@@ -439,6 +496,9 @@ func (s *Service) jobCancel(ctx context.Context, raw json.RawMessage) (any, erro
 	}
 	s.jobMu.Lock()
 	active := s.activeJobs[job.ID]
+	if active != nil {
+		active.userCanceled = true
+	}
 	s.jobMu.Unlock()
 	if active != nil {
 		active.cancel()
@@ -497,7 +557,7 @@ func (s *Service) jobResume(ctx context.Context, raw json.RawMessage) (any, erro
 	if err != nil {
 		return nil, err
 	}
-	if job.Status == "completed" {
+	if job.Status == "completed" || job.Status == "superseded" {
 		return map[string]any{"ok": true, "job": job, "complete": true}, nil
 	}
 	switch job.Kind {
@@ -583,7 +643,7 @@ func (s *Service) resumeLatestInterruptedJob(ctx context.Context, raw json.RawMe
 		if request.Kind != "" && job.Kind != request.Kind {
 			continue
 		}
-		if job.Status == "interrupted" || job.Status == "canceled" || job.Status == "failed" {
+		if job.Status == "interrupted" || job.Status == "canceled" || job.Status == "failed" || job.Status == "queued" {
 			return s.jobResume(ctx, mustRaw(map[string]any{"jobId": job.ID}))
 		}
 	}
