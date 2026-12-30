@@ -522,6 +522,13 @@ html, body { background: #151619; color: var(--dsh-text); }
 .nav-item:hover { background: rgba(255,255,255,.055); color: var(--dsh-text); }
 .nav-item.active { color: #f1f4ff; background: #2b2e35; font-weight: 650; box-shadow: inset 0 0 0 1px #3a3e47; }
 .theme-light .nav-item:hover { background: #e9edf5; color: #1f2430; } .theme-light .nav-item.active { color: #1f2430; background: #e7ebf3; box-shadow: inset 0 0 0 1px #d6deec; }
+/* Light theme: keep sidebar text/icons readable on the light sidebar surface. The later DSH parity pass sets .nav-item to --aha-text (#eceef2), which is invisible on #f3f5f8. */
+.theme-light .nav-item { color: #3a4558; }
+.theme-light .nav-item:hover { color: #1f2430; }
+.theme-light .brand-copy strong { color: #1f2430; }
+.theme-light .brand-copy small { color: #687180; }
+.theme-light .brand-mark { color: #3147c9; }
+.theme-light .nav-label { color: #7b8698; }
 .nav-icon svg { width: 18px; height: 18px; stroke-width: 1.65; }
 .workspace { background: var(--dsh-bg); }
 .topbar { min-height: 52px; padding: 8px 26px; border-bottom-color: var(--dsh-line); background: color-mix(in srgb, var(--dsh-bg) 92%, transparent); } .theme-light .topbar { background: rgba(250,251,253,.95); }
