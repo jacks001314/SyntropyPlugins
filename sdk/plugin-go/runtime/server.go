@@ -88,6 +88,13 @@ func requestIDFromContext(ctx context.Context) string {
 	return id
 }
 
+// RequestIDFromContext returns the active app request id attached by Serve.
+// Plugins use it when a later app call needs to cancel or query a run that was
+// started by an earlier app request.
+func RequestIDFromContext(ctx context.Context) string {
+	return requestIDFromContext(ctx)
+}
+
 type wireFrame struct {
 	ProtocolVersion int             `json:"protocolVersion,omitempty"`
 	Type            string          `json:"type"`

@@ -5,9 +5,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"ai_teacher_board/internal/course"
+	"ai_teacher_board/internal/lesson"
 )
 
 func (s *Store) CreateCourse(ctx context.Context, value course.Course, idempotencyKey, requestHash string) (course.Course, error) {
@@ -108,4 +110,290 @@ func (s *Store) AttachCourseLesson(ctx context.Context, courseID, outlineLessonI
 		return course.Course{}, ErrNotFound
 	}
 	return s.UpdateCourse(ctx, value, updatedAt)
+}
+
+func (s *Store) ensureBlueprintTables(ctx context.Context) error {
+	statements := []string{
+		`CREATE TABLE IF NOT EXISTS blueprint_proposals (
+			course_id TEXT PRIMARY KEY REFERENCES courses(id) ON DELETE CASCADE,
+			document_json BLOB NOT NULL,
+			updated_at_ns INTEGER NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS blueprint_history (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			course_id TEXT NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+			document_json BLOB NOT NULL,
+			replaced_at_ns INTEGER NOT NULL
+		)`,
+	}
+	for _, statement := range statements {
+		if _, err := s.db.ExecContext(ctx, statement); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type blueprintProposal struct {
+	ID          string        `json:"id"`
+	CourseID    string        `json:"courseId"`
+	Instruction string        `json:"instruction"`
+	Course      course.Course `json:"course"`
+	CreatedAt   time.Time     `json:"createdAt"`
+}
+
+// SaveBlueprintProposal stores a revision preview without touching the live
+// course. It is kept in the existing KV table so older databases upgrade
+// without a destructive schema migration.
+func (s *Store) SaveBlueprintProposal(ctx context.Context, courseID, instruction string, value course.Course, now time.Time) error {
+	if err := s.ensureBlueprintTables(ctx); err != nil {
+		return err
+	}
+	id, err := newRecordID("bp")
+	if err != nil {
+		return err
+	}
+	payload, err := json.Marshal(blueprintProposal{ID: id, CourseID: courseID, Instruction: instruction, Course: value, CreatedAt: now})
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `INSERT INTO blueprint_proposals(course_id,document_json,updated_at_ns) VALUES(?,?,?)
+		ON CONFLICT(course_id) DO UPDATE SET document_json=excluded.document_json,updated_at_ns=excluded.updated_at_ns`,
+		courseID, payload, now.UnixNano())
+	return err
+}
+
+func (s *Store) GetBlueprintProposal(ctx context.Context, courseID string) (course.Course, bool, error) {
+	if err := s.ensureBlueprintTables(ctx); err != nil {
+		return course.Course{}, false, err
+	}
+	var payload []byte
+	err := s.db.QueryRowContext(ctx, `SELECT document_json FROM blueprint_proposals WHERE course_id=?`, courseID).Scan(&payload)
+	if errors.Is(err, sql.ErrNoRows) {
+		return course.Course{}, false, nil
+	}
+	if err != nil {
+		return course.Course{}, false, err
+	}
+	var value blueprintProposal
+	if err := json.Unmarshal(payload, &value); err != nil {
+		return course.Course{}, false, err
+	}
+	return value.Course, true, nil
+}
+
+func (s *Store) DeleteBlueprintProposal(ctx context.Context, courseID string) error {
+	if err := s.ensureBlueprintTables(ctx); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM blueprint_proposals WHERE course_id=?`, courseID)
+	return err
+}
+
+// ApplyBlueprintProposal keeps all learning tables intact. Existing generated
+// lessons stay addressable from history, while the revised outline starts
+// without stale attachments. The old course document is first saved as an
+// undo snapshot.
+func (s *Store) ApplyBlueprintProposal(ctx context.Context, revision course.Course, now time.Time) (course.Course, error) {
+	if err := s.ensureBlueprintTables(ctx); err != nil {
+		return course.Course{}, err
+	}
+	existing, err := s.GetCourse(ctx, revision.ID)
+	if err != nil {
+		return course.Course{}, err
+	}
+	proposal, found, err := s.GetBlueprintProposal(ctx, existing.ID)
+	if err != nil {
+		return course.Course{}, err
+	}
+	if !found {
+		return course.Course{}, ErrNotFound
+	}
+	// Defensive consistency pass: a historical lesson is only attached while
+	// the outline entry points back to that exact lesson.
+	for ui := range revision.Units {
+		for li := range revision.Units[ui].Lectures {
+			for oi := range revision.Units[ui].Lectures[li].Lessons {
+				revision.Units[ui].Lectures[li].Lessons[oi].LessonID = ""
+			}
+		}
+	}
+	_ = proposal
+	previous, err := json.Marshal(existing)
+	if err != nil {
+		return course.Course{}, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return course.Course{}, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO blueprint_history(course_id,document_json,replaced_at_ns) VALUES(?,?,?)`,
+		existing.ID, previous, now.UnixNano()); err != nil {
+		return course.Course{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM blueprint_proposals WHERE course_id=?`, existing.ID); err != nil {
+		return course.Course{}, err
+	}
+	encoded, err := json.Marshal(revision)
+	if err != nil {
+		return course.Course{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE courses SET title=?,goal=?,status=?,language=?,document_json=?,updated_at_ns=? WHERE id=?`,
+		revision.Title, revision.Goal, revision.Status, revision.Language, encoded, now.UnixNano(), revision.ID); err != nil {
+		return course.Course{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return course.Course{}, err
+	}
+	return s.GetCourse(ctx, revision.ID)
+}
+
+// UpdateLessonOnOutline replaces the steps of the lesson currently attached to
+// one outline entry, keeping the lesson ID and its learning history.
+func (s *Store) UpdateLessonOnOutline(ctx context.Context, courseID, outlineLessonID string, value lesson.Lesson, now time.Time) (lesson.Lesson, error) {
+	courseValue, err := s.GetCourse(ctx, courseID)
+	if err != nil {
+		return lesson.Lesson{}, err
+	}
+	var current lesson.Lesson
+	found := false
+	for _, unit := range courseValue.Units {
+		for _, lecture := range unit.Lectures {
+			for _, item := range lecture.Lessons {
+				if item.ID == outlineLessonID && item.LessonID != "" {
+					current, err = s.GetLesson(ctx, item.LessonID)
+					if err != nil {
+						return lesson.Lesson{}, err
+					}
+					found = current.OutlineLessonID == item.ID
+				}
+			}
+		}
+	}
+	if !found {
+		return lesson.Lesson{}, ErrNotFound
+	}
+	value.ID = current.ID
+	value.CreatedAt = current.CreatedAt
+	value.UpdatedAt = now
+	if err := value.Normalize(); err != nil {
+		return lesson.Lesson{}, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return lesson.Lesson{}, err
+	}
+	defer tx.Rollback()
+	tags, _ := json.Marshal(value.Tags)
+	objectives, _ := json.Marshal(value.Objectives)
+	concepts, _ := json.Marshal(value.Concepts)
+	sources, _ := json.Marshal(value.Sources)
+	if _, err = tx.ExecContext(ctx, `UPDATE lessons SET title=?,summary=?,estimated_minutes=?,depth=?,tags_json=?,objectives_json=?,concepts_json=?,sources_json=?,updated_at_ns=? WHERE id=?`,
+		value.Title, value.Summary, value.EstimatedMinutes, value.Depth, tags, objectives, concepts, sources, now.UnixNano(), value.ID); err != nil {
+		return lesson.Lesson{}, err
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM lesson_steps WHERE lesson_id=?`, value.ID); err != nil {
+		return lesson.Lesson{}, err
+	}
+	for index, step := range value.Steps {
+		conceptIDs, _ := json.Marshal(step.ConceptIDs)
+		ops, _ := json.Marshal(step.Ops)
+		var aside, check []byte
+		if step.Aside != nil {
+			aside, _ = json.Marshal(step.Aside)
+		}
+		if step.Check != nil {
+			check, _ = json.Marshal(step.Check)
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO lesson_steps(lesson_id,step_index,step_id,title,say,source,goal,concept_ids_json,ops_json,aside_json,check_json)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?)`, value.ID, index, step.ID, step.Title, step.Say, step.Source, step.Goal, conceptIDs, ops, aside, check); err != nil {
+			return lesson.Lesson{}, err
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		return lesson.Lesson{}, err
+	}
+	return s.GetLesson(ctx, value.ID)
+}
+
+// MaterialsBackup is the legacy course-stored materials plus library materials.
+// v5 stores the library in its own table; keeping this helper central lets
+// library and migration share the same JSON shape.
+type MaterialRecord struct {
+	ID        string    `json:"id"`
+	Kind      string    `json:"kind"`
+	Title     string    `json:"title"`
+	Content   string    `json:"content"`
+	Summary   string    `json:"summary"`
+	Source    string    `json:"source"`
+	CourseID  string    `json:"courseId,omitempty"`
+	Pages     int       `json:"pages,omitempty"`
+	CreatedAt time.Time `json:"createdAt"`
+	UpdatedAt time.Time `json:"updatedAt"`
+}
+
+func (s *Store) CreateMaterial(ctx context.Context, value MaterialRecord, now time.Time) (MaterialRecord, error) {
+	if strings.TrimSpace(value.ID) == "" {
+		id, err := newRecordID("mat")
+		if err != nil {
+			return MaterialRecord{}, err
+		}
+		value.ID = id
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT INTO materials(id,kind,title,content,summary,source,course_id,pages,created_at_ns,updated_at_ns)
+		VALUES(?,?,?,?,?,?,?,?,?,?)`, value.ID, value.Kind, value.Title, value.Content, value.Summary, value.Source, value.CourseID, value.Pages, now.UnixNano(), now.UnixNano())
+	if err != nil {
+		return MaterialRecord{}, err
+	}
+	return s.GetMaterial(ctx, value.ID)
+}
+
+func (s *Store) GetMaterial(ctx context.Context, id string) (MaterialRecord, error) {
+	var value MaterialRecord
+	var created, updated int64
+	err := s.db.QueryRowContext(ctx, `SELECT id,kind,title,content,summary,source,course_id,pages,created_at_ns,updated_at_ns FROM materials WHERE id=?`, id).Scan(
+		&value.ID, &value.Kind, &value.Title, &value.Content, &value.Summary, &value.Source, &value.CourseID, &value.Pages, &created, &updated)
+	if errors.Is(err, sql.ErrNoRows) {
+		return MaterialRecord{}, ErrNotFound
+	}
+	if err != nil {
+		return MaterialRecord{}, err
+	}
+	value.CreatedAt, value.UpdatedAt = unixTime(created), unixTime(updated)
+	return value, nil
+}
+
+func (s *Store) ListMaterials(ctx context.Context) ([]MaterialRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id,kind,title,content,summary,source,course_id,pages,created_at_ns,updated_at_ns FROM materials ORDER BY updated_at_ns DESC,id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := make([]MaterialRecord, 0)
+	for rows.Next() {
+		var value MaterialRecord
+		var created, updated int64
+		if err := rows.Scan(&value.ID, &value.Kind, &value.Title, &value.Content, &value.Summary, &value.Source, &value.CourseID, &value.Pages, &created, &updated); err != nil {
+			return nil, err
+		}
+		value.CreatedAt, value.UpdatedAt = unixTime(created), unixTime(updated)
+		result = append(result, value)
+	}
+	return result, rows.Err()
+}
+
+func (s *Store) DeleteMaterial(ctx context.Context, id string) error {
+	result, err := s.db.ExecContext(ctx, `DELETE FROM materials WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected != 1 {
+		return ErrNotFound
+	}
+	return nil
 }

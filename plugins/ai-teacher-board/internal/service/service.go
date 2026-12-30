@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"ai_teacher_board/internal/lesson"
@@ -22,7 +23,7 @@ import (
 
 const (
 	PluginID       = "syntropy.ai-teacher-board"
-	DefaultVersion = "0.3.3"
+	DefaultVersion = "0.5.0"
 )
 
 var Version = runtimeVersion(os.Getenv("SYNTROPY_PLUGIN_VERSION"))
@@ -42,6 +43,9 @@ var methods = []string{
 	"teacher.lesson_list",
 	"teacher.lesson_get",
 	"teacher.lesson_export",
+	"teacher.lesson_generate",
+	"teacher.practice_generate",
+	"teacher.flashcard_generate",
 	"teacher.session_start",
 	"teacher.session_current",
 	"teacher.session_get",
@@ -55,6 +59,11 @@ var methods = []string{
 	"teacher.course_update",
 	"teacher.course_get",
 	"teacher.course_list",
+	"teacher.craft_start",
+	"teacher.craft_blueprint",
+	"teacher.blueprint_revise",
+	"teacher.blueprint_apply",
+	"teacher.sheet_create",
 	"teacher.dashboard",
 	"teacher.practice_create",
 	"teacher.practice_list",
@@ -76,6 +85,44 @@ var methods = []string{
 	"teacher.chat_append",
 	"teacher.chat_clear",
 	"teacher.chat_send",
+	"teacher.lesson_aside",
+	"teacher.aside_list",
+	"teacher.assist_generate",
+	"teacher.material_upload",
+	"teacher.material_get",
+	"teacher.material_delete",
+	"teacher.material_search",
+	"teacher.material_digest",
+	"teacher.course_import",
+	"teacher.studio_generate",
+	"teacher.studio_list",
+	"teacher.studio_get",
+	"teacher.studio_delete",
+	"teacher.short_generate",
+	"teacher.short_list",
+	"teacher.short_get",
+	"teacher.settings_get",
+	"teacher.settings_update",
+	"teacher.plan_save",
+	"teacher.plan_add_exam",
+	"teacher.plan_remove_exam",
+	"teacher.plan_toggle_item",
+	"teacher.exam_notes",
+	"teacher.paper_create",
+	"teacher.paper_list",
+	"teacher.paper_start",
+	"teacher.paper_get",
+	"teacher.paper_answer",
+	"teacher.paper_finish",
+	"teacher.paper_delete",
+	"teacher.project_get",
+	"teacher.project_submit",
+	"teacher.job_get",
+	"teacher.job_list",
+	"teacher.job_cancel",
+	"teacher.job_resume",
+	"teacher.craft_skeleton",
+	"teacher.craft_expand",
 }
 
 type Service struct {
@@ -83,10 +130,12 @@ type Service struct {
 	now        func() time.Time
 	newID      func(string) (string, error)
 	hostCaller func(context.Context, pluginruntime.HostRequest, func(pluginruntime.HostEvent)) (json.RawMessage, error)
+	jobMu      sync.Mutex
+	activeJobs map[string]*activeJob
 }
 
 func New(store *storage.Store) *Service {
-	return &Service{store: store, now: func() time.Time { return time.Now().UTC() }, newID: lesson.NewID}
+	return &Service{store: store, now: func() time.Time { return time.Now().UTC() }, newID: lesson.NewID, activeJobs: map[string]*activeJob{}}
 }
 
 func (s *Service) Register(register func(string, func(context.Context, json.RawMessage) (any, error))) {
@@ -114,6 +163,12 @@ func (s *Service) Handle(ctx context.Context, method string, raw json.RawMessage
 		return s.getLesson(ctx, raw)
 	case "teacher.lesson_export":
 		return s.exportLesson(ctx, raw)
+	case "teacher.lesson_generate":
+		return s.wrapLessonGenerate(ctx, raw)
+	case "teacher.practice_generate":
+		return s.wrapPracticeGenerate(ctx, raw)
+	case "teacher.flashcard_generate":
+		return s.wrapFlashcardsGenerate(ctx, raw)
 	case "teacher.session_start":
 		return s.startSession(ctx, raw)
 	case "teacher.session_current":
@@ -140,6 +195,28 @@ func (s *Service) Handle(ctx context.Context, method string, raw json.RawMessage
 		return s.getCourse(ctx, raw)
 	case "teacher.course_list":
 		return s.listCourses(ctx)
+	case "teacher.craft_start":
+		return s.craftStartWithJob(ctx, raw)
+	case "teacher.craft_blueprint":
+		return s.craftBlueprintWithJob(ctx, raw)
+	case "teacher.craft_skeleton":
+		return s.craftSkeleton(ctx, raw)
+	case "teacher.craft_expand":
+		return s.craftExpand(ctx, raw)
+	case "teacher.job_get":
+		return s.jobGet(ctx, raw)
+	case "teacher.job_list":
+		return s.jobList(ctx, raw)
+	case "teacher.job_cancel":
+		return s.jobCancel(ctx, raw)
+	case "teacher.job_resume":
+		return s.jobResume(ctx, raw)
+	case "teacher.blueprint_revise":
+		return s.wrapBlueprintRevise(ctx, raw)
+	case "teacher.blueprint_apply":
+		return s.applyBlueprintRevision(ctx, raw)
+	case "teacher.sheet_create":
+		return s.wrapSheetCreate(ctx, raw)
 	case "teacher.dashboard":
 		return s.dashboard(ctx)
 	case "teacher.practice_create":
@@ -182,6 +259,70 @@ func (s *Service) Handle(ctx context.Context, method string, raw json.RawMessage
 		return s.clearChat(ctx)
 	case "teacher.chat_send":
 		return s.chatSend(ctx, raw)
+	case "teacher.lesson_aside":
+		return s.wrapLessonAside(ctx, raw)
+	case "teacher.aside_list":
+		return s.listLessonAsides(ctx, raw)
+	case "teacher.assist_generate":
+		return s.wrapAssistGenerate(ctx, raw)
+	case "teacher.material_upload":
+		return s.uploadMaterial(ctx, raw)
+	case "teacher.material_get":
+		return s.getMaterial(ctx, raw)
+	case "teacher.material_delete":
+		return s.deleteMaterial(ctx, raw)
+	case "teacher.material_search":
+		return s.searchMaterials(ctx, raw)
+	case "teacher.course_import":
+		return s.importCoursePack(ctx, raw)
+	case "teacher.material_digest":
+		return s.wrapMaterialDigest(ctx, raw)
+	case "teacher.studio_generate":
+		return s.wrapStudioGenerate(ctx, raw)
+	case "teacher.studio_list":
+		return s.listStudio(ctx, raw)
+	case "teacher.studio_get":
+		return s.getStudio(ctx, raw)
+	case "teacher.studio_delete":
+		return s.deleteStudio(ctx, raw)
+	case "teacher.short_generate":
+		return s.wrapShortGenerate(ctx, raw)
+	case "teacher.short_list":
+		return s.listShorts(ctx, raw)
+	case "teacher.short_get":
+		return s.getShort(ctx, raw)
+	case "teacher.settings_get":
+		return s.getSettings(ctx)
+	case "teacher.settings_update":
+		return s.updateSettings(ctx, raw)
+	case "teacher.plan_save":
+		return s.savePlan(ctx, raw)
+	case "teacher.plan_add_exam":
+		return s.addPlanExam(ctx, raw)
+	case "teacher.plan_remove_exam":
+		return s.removePlanExam(ctx, raw)
+	case "teacher.plan_toggle_item":
+		return s.togglePlanItem(ctx, raw)
+	case "teacher.paper_create":
+		return s.wrapPaperCreate(ctx, raw)
+	case "teacher.paper_list":
+		return s.listPapers(ctx, raw)
+	case "teacher.paper_start":
+		return s.startPaper(ctx, raw)
+	case "teacher.paper_get":
+		return s.getPaper(ctx, raw)
+	case "teacher.paper_answer":
+		return s.answerPaper(ctx, raw)
+	case "teacher.paper_finish":
+		return s.finishPaper(ctx, raw)
+	case "teacher.paper_delete":
+		return s.deletePaper(ctx, raw)
+	case "teacher.project_get":
+		return s.projectGet(ctx, raw)
+	case "teacher.project_submit":
+		return s.projectSubmit(ctx, raw)
+	case "teacher.exam_notes":
+		return s.saveExamNotes(ctx, raw)
 	default:
 		return nil, fmt.Errorf("method not found: %s", method)
 	}
@@ -595,8 +736,9 @@ type sessionAnswerRequest struct {
 }
 
 type answerResult struct {
-	Answer  storage.Answer `json:"answer"`
-	Session sessionView    `json:"session"`
+	Answer      storage.Answer `json:"answer"`
+	Explanation string         `json:"explanation,omitempty"`
+	Session     sessionView    `json:"session"`
 }
 
 func (s *Service) answerSession(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -658,7 +800,7 @@ func (s *Service) answerSession(ctx context.Context, raw json.RawMessage) (any, 
 	if err != nil {
 		return nil, err
 	}
-	return answerResult{Answer: answer, Session: view}, nil
+	return answerResult{Answer: answer, Explanation: step.Check.Explanation, Session: view}, nil
 }
 
 type reviewRequest struct {
@@ -718,17 +860,18 @@ func (s *Service) reviewAnswer(ctx context.Context, raw json.RawMessage) (any, e
 }
 
 type sessionView struct {
-	Session              storage.Session  `json:"session"`
-	Lesson               lesson.Lesson    `json:"lesson"`
-	TotalSteps           int              `json:"totalSteps"`
-	ProgressPercent      int              `json:"progressPercent"`
-	CurrentStep          *lesson.Step     `json:"currentStep,omitempty"`
-	CurrentCheckAnswered bool             `json:"currentCheckAnswered"`
-	CanAdvance           bool             `json:"canAdvance"`
-	Answers              []storage.Answer `json:"answers"`
-	PendingReviews       int              `json:"pendingReviews"`
-	Recommendation       string           `json:"recommendation"`
-	Events               []storage.Event  `json:"events,omitempty"`
+	Session              storage.Session       `json:"session"`
+	Lesson               lesson.Lesson         `json:"lesson"`
+	TotalSteps           int                   `json:"totalSteps"`
+	ProgressPercent      int                   `json:"progressPercent"`
+	CurrentStep          *lesson.Step          `json:"currentStep,omitempty"`
+	CurrentCheckAnswered bool                  `json:"currentCheckAnswered"`
+	CanAdvance           bool                  `json:"canAdvance"`
+	Answers              []storage.Answer      `json:"answers"`
+	PendingReviews       int                   `json:"pendingReviews"`
+	Recommendation       string                `json:"recommendation"`
+	Events               []storage.Event       `json:"events,omitempty"`
+	Asides               []storage.LessonAside `json:"asides,omitempty"`
 }
 
 func (s *Service) sessionView(ctx context.Context, session storage.Session) (sessionView, error) {
@@ -786,11 +929,12 @@ func (s *Service) sessionViewWithLesson(ctx context.Context, session storage.Ses
 			progress = 100
 		}
 	}
+	asides, _ := s.store.ListLessonAsides(ctx, value.ID)
 	return sessionView{
 		Session: session, Lesson: viewLesson, TotalSteps: len(playback), ProgressPercent: progress,
 		CurrentStep: current, CurrentCheckAnswered: checkAnswered, CanAdvance: canAdvance,
 		Answers: answers, PendingReviews: pending,
-		Recommendation: recommendationForLesson(states, value), Events: events,
+		Recommendation: recommendationForLesson(states, value), Events: events, Asides: asides,
 	}, nil
 }
 
@@ -989,6 +1133,11 @@ func decodeIDRequest(raw json.RawMessage, field string) (string, error) {
 		return "", fmt.Errorf("%s is required", field)
 	}
 	return id, nil
+}
+
+func mustRaw(value any) json.RawMessage {
+	raw, _ := json.Marshal(value)
+	return raw
 }
 
 func decodeStrict(raw json.RawMessage, target any) error {

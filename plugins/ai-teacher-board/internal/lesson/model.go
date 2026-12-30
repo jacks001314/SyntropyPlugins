@@ -10,8 +10,10 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -22,19 +24,30 @@ var (
 	opTypes  = map[string]struct{}{
 		"title": {}, "h": {}, "p": {}, "note": {}, "math": {}, "list": {},
 		"table": {}, "code": {}, "mark": {}, "col": {}, "page": {}, "svg": {},
+		"chart": {}, "plot": {}, "anim": {}, "missing": {}, "empty": {},
 	}
 	allowedSVGElements = map[string]struct{}{
 		"svg": {}, "g": {}, "title": {}, "line": {}, "polyline": {}, "polygon": {},
 		"circle": {}, "rect": {}, "path": {}, "text": {}, "tspan": {},
+		"ellipse": {}, "defs": {}, "marker": {}, "lineargradient": {}, "radialgradient": {},
+		"stop": {}, "clippath": {}, "mask": {}, "pattern": {}, "desc": {}, "textpath": {},
 	}
 	allowedSVGAttributes = map[string]struct{}{
-		"xmlns": {}, "viewBox": {}, "width": {}, "height": {}, "x": {}, "y": {},
+		"xmlns": {}, "viewbox": {}, "width": {}, "height": {}, "x": {}, "y": {},
 		"x1": {}, "y1": {}, "x2": {}, "y2": {}, "cx": {}, "cy": {}, "r": {},
 		"rx": {}, "ry": {}, "points": {}, "d": {}, "fill": {}, "stroke": {},
 		"stroke-width": {}, "stroke-linecap": {}, "stroke-linejoin": {},
-		"stroke-dasharray": {}, "opacity": {}, "fill-opacity": {},
-		"stroke-opacity": {}, "font-size": {}, "font-family": {}, "font-weight": {},
-		"text-anchor": {}, "dominant-baseline": {}, "transform": {},
+		"stroke-dasharray": {}, "stroke-dashoffset": {}, "stroke-miterlimit": {},
+		"opacity": {}, "fill-opacity": {}, "stroke-opacity": {}, "fill-rule": {}, "clip-rule": {},
+		"font-size": {}, "font-family": {}, "font-weight": {}, "font-style": {},
+		"text-anchor": {}, "dominant-baseline": {}, "alignment-baseline": {},
+		"letter-spacing": {}, "text-decoration": {}, "dx": {}, "dy": {}, "rotate": {},
+		"transform": {}, "marker-start": {}, "marker-mid": {}, "marker-end": {},
+		"refx": {}, "refy": {}, "markerwidth": {}, "markerheight": {}, "markerunits": {}, "orient": {},
+		"offset": {}, "stop-color": {}, "stop-opacity": {}, "gradientunits": {}, "gradienttransform": {},
+		"fx": {}, "fy": {}, "id": {}, "clip-path": {}, "mask": {}, "preserveaspectratio": {},
+		"vector-effect": {}, "patternunits": {}, "patterncontentunits": {}, "startoffset": {},
+		"textlength": {}, "lengthadjust": {}, "href": {}, "xlink:href": {},
 	}
 	safeSVGPath = regexp.MustCompile(`^[A-Za-z0-9+\-.,\s]*$`)
 )
@@ -56,16 +69,96 @@ type Aside struct {
 }
 
 type Op struct {
+	ID      string     `json:"id,omitempty"`
 	Type    string     `json:"type"`
 	Text    string     `json:"text,omitempty"`
 	TeX     string     `json:"tex,omitempty"`
 	Caption string     `json:"caption,omitempty"`
 	Code    string     `json:"code,omitempty"`
 	Items   []string   `json:"items,omitempty"`
+	Head    []string   `json:"head,omitempty"`
 	Rows    [][]string `json:"rows,omitempty"`
 	SVG     string     `json:"svg,omitempty"`
 	Ordered bool       `json:"ordered,omitempty"`
+	Tone    string     `json:"tone,omitempty"`
+	Ref     string     `json:"ref,omitempty"`
+	Style   string     `json:"style,omitempty"`
+	Lang    string     `json:"lang,omitempty"`
 	At      int        `json:"at,omitempty"`
+	// Of and Formula describe a figure that could not be drawn. MissingFigure
+	// on the DSH board keeps the caption and intended formula in place.
+	Of      string `json:"of,omitempty"`
+	Formula string `json:"formula,omitempty"`
+	// Rich board figures aligned with DSH: chart (data), plot (formulas),
+	// anim (sandboxed HTML animation). Stored as raw validated JSON so the
+	// plugin keeps the author's shape while the browser renders it exactly.
+	Chart json.RawMessage `json:"chart,omitempty"`
+	Plot  json.RawMessage `json:"plot,omitempty"`
+	Anim  json.RawMessage `json:"anim,omitempty"`
+	// T accepts DSH's alternate op type field ("t") during decoding.
+	T string `json:"t,omitempty"`
+}
+
+// UnmarshalJSON accepts both the plugin's own op shape ({"type":...}) and
+// DSH's shorthand ({"t":...}). Chart, plot and anim ops are kept whole as raw
+// JSON because their fields are read directly by the browser renderer.
+func (op *Op) UnmarshalJSON(data []byte) error {
+	type plain Op
+	var decoded plain
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*op = Op(decoded)
+	if op.Type == "" && op.T != "" {
+		op.Type = op.T
+	}
+	op.T = ""
+	op.Type = strings.ToLower(strings.TrimSpace(op.Type))
+	// DSH writes math as {"t":"math","tex":"..."}, while other model runs
+	// emit {"type":"math","latex":"..."} or {"formula":"..."}. Accept all of
+	// them so a real formula is never dropped into an empty math block.
+	if op.Type == "math" && strings.TrimSpace(op.TeX) == "" {
+		var extra struct {
+			LaTeX   string `json:"latex"`
+			Formula string `json:"formula"`
+			Math    string `json:"math"`
+		}
+		if json.Unmarshal(data, &extra) == nil {
+			switch {
+			case strings.TrimSpace(extra.LaTeX) != "":
+				op.TeX = extra.LaTeX
+			case strings.TrimSpace(extra.Formula) != "":
+				op.TeX = extra.Formula
+			case strings.TrimSpace(extra.Math) != "":
+				op.TeX = extra.Math
+			}
+		}
+	}
+	// DSH uses "rows" together with "head" (or "columns"). Store the header
+	// as the first row so the existing table renderer keeps working.
+	if len(op.Head) == 0 {
+		var extra struct {
+			Columns []string `json:"columns"`
+		}
+		if json.Unmarshal(data, &extra) == nil {
+			op.Head = extra.Columns
+		}
+	}
+	switch op.Type {
+	case "chart":
+		if len(op.Chart) == 0 {
+			op.Chart = append(json.RawMessage(nil), data...)
+		}
+	case "plot":
+		if len(op.Plot) == 0 {
+			op.Plot = append(json.RawMessage(nil), data...)
+		}
+	case "anim":
+		if len(op.Anim) == 0 {
+			op.Anim = append(json.RawMessage(nil), data...)
+		}
+	}
+	return nil
 }
 
 type Check struct {
@@ -81,6 +174,200 @@ type Check struct {
 	Hints       []string `json:"hints,omitempty"`
 	Explanation string   `json:"explanation,omitempty"`
 	ConceptIDs  []string `json:"conceptIds,omitempty"`
+}
+
+// UnmarshalJSON accepts DSH check shapes as well as the plugin's own shape.
+// DSH writes options as [{"id":"a","text":"..."}] and answers as option ids
+// (for choice) or arrays of ids (for multi), while the browser answers with
+// 0-based option indexes. Resolve those ids/texts to stable indexes at decode
+// time so both classroom checks and imported practice sets grade consistently.
+func (c *Check) UnmarshalJSON(data []byte) error {
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal(data, &probe); err != nil {
+		return err
+	}
+	optionsRaw := probe["options"]
+	delete(probe, "options")
+	clean, err := json.Marshal(probe)
+	if err != nil {
+		return err
+	}
+	type plain Check
+	var decoded plain
+	if err := json.Unmarshal(clean, &decoded); err != nil {
+		return err
+	}
+	*c = Check(decoded)
+	if c.Kind == "" {
+		var extra struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(data, &extra) == nil {
+			c.Kind = extra.Type
+		}
+	}
+	if c.Prompt == "" {
+		var extra struct {
+			Question string `json:"question"`
+		}
+		if json.Unmarshal(data, &extra) == nil {
+			c.Prompt = extra.Question
+		}
+	}
+	c.Kind = strings.ToLower(strings.TrimSpace(c.Kind))
+	if len(optionsRaw) > 0 && string(optionsRaw) != "null" {
+		options, ids, err := parseOptionList(optionsRaw)
+		if err != nil {
+			return err
+		}
+		c.Options = options
+		c.Answer = ResolveOptionAnswer(c.Answer, c.Options, ids, c.Kind == "multi")
+	}
+	return nil
+}
+
+// parseOptionList accepts both ["text"] and DSH's [{id,text,label,name}].
+func parseOptionList(raw json.RawMessage) ([]string, []string, error) {
+	var plain []string
+	if err := json.Unmarshal(raw, &plain); err == nil {
+		return plain, nil, nil
+	}
+	var objects []struct {
+		ID    string `json:"id"`
+		Text  string `json:"text"`
+		Label string `json:"label"`
+		Name  string `json:"name"`
+		Value string `json:"value"`
+	}
+	if err := json.Unmarshal(raw, &objects); err != nil {
+		return nil, nil, fmt.Errorf("invalid options: %w", err)
+	}
+	options := make([]string, 0, len(objects))
+	ids := make([]string, 0, len(objects))
+	for _, item := range objects {
+		text := strings.TrimSpace(item.Text)
+		if text == "" {
+			text = strings.TrimSpace(item.Label)
+		}
+		if text == "" {
+			text = strings.TrimSpace(item.Name)
+		}
+		if text == "" {
+			text = strings.TrimSpace(item.Value)
+		}
+		if text == "" {
+			text = strings.TrimSpace(item.ID)
+		}
+		if text == "" {
+			continue
+		}
+		options = append(options, text)
+		ids = append(ids, strings.TrimSpace(item.ID))
+	}
+	return options, ids, nil
+}
+
+// ResolveOptionAnswer converts a DSH option id/letter/text or an array of
+// them into the 0-based index form used by the UI. Unknown values are kept so
+// validation can still report a clear error.
+func ResolveOptionAnswer(answer any, options []string, ids []string, multi bool) any {
+	if answer == nil || len(options) == 0 {
+		return answer
+	}
+	resolveOne := func(value any) (any, bool) {
+		switch typed := value.(type) {
+		case float64:
+			if typed >= 0 && typed == float64(int(typed)) && int(typed) < len(options) {
+				return int(typed), true
+			}
+		case float32:
+			number := float64(typed)
+			if number >= 0 && number == float64(int(number)) && int(number) < len(options) {
+				return int(number), true
+			}
+		case int:
+			if typed >= 0 && typed < len(options) {
+				return typed, true
+			}
+		case int64:
+			if typed >= 0 && int(typed) < len(options) {
+				return int(typed), true
+			}
+		case json.Number:
+			if number, err := typed.Int64(); err == nil && number >= 0 && int(number) < len(options) {
+				return int(number), true
+			}
+		case string:
+			text := strings.TrimSpace(typed)
+			if text == "" {
+				return value, false
+			}
+			for index, id := range ids {
+				if id != "" && strings.EqualFold(id, text) {
+					return index, true
+				}
+			}
+			for index, option := range options {
+				if strings.EqualFold(strings.TrimSpace(option), text) {
+					return index, true
+				}
+			}
+			if parsed, err := strconv.Atoi(text); err == nil {
+				if parsed >= 0 && parsed < len(options) {
+					return parsed, true
+				}
+			}
+			if runes := []rune(strings.ToLower(text)); len(runes) == 1 && runes[0] >= 'a' && runes[0] <= 'z' {
+				index := int(runes[0] - 'a')
+				if index < len(options) {
+					return index, true
+				}
+			}
+		}
+		return value, false
+	}
+	if multi {
+		var values []any
+		switch typed := answer.(type) {
+		case []any:
+			values = typed
+		case []string:
+			for _, item := range typed {
+				values = append(values, item)
+			}
+		case []int:
+			for _, item := range typed {
+				values = append(values, item)
+			}
+		case string:
+			for _, part := range strings.FieldsFunc(typed, func(r rune) bool { return r == ',' || r == '，' || r == ';' || r == '；' || unicode.IsSpace(r) }) {
+				values = append(values, part)
+			}
+		default:
+			values = []any{answer}
+		}
+		result := make([]any, 0, len(values))
+		seen := map[int]struct{}{}
+		for _, item := range values {
+			resolved, ok := resolveOne(item)
+			if !ok {
+				result = append(result, item)
+				continue
+			}
+			index, _ := resolved.(int)
+			if _, duplicate := seen[index]; duplicate {
+				continue
+			}
+			seen[index] = struct{}{}
+			result = append(result, index)
+		}
+		return result
+	}
+	resolved, ok := resolveOne(answer)
+	if ok {
+		return resolved
+	}
+	return answer
 }
 
 type Step struct {
@@ -179,6 +466,8 @@ func (l *Lesson) Normalize() error {
 	}
 	seenSteps := map[string]struct{}{}
 	seenChecks := map[string]struct{}{}
+	seenOps := map[string]struct{}{}
+	opCounter := 0
 	for stepIndex := range l.Steps {
 		step := &l.Steps[stepIndex]
 		step.ID = clean(step.ID, 120)
@@ -202,9 +491,61 @@ func (l *Lesson) Normalize() error {
 		if len(step.Ops) > 48 {
 			step.Ops = step.Ops[:48]
 		}
+		keptOps := make([]Op, 0, len(step.Ops))
 		for opIndex := range step.Ops {
 			if err := normalizeOp(&step.Ops[opIndex]); err != nil {
 				return fmt.Errorf("step %q operation %d: %w", step.ID, opIndex+1, err)
+			}
+			op := &step.Ops[opIndex]
+			// A math/chart/plot/anim op with no usable payload is dropped instead
+			// of leaving an empty placeholder in the board flow.
+			if op.Type == "empty" {
+				continue
+			}
+			opCounter++
+			if op.Type != "mark" {
+				if op.ID == "" {
+					op.ID = fmt.Sprintf("op-%d", opCounter)
+				}
+				for {
+					if _, duplicate := seenOps[op.ID]; !duplicate {
+						break
+					}
+					opCounter++
+					op.ID = fmt.Sprintf("op-%d", opCounter)
+				}
+				seenOps[op.ID] = struct{}{}
+			}
+			keptOps = append(keptOps, *op)
+		}
+		// Marks decorate an earlier operation. Resolve them after every op in
+		// the lesson has a stable id, then drop orphan marks instead of
+		// rendering a stray paragraph.
+		for index := range keptOps {
+			mark := &keptOps[index]
+			if mark.Type != "mark" {
+				continue
+			}
+			if _, ok := seenOps[mark.Ref]; !ok {
+				mark.Type = "empty"
+				continue
+			}
+			if mark.ID == "" {
+				mark.ID = fmt.Sprintf("mark-%d", index+1)
+			}
+			for {
+				if _, duplicate := seenOps[mark.ID]; !duplicate {
+					break
+				}
+				opCounter++
+				mark.ID = fmt.Sprintf("mark-%d", opCounter)
+			}
+			seenOps[mark.ID] = struct{}{}
+		}
+		step.Ops = step.Ops[:0]
+		for _, op := range keptOps {
+			if op.Type != "empty" {
+				step.Ops = append(step.Ops, op)
 			}
 		}
 		if step.Aside != nil {
@@ -240,9 +581,64 @@ func normalizeOp(op *Op) error {
 	if op.Type == "math" && op.TeX == "" {
 		op.TeX = op.Text
 	}
+	// A mathematical op with no formula at all is noise the model sometimes
+	// emits on a step that is carried by the narration. Downgrade it to a
+	// harmless placeholder instead of rendering an empty formula block.
+	if op.Type == "math" && strings.TrimSpace(op.TeX) == "" {
+		op.Type = "empty"
+		op.Text = ""
+	}
+	if op.Type == "chart" || op.Type == "plot" || op.Type == "anim" {
+		raw := map[string]json.RawMessage{"chart": op.Chart, "plot": op.Plot, "anim": op.Anim}
+		payload := raw[op.Type]
+		if len(payload) == 0 {
+			op.Type = "empty"
+			op.Text = ""
+			return nil
+		}
+		if len(payload) > 64000 {
+			return fmt.Errorf("%s figure is too large", op.Type)
+		}
+		var probe map[string]any
+		if err := json.Unmarshal(payload, &probe); err != nil {
+			return fmt.Errorf("invalid %s figure: %w", op.Type, err)
+		}
+	}
+	op.ID = clean(op.ID, 120)
+	if op.Type == "missing" {
+		op.Of = strings.ToLower(clean(op.Of, 24))
+		if op.Of == "" {
+			op.Of = "figure"
+		}
+		op.Caption = clean(op.Caption, 600)
+		op.Formula = clean(op.Formula, 600)
+		op.Text = ""
+		op.ID = clean(op.ID, 120)
+		return nil
+	}
+	if op.Type == "mark" {
+		op.Style = strings.ToLower(clean(op.Style, 24))
+		if op.Style != "circle" && op.Style != "box" && op.Style != "underline" {
+			op.Style = "underline"
+		}
+		op.Ref = clean(op.Ref, 120)
+		op.Text = ""
+	}
 	op.Caption = clean(op.Caption, 600)
 	op.Code = clean(op.Code, 12000)
 	op.Items = cleanList(op.Items, 40, 1200)
+	op.Head = cleanList(op.Head, 16, 700)
+	if len(op.Head) > 0 {
+		rows := make([][]string, 0, len(op.Rows)+1)
+		rows = append(rows, op.Head)
+		rows = append(rows, op.Rows...)
+		op.Rows = rows
+		op.Head = nil
+	}
+	op.Tone = strings.ToLower(clean(op.Tone, 24))
+	op.Ref = clean(op.Ref, 120)
+	op.Style = strings.ToLower(clean(op.Style, 24))
+	op.Lang = strings.ToLower(clean(op.Lang, 32))
 	if len(op.Rows) > 32 {
 		op.Rows = op.Rows[:32]
 	}
@@ -266,10 +662,21 @@ func normalizeOp(op *Op) error {
 	return nil
 }
 
+// ValidateOperation lets generation/import paths test an op before deciding to
+// keep it or replace an invalid figure with a labelled missing placeholder.
+func ValidateOperation(op *Op) error {
+	copied := *op
+	if err := normalizeOp(&copied); err != nil {
+		return err
+	}
+	*op = copied
+	return nil
+}
+
 func normalizeCheck(check *Check, stepIndex int) error {
 	check.Kind = strings.ToLower(clean(check.Kind, 32))
 	switch check.Kind {
-	case "choice", "blank", "number", "short", "work":
+	case "choice", "multi", "blank", "number", "short", "work":
 	default:
 		return fmt.Errorf("unsupported check kind %q", check.Kind)
 	}
@@ -296,16 +703,31 @@ func normalizeCheck(check *Check, stepIndex int) error {
 	if check.Tolerance < 0 {
 		check.Tolerance = 0
 	}
-	if check.Kind == "choice" && len(check.Options) < 2 {
-		return errors.New("choice checks require at least two options")
+	if (check.Kind == "choice" || check.Kind == "multi") && len(check.Options) < 2 {
+		return errors.New("choice and multi checks require at least two options")
 	}
-	if (check.Kind == "choice" || check.Kind == "blank" || check.Kind == "number") && answerCount(check.Answer) == 0 {
+	if (check.Kind == "choice" || check.Kind == "multi" || check.Kind == "blank" || check.Kind == "number") && answerCount(check.Answer) == 0 {
 		return errors.New("check answer is required")
 	}
-	if check.Kind == "choice" {
-		for _, optionIndex := range numericCandidates(check.Answer) {
-			if optionIndex < 0 || optionIndex >= len(check.Options) {
-				return fmt.Errorf("choice answer index %d is outside the option list", optionIndex)
+	if check.Kind == "choice" || check.Kind == "multi" {
+		check.Answer = ResolveOptionAnswer(check.Answer, check.Options, nil, check.Kind == "multi")
+		if check.Kind == "choice" {
+			if answerCount(check.Answer) != 1 {
+				return errors.New("choice checks require exactly one answer")
+			}
+			for _, optionIndex := range numericCandidates(check.Answer) {
+				if optionIndex < 0 || optionIndex >= len(check.Options) {
+					return fmt.Errorf("choice answer index %d is outside the option list", optionIndex)
+				}
+			}
+		} else {
+			if answerCount(check.Answer) < 2 {
+				return errors.New("multi checks require at least two answers")
+			}
+			for _, optionIndex := range numericCandidates(check.Answer) {
+				if optionIndex < 0 || optionIndex >= len(check.Options) {
+					return fmt.Errorf("multi answer index %d is outside the option list", optionIndex)
+				}
 			}
 		}
 	}
@@ -460,15 +882,24 @@ func validateSVG(value string) error {
 			}
 			for _, attribute := range item.Attr {
 				attrName := attribute.Name.Local
-				if strings.HasPrefix(strings.ToLower(attrName), "on") || strings.EqualFold(attrName, "href") {
+				if strings.HasPrefix(strings.ToLower(attrName), "on") {
 					return fmt.Errorf("SVG attribute %q is not allowed", attrName)
 				}
-				if _, allowed := allowedSVGAttributes[attrName]; !allowed {
+				attrLower := strings.ToLower(attrName)
+				if _, allowed := allowedSVGAttributes[attrLower]; !allowed {
 					return fmt.Errorf("SVG attribute %q is not allowed", attrName)
 				}
 				lowerValue := strings.ToLower(attribute.Value)
-				if strings.Contains(lowerValue, "javascript:") || strings.Contains(lowerValue, "data:") || strings.Contains(lowerValue, "url(") {
+				if strings.Contains(lowerValue, "javascript:") || strings.Contains(lowerValue, "data:") || strings.Contains(lowerValue, "expression(") || strings.Contains(lowerValue, "@import") {
 					return errors.New("SVG attribute contains an active resource")
+				}
+				if strings.Contains(lowerValue, "url(") && !strings.HasPrefix(strings.TrimSpace(lowerValue), "url(#") {
+					return errors.New("SVG attribute contains an active resource")
+				}
+				if attrLower == "href" || strings.HasSuffix(attrLower, ":href") {
+					if !strings.HasPrefix(strings.TrimSpace(attribute.Value), "#") {
+						return errors.New("SVG attribute contains an active resource")
+					}
 				}
 				if attrName == "d" && !safeSVGPath.MatchString(attribute.Value) {
 					return errors.New("SVG path data contains unsupported characters")

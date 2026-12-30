@@ -209,8 +209,24 @@
 ## 工具字段约束
 
 - 所有 ID 最多 120 个字符。课程、练习和讲次的批量写入都支持 `idempotencyKey`，同一键必须对应同一请求体。
-- 讲次最多 200 步。每一步必须有 `id`、`say` 和 `ops` 数组。
+- 讲次最多 200 步。每一步必须有 `id`、`say` 和 `ops` 数组。白板 ops 支持 `title`、`h`、`p`、`note`、`math`、`list`、`table`、`code`、`mark`、`col`、`page`、`svg`（经白名单过滤的几何示意图）、`chart`（由数据精确绘制的折线/柱状/散点/面积/饼图）、`plot`（由安全公式解析逐点计算的函数图像，可带 `params` 滑块、`points`、`lines`、`shade`、`tangents`）和 `anim`（沙箱内的 HTML 动画）。兼容 DSH 的 `t` 字段写法；空 `math` 节点会被降级忽略。
 - 课程大纲条目的 `kind` 支持 `lesson`、`remedial`、`review`、`challenge`。`depth` 支持 `intuition`、`definition`、`derivation`、`application`、`extension`。
 - 练习支持 `choice`、`blank`、`number`、`short`、`work`。选择题答案可写选项文本、从 0 开始的索引或字母。数字题支持 `tolerance` 与单位。
 - 闪卡批量最多 120 张。
 - 所有课堂答案都保留置信度与提示次数。收到低置信度、猜答或多次提示时，优先安排概念重讲和短练。
+
+## 0.5.0 真实生成、旁支、资料与模拟卷工具
+
+除上面的手动创建流程外，以下方法直接由插件服务完成模型调用与持久化，Agent 应优先复用它们，避免只看 UI 队列而漏掉用户已经在界面完成的学习记录：
+
+- **定制课程**：`teacher.craft_start {"goal":"…","mode":"course"}` 生成访谈题；`teacher.craft_blueprint {"courseId":"…","answers":{…}}` 生成可编辑蓝图；`teacher.blueprint_revise {"courseId":"…","instruction":"…"}` 给出修改提案，`teacher.blueprint_apply` 应用。模型调用走 Node 本地 `agent.chat`，长度和推理由当前 profile 控制；系统课先 `teacher.craft_skeleton` 建骨架，再逐次 `teacher.craft_expand` 展开单元，所有长任务用 `teacher.job_get` / `job_list` / `job_cancel` / `job_resume` 跟踪、取消和恢复。
+- **按讲生成课堂**：`teacher.lesson_generate {"lessonId":"…","courseId":"…","outlineLessonId":"…"}` 从课程大纲生成并保存带板书、公式与随堂检查的讲次；`teacher.session_start` 打开课堂。
+- **课堂旁支**：`teacher.lesson_aside {"lessonId":"…","sessionId":"…","anchorStepId":"…","kind":"question|reexplain|correction","text":"…"}` 生成并持久化旁支步骤，`teacher.aside_list` 读取；`strategy`（`analogy|visual|example|simpler|deeper`）用于“换个讲法”。
+- **即时答疑**：`teacher.assist_generate {"query":"…","mode":"explain|solve|visualize"}` 生成可播放白板答疑并保存对话。
+- **资料与学习工具**：`teacher.material_upload` / `material_get` / `material_delete` / `material_digest` 管理资料库；`teacher.studio_generate {"kind":"sheet|cards|notes|quiz","courseId":"…"}` 生成并保存速查表、闪卡、笔记、测验；`teacher.short_generate {"topic":"…"}` 生成讲解短片。
+- **设置与计划**：`teacher.settings_get` / `settings_update`；`teacher.plan_get` / `plan_save` / `plan_add_exam` / `plan_remove_exam` / `plan_toggle_item` / `exam_notes`。
+- **备考与模拟卷**：`teacher.paper_create {"examId":"…","count":8,"minutes":45}` 按确认课程的蓝图分轮生成模拟卷（每轮 2 题，控制单次模型输出）；`paper_list`、`paper_start`、`paper_get`、`paper_answer`、`paper_finish`、`paper_delete`。交卷后返回逐题得分、正确答案、评分要点与解析；简答/过程题保留待老师复核。
+- **项目**：`teacher.project_get {"courseId":"…","projectId":"…"}` 读取项目、里程碑、评分标准与提交；`teacher.project_submit` 保存项目说明并记录评分标准条目等待复核。
+- **插件自有对话**：`teacher.chat_list` / `chat_send` / `chat_clear` 读写同一数据库。`chat_send` 流式返回 `delta` 事件，页面取消时保存已生成的部分回复。
+
+界面里“开始”“交给老师”“举手提问”“换个讲法”“订正”等交互会先尝试直接调用上述结构化生成方法（`teacher.craft_start`、`teacher.lesson_aside`、`teacher.assist_generate` 等），同时保留 `teacher.request_create` 队列供 Agent 读取。Agent 在处理 `pending` 请求前，应先看对应课程/讲次是否已经由这些方法生成并保存，避免重复生成。

@@ -2,6 +2,8 @@
 package flashcard
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -103,7 +105,11 @@ func ValidateBatch(cards []Card) error {
 			return fmt.Errorf("flashcard %d: %w", index+1, err)
 		}
 		if cards[index].ID == "" {
-			cards[index].ID = fmt.Sprintf("card-%d", index+1)
+			id, err := newCardID()
+			if err != nil {
+				return fmt.Errorf("flashcard %d: generate id: %w", index+1, err)
+			}
+			cards[index].ID = id
 		}
 		if _, duplicate := seen[cards[index].ID]; duplicate {
 			return fmt.Errorf("duplicate flashcard id %q", cards[index].ID)
@@ -129,4 +135,12 @@ func clamp(value, low, high int) int {
 		return high
 	}
 	return value
+}
+
+func newCardID() (string, error) {
+	random := make([]byte, 10)
+	if _, err := rand.Read(random); err != nil {
+		return "", err
+	}
+	return "card-" + hex.EncodeToString(random), nil
 }

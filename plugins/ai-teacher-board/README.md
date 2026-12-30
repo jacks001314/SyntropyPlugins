@@ -1,8 +1,25 @@
-# AI 教师黑板 0.3.3
+# AI 教师黑板 0.5.0
 
 AI 教师黑板是一款独立长期运行的 V2 插件应用。它把结构化教学内容变成可播放的板书课堂，并持久保存课程蓝图、检查答案、概念掌握度、错题、练习、闪卡、学习计划与学员画像。当前版本对齐 [dsh-aha-tutor](https://github.com/BaronCyrus/dsh-aha-tutor) 的核心学习路径。
 
 V0.3.0 起，插件拥有自己的 HTML 应用页面、自己的对话区、自己的 SQLite 数据库与自己的消息处理。它不再注入宿主 ShadowRoot，不再导出 `mount(context)`，也不再向某个任务绑定的 Agent 派发消息。
+
+
+## 0.5.0 对齐 DSH 的变化
+
+本版本继续向 [dsh-aha-tutor](https://github.com/BaronCyrus/dsh-aha-tutor) 的页面与交互对齐，并补上真实模型下可工作的完整链路：
+
+- **真实生成链路**：首页“帮我学习线性代数的课程”先通过 `teacher.craft_start` 生成访谈题；回答后所有课程规模都走可恢复的分阶段生成：先 `teacher.craft_skeleton` 生成紧凑骨架，再由 `teacher.craft_expand` 逐个单元生成并立即持久化大纲，确认开课后 `teacher.lesson_generate` 按讲生成白板课。骨架和每个单元展开都按课程规模设硬性讲数预算（精简 3–8、标准 10–20、完整 25–45、系统课 60–120 讲上限 160）；展开时提示词给出该单元硬上限，模型超写也会由后端裁剪到预算内，避免标准课被写成 50 讲。模型调用统一走 Node 本地 `agent.chat`；输出长度和推理强度由当前模型 profile 控制，插件不再传 `maxOutputTokens` 或强制 `reasoningEffort=none`。
+- **KaTeX 公式渲染**：离线打包 KaTeX 0.16 与字体，黑板、随堂检查、练习、闪卡、讲解短片中的 `$…$`、`\(…\)`、`\[…\]` 都由 KaTeX 渲染，支持 `\mathbb`、`\frac`、上下标、矩阵、方程组等。
+- **课堂对齐**：播放/暂停、上一步/下一步、倍速、声音、字幕、举手提问、换个讲法（5 种风格）、“这一步不对？”纠错与旁支 Preview 都可用，课堂时侧栏自动折叠为图标并悬浮提示。
+- **新增页面**：
+  - 学习计划里的考试可以进入 **备考页**（保存考试要求、生成模拟卷）；
+  - **模拟卷页**支持限时倒计时、作答、自动保存、交卷评分、逐题解析与成绩持久化；
+  - **关于页**展示版本、数据存储、隐私说明与 DSH 致谢；
+  - **项目页**从课程“项目”标签进入，支持里程碑、评分标准、起始文件与提交项目说明（提交进入老师复核）。
+- **导航**：首页、我的课程、即时答疑、资料库、学习工具、讲解短片、学习计划、我的画像、设置、关于，支持桌面折叠与窄屏底部导航。
+- **长任务不静默失败**：界面持续显示阶段、耗时、流式文本、当前单元与停止按钮。宿主 300 秒请求窗口结束时，非用户主动取消会记录为“连接中断，可继续”，前端自动使用新的请求窗口继续，旧尝试标记为已接管；刷新页面后仍能从最新未完成任务恢复，不会重填访谈或重做已保存单元。
+- **数据 schema 9**：新增 `craft_jobs` 表示可恢复的长任务进度，并保留 `papers`、`paper_answers`、`project_submissions`，兼容从 schema 3–8 原地升级。
 
 ## 学习闭环
 
@@ -15,7 +32,7 @@ V0.3.0 起，插件拥有自己的 HTML 应用页面、自己的对话区、自�
 - 间隔复习。闪卡使用复习评级安排下一次到期日。
 - 学习计划。按课程截止日期、每周学习时间、学习日、未完成讲次、错题和到期闪卡生成日程。
 - 资料与画像。课程材料和讲次来源汇总到资料页，学习目标、偏好、优势与待加强项持久保存在画像页。
-- 和老师对话。插件自有对话页与侧边对话都读写插件自己的 `chat_messages` 表，发送后由插件进程调用 `agent.chat` 能力边生成边显示，停止后保留已经生成的部分回复。
+- 和老师对话。插件自有对话页与侧边对话都读写插件自己的 `chat_messages` 表，发送后由插件进程通过 `agent.chat` 边生成边显示，停止时用 `agent.cancel` 或 app cancel 中止上游回合并保留已经生成的部分回复。
 
 ## 界面与通信
 
@@ -31,7 +48,7 @@ V0.3.0 起，插件拥有自己的 HTML 应用页面、自己的对话区、自�
 SYNTROPY_PLUGIN_DATA_DIR/teacher.db
 ```
 
-数据库 schema 为 4。从 0.1.x/0.2.x 打开旧数据库时会自动添加课程、练习、闪卡、画像、请求表与 `chat_messages` 表；0.3.0 的 schema 3 会原地升级到 4，为对话消息补上单调插入序号，并为既有讲次补上课程关联字段。
+数据库 schema 为 9。从 0.1.x/0.2.x 打开旧数据库时会自动添加课程、练习、闪卡、画像、请求表与 `chat_messages` 表；0.3.0 的 schema 3 会原地升级到 4，为对话消息补上单调插入序号，并为既有讲次补上课程关联字段。
 
 插件使用 WAL、外键、busy timeout 和单写者约束。课程、练习、闪卡、课堂数据与插件对话写入同一个长期保存的数据目录。
 
@@ -79,7 +96,7 @@ node tools/plugins.mjs build
 构建产物位于：
 
 ```text
-dist/ai-teacher-board-0.3.3.syp
+dist/ai-teacher-board-0.5.0.syp
 ```
 
 ## 方法
@@ -89,7 +106,7 @@ dist/ai-teacher-board-0.3.3.syp
 | `teacher.chat_list` / `chat_send` / `chat_clear` | 插件自有对话历史、发送与清空 |
 | `teacher.status` | 数据库 schema、讲次、课堂、待复核和错题统计 |
 | `teacher.sample_create` | 创建内置勾股定理示例讲次 |
-| `teacher.course_create` / `course_update` / `course_get` / `course_list` | 课程蓝图与进度 |
+| `teacher.course_create` / `course_update` / `course_get` / `course_list` / `course_import` | 课程蓝图、进度与 DSH 课程包导入 |
 | `teacher.dashboard` | 首页课程、继续学习、今日安排、错题、闪卡和待办 |
 | `teacher.lesson_create` / `lesson_append` / `lesson_get` / `lesson_list` / `lesson_export` | 讲次内容与 Markdown 讲义 |
 | `teacher.session_start` / `session_current` / `session_get` / `session_advance` / `session_seek` | 课堂启动、恢复与推进 |
@@ -102,10 +119,24 @@ dist/ai-teacher-board-0.3.3.syp
 | `teacher.profile_get` / `profile_update` | 学员画像 |
 | `teacher.request_create` / `request_list` / `request_update` | UI 学习请求队列 |
 | `teacher.library_list` | 课程材料与讲次来源 |
+| `teacher.craft_start` / `craft_blueprint` / `craft_skeleton` / `craft_expand` | 访谈题、可编辑课程蓝图与逐单元系统课展开 |
+| `teacher.blueprint_revise` / `blueprint_apply` | 按学习者意见修订蓝图并应用待确认提案 |
+| `teacher.sheet_create` | 保存单元知识速查表 |
+| `teacher.chat_append` | 追加插件自有对话消息 |
+| `teacher.job_get` / `job_list` / `job_cancel` / `job_resume` | 长任务进度查询、取消与断点续跑 |
+| `teacher.lesson_generate` | 按课程大纲生成并持久化一讲白板课 |
+| `teacher.lesson_aside` / `aside_list` | 举手提问、换个讲法、纠错旁支 |
+| `teacher.assist_generate` | 即时答疑的白板讲解 |
+| `teacher.material_upload` / `material_get` / `material_delete` / `material_digest` | 资料库与长文档消化 |
+| `teacher.studio_generate` / `studio_list` / `studio_get` / `studio_delete` | 速查表、笔记、闪卡、测验 |
+| `teacher.short_generate` / `short_list` / `short_get` | 讲解短片 |
+| `teacher.settings_get` / `settings_update` / `plan_save` / `plan_add_exam` / `plan_remove_exam` / `plan_toggle_item` / `exam_notes` | 设置与学习计划 |
+| `teacher.paper_create` / `paper_list` / `paper_start` / `paper_get` / `paper_answer` / `paper_finish` / `paper_delete` | 限时模拟卷、交卷评分与解析 |
+| `teacher.project_get` / `project_submit` | 课程项目的详情与提交 |
 
 ## 当前边界
 
-- `teacher.chat_send` 使用 Node 本地的 `agent.chat` 能力，把 `delta` 事件转发给页面；页面停止时通过 `cancel` 帧中断上游模型调用，已生成的部分回复以 `cancelled:true` 返回并落库。模型不可用时返回 `ok:false` 与错误原因，不会把消息写进宿主任务。
+- `teacher.chat_send` 使用 Node 本地 `agent.chat` 能力，把 `delta` 事件转发给页面；页面停止时通过 app cancel / `agent.cancel` 中断上游模型调用，已生成的部分回复以 `cancelled:true` 返回并落库。模型不可用时返回 `ok:false` 与错误原因，不会把消息写进宿主任务。
 - 备课与复核既可由插件对话页触发模型，也可由具备授权工具的 Agent 通过 `agent.tools` 调用。
 - 本地语音朗读使用系统 `SpeechSynthesis`。环境不支持语音时仍可播放板书并阅读字幕。
 - 首页附件读取上限为 250 KB 的单文件，文本内容最多保留 200 KB。二进制文件只保存名称、类型和大小，不做 OCR。

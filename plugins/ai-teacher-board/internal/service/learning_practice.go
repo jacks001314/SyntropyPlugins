@@ -136,12 +136,12 @@ func (s *Service) answerPractice(ctx context.Context, raw json.RawMessage) (any,
 	}
 	check := item.Check()
 	grade := lesson.Grade(check, request.Answer)
-	lessonValue, lessonErr := s.store.GetLesson(ctx, set.LessonID)
+	lessonID, lessonValue, lessonErr := s.practiceLesson(ctx, set)
 	if lessonErr != nil && !errors.Is(lessonErr, storage.ErrNotFound) {
 		return nil, lessonErr
 	}
 	attempt, err := s.store.SavePracticeAttempt(ctx, storage.PracticeAttemptInput{
-		SetID: set.ID, LessonID: set.LessonID, Item: item, AnswerKey: s.idempotencyKey("practice-answer", request.AnswerKey),
+		SetID: set.ID, LessonID: lessonID, Item: item, AnswerKey: s.idempotencyKey("practice-answer", request.AnswerKey),
 		Value: request.Answer, Confidence: practice.NormalizeConfidence(request.Confidence),
 		HintsUsed: max(0, request.HintsUsed), Correct: grade.Correct, NeedsReview: grade.NeedsReview,
 		Feedback: grade.Feedback, Concepts: practiceConceptEvidence(check.ConceptIDs, lessonValue), Now: s.now(),
@@ -149,7 +149,7 @@ func (s *Service) answerPractice(ctx context.Context, raw json.RawMessage) (any,
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"attempt": attempt, "set": set.Public()}, nil
+	return map[string]any{"attempt": attempt, "set": set.Public(), "explanation": item.Explanation}, nil
 }
 
 func (s *Service) reviewPractice(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -177,7 +177,7 @@ func (s *Service) reviewPractice(ctx context.Context, raw json.RawMessage) (any,
 	if !found {
 		return nil, storage.ErrNotFound
 	}
-	lessonValue, lessonErr := s.store.GetLesson(ctx, set.LessonID)
+	_, lessonValue, lessonErr := s.practiceLesson(ctx, set)
 	if lessonErr != nil && !errors.Is(lessonErr, storage.ErrNotFound) {
 		return nil, lessonErr
 	}
@@ -191,6 +191,49 @@ func (s *Service) reviewPractice(ctx context.Context, raw json.RawMessage) (any,
 		return nil, err
 	}
 	return map[string]any{"attempt": updated}, nil
+}
+
+// practiceLesson resolves the persisted lesson a practice set belongs to.
+// Sets made from an outline carry the outline id until a lesson is prepared;
+// evidence tables join lessons(id), so resolve the link before recording it.
+func (s *Service) practiceLesson(ctx context.Context, set practice.Set) (string, lesson.Lesson, error) {
+	if strings.TrimSpace(set.LessonID) == "" {
+		return "", lesson.Lesson{}, nil
+	}
+	value, err := s.store.GetLesson(ctx, set.LessonID)
+	if err == nil {
+		return set.LessonID, value, nil
+	}
+	if !errors.Is(err, storage.ErrNotFound) {
+		return "", lesson.Lesson{}, err
+	}
+	// The set may refer to an outline lesson that has not been prepared yet, or
+	// to a lesson that has since been linked. Resolve the outline to the real
+	// lesson when possible; otherwise keep the set usable as standalone
+	// practice (mastery evidence is still recorded, but mistakes cannot join a
+	// lesson row that does not exist).
+	if strings.TrimSpace(set.CourseID) != "" {
+		if courseValue, getErr := s.store.GetCourse(ctx, set.CourseID); getErr == nil {
+			for ui := range courseValue.Units {
+				for li := range courseValue.Units[ui].Lectures {
+					for _, entry := range courseValue.Units[ui].Lectures[li].Lessons {
+						if entry.ID != set.LessonID {
+							continue
+						}
+						if strings.TrimSpace(entry.LessonID) == "" {
+							return "", lesson.Lesson{}, nil
+						}
+						linked, linkErr := s.store.GetLesson(ctx, entry.LessonID)
+						if linkErr != nil {
+							return "", lesson.Lesson{}, linkErr
+						}
+						return entry.LessonID, linked, nil
+					}
+				}
+			}
+		}
+	}
+	return "", lesson.Lesson{}, nil
 }
 
 func practiceSetViews(sets []practice.Set, attempts []practice.Attempt) []map[string]any {

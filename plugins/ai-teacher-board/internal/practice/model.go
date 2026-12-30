@@ -2,6 +2,7 @@
 package practice
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -24,6 +25,22 @@ type Item struct {
 	Hints       []string `json:"hints,omitempty"`
 	Explanation string   `json:"explanation,omitempty"`
 	ConceptIDs  []string `json:"conceptIds,omitempty"`
+}
+
+// UnmarshalJSON accepts the DSH practice shape (object options, option ids
+// and multi-answer arrays) by reusing the lesson check decoder.
+func (i *Item) UnmarshalJSON(data []byte) error {
+	var check lesson.Check
+	if err := json.Unmarshal(data, &check); err != nil {
+		return err
+	}
+	*i = Item{
+		ID: check.ID, Kind: check.Kind, Prompt: check.Prompt, Options: check.Options,
+		Answer: check.Answer, Tolerance: check.Tolerance, Unit: check.Unit, Rubric: check.Rubric,
+		Difficulty: check.Difficulty, Hints: check.Hints, Explanation: check.Explanation,
+		ConceptIDs: check.ConceptIDs,
+	}
+	return nil
 }
 
 type Set struct {

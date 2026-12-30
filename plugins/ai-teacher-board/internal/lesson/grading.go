@@ -30,6 +30,9 @@ func Grade(check Check, answer any) GradeResult {
 		}
 		return wrongResult(check)
 	}
+	if check.Kind == "multi" {
+		return gradeMulti(check, answer)
+	}
 	if check.Kind == "number" {
 		actualNumber, ok := numericValue(answer)
 		if !ok {
@@ -93,6 +96,88 @@ func choiceMatches(expected any, actual string, options []string) bool {
 		actualIndex = int(runes[0] - 'a')
 	}
 	return actualIndex == index || (index < len(options) && normalizeText(options[index]) == actual)
+}
+
+func gradeMulti(check Check, answer any) GradeResult {
+	expectedCount := 0
+	expected := map[int]struct{}{}
+	for _, candidate := range numericCandidates(check.Answer) {
+		if candidate >= 0 && candidate < len(check.Options) {
+			expected[candidate] = struct{}{}
+		}
+	}
+	expectedCount = len(expected)
+	if expectedCount == 0 {
+		return wrongResult(check)
+	}
+	selected, ok := selectedOptionIndexes(answer, check.Options)
+	if !ok {
+		return wrongResult(check)
+	}
+	if len(selected) != expectedCount {
+		return wrongResult(check)
+	}
+	for index := range selected {
+		if _, found := expected[index]; !found {
+			return wrongResult(check)
+		}
+	}
+	return correctResult(check)
+}
+
+func selectedOptionIndexes(answer any, options []string) (map[int]struct{}, bool) {
+	selected := map[int]struct{}{}
+	add := func(value any) bool {
+		indexes := numericCandidates(value)
+		if len(indexes) == 0 {
+			return false
+		}
+		for _, index := range indexes {
+			if index < 0 || index >= len(options) {
+				return false
+			}
+			selected[index] = struct{}{}
+		}
+		return true
+	}
+	switch typed := answer.(type) {
+	case []any:
+		for _, item := range typed {
+			if !add(item) {
+				return nil, false
+			}
+		}
+		return selected, len(selected) > 0
+	case []string:
+		for _, item := range typed {
+			// A string item like "c" only resolves through choiceMatches, so
+			// use ResolveOptionAnswer for each this value in the common case.
+			var normalized any = item
+			if resolved := ResolveOptionAnswer(item, options, nil, false); resolved != nil {
+				normalized = resolved
+			}
+			if !add(normalized) {
+				return nil, false
+			}
+		}
+		return selected, len(selected) > 0
+	case string:
+		for _, part := range strings.FieldsFunc(typed, func(r rune) bool { return r == ',' || r == '，' || r == ';' || r == '；' || r == ' ' || r == '\t' }) {
+			if part == "" {
+				continue
+			}
+			resolved := ResolveOptionAnswer(part, options, nil, false)
+			if !add(resolved) {
+				return nil, false
+			}
+		}
+		return selected, len(selected) > 0
+	default:
+		if add(answer) {
+			return selected, len(selected) > 0
+		}
+		return nil, false
+	}
 }
 
 func alternatives(value any) []any {
