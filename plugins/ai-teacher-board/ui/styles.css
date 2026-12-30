@@ -1502,6 +1502,16 @@ body[data-teacher-view="classroom"] .workspace { overflow: hidden; }
 .aha-op{position:relative;isolation:isolate;min-width:0;font-size:19px;line-height:30px;margin:0!important;animation:chalk-in .28s ease both}
 .aha-op:is([data-t="p"],[data-t="h"],[data-t="list"]){align-self:flex-start;max-width:100%}
 .aha-op[data-now="true"]::after{content:"";position:absolute;inset:-2px -6px;border-radius:9px;background:var(--marker);opacity:.42;z-index:-1;pointer-events:none;animation:aha-sweep .55s ease-out both}
+
+/* Synced playback: the op being written shows a pencil-like caret and a soft
+   fade-in so the board visibly follows the narration, as in DSH. */
+.aha-op[data-writing="true"]{position:relative}
+.aha-op[data-writing="true"]::before{content:"";display:inline-block;width:2px;height:1.05em;margin-right:3px;vertical-align:-0.15em;border-radius:1px;background:var(--marker, #e5b94e);animation:aha-caret .7s steps(1) infinite}
+@keyframes aha-caret{0%,49%{opacity:1}50%,100%{opacity:.15}}
+.board-section.aha-op-figure[data-writing="true"]{opacity:.92}
+.board-section.aha-op-figure[data-writing="true"] svg{animation:aha-sketch .5s ease-out both}
+@keyframes aha-sketch{from{opacity:.35;transform:translateY(3px)}to{opacity:1;transform:none}}
+.theme-light .aha-op[data-writing="true"]::before{background:#b07c14}
 .aha-op[data-now="true"]:not([data-t="p"],[data-t="h"],[data-t="list"])::after{background:transparent;box-shadow:0 0 0 3px var(--marker);opacity:1}
 @keyframes aha-sweep{from{clip-path:inset(0 100% 0 0)}to{clip-path:inset(0 0 0 0)}}
 .aha-op-h{font-size:23px;line-height:32px;color:var(--head);font-weight:700;font-family:var(--hand)}
@@ -1590,6 +1600,17 @@ body[data-teacher-view="classroom"] .workspace { overflow: hidden; }
 .job-panel .job-preview strong{color:var(--aha-text)}
 .job-panel .job-partial{max-height:150px;overflow:auto;margin:0;padding:8px 10px;border-radius:8px;background:rgba(0,0,0,.25);font-size:12px;line-height:1.5;white-space:pre-wrap;color:var(--aha-muted)}
 .job-panel .job-error{margin:0;color:#ff8a80;font-size:13px}
+/* Light theme readability for durable job progress panels. */
+.theme-light .job-panel{background:#f4f7ff;border-color:#c5d3f3;color:#33466f}
+.theme-light .job-panel .job-copy strong,.theme-light .job-panel .job-preview strong{color:#1d2b46}
+.theme-light .job-panel .job-meta,.theme-light .job-panel .job-preview,.theme-light .job-panel .job-preview span{color:#4a5a78}
+.theme-light .job-panel .job-track{background:#dbe3f2}
+.theme-light .job-panel .job-partial{background:#fff;color:#2c3a52;border:1px solid #d6def0}
+.theme-light .job-panel .job-error{color:#a53c45}
+.theme-light .job-panel .status-badge.job-status.running{color:#294fc4;background:#e5ecff}
+.theme-light .job-panel .status-badge.job-status.completed{color:#177352;background:#e5f5ee}
+.theme-light .job-panel .status-badge.job-status.failed,.theme-light .job-panel .status-badge.job-status.canceled{color:#a33e48;background:#ffecee}
+.theme-light .job-panel .status-badge.job-status.interrupted{color:#8b5d12;background:#fff3d7}
 .job-panel .job-actions{display:flex;gap:6px;flex-wrap:wrap}
 
 /* DSH theme parity: auto resolves to light/dark on the root and board. */

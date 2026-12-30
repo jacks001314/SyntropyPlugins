@@ -113,12 +113,17 @@ const $all = (selector) => root.querySelectorAll(selector)
     planSelected: '',
     boardPage: 0,
     lastBoardActivePage: -1,
+    syncPlay: null,
+    syncSentence: 0,
     compactBoardPage: 0,
     lastCompactBoardActivePage: -1,
     materialSearchResults: null,
   }
   let playbackTimer = null
   let playbackFinishTimer = null
+  let playbackSeq = 0
+  let playbackRaf = null
+  let playbackRun = null
   let toastTimer = null
   try {
     state.navFolded = localStorage.getItem('teacher.navFolded') === '1'
@@ -2667,7 +2672,13 @@ const $all = (selector) => root.querySelectorAll(selector)
     $('#step-print').textContent = completed ? `第 ${total} / ${total} 步` : `第 ${Math.min(currentIndex + 1, total)} / ${total} 步`
     const captionBar = $('#caption-bar')
     captionBar.replaceChildren()
-    appendRich(captionBar, completed ? '这节课的板书已经讲完，可以导出讲义或回看任意一步。' : (step?.say || '老师正在准备板书。'))
+    const activeSync = state.syncPlay && step && state.syncPlay.index === currentIndex && !completed ? state.syncPlay : null
+    let captionText = completed ? '这节课的板书已经讲完，可以导出讲义或回看任意一步。' : (step?.say || '老师正在准备板书。')
+    if (activeSync) {
+      const lines = captionSentences(step?.say || '')
+      if (lines.length) captionText = lines[Math.min(activeSync.sentence, lines.length - 1)] || captionText
+    }
+    appendRich(captionBar, captionText)
     captionBar.style.display = state.captionsVisible ? '' : 'none'
     $('#progress-fill').style.width = `${completed ? 100 : session.progressPercent || 0}%`
     $('#progress-label').textContent = `${completed ? 100 : session.progressPercent || 0}%`
@@ -2713,7 +2724,19 @@ const $all = (selector) => root.querySelectorAll(selector)
       const visibleSteps = allSteps.slice(0, currentIndex + 1)
       const layout = layoutBoardOps(visibleSteps)
       const currentOps = stepOperations(step)
-      const revealedLimit = Number.isFinite(state.revealedOps) ? state.revealedOps : Number.POSITIVE_INFINITY
+      const sync = state.syncPlay && state.syncPlay.index === currentIndex ? state.syncPlay : null
+      // While the synced player is writing, the board shows the ops the
+      // narration has already reached; the newest op is drawn chunk by chunk.
+      const revealedLimit = sync ? (sync.op < currentOps.length ? sync.op + 1 : Number.POSITIVE_INFINITY)
+        : Number.isFinite(state.revealedOps) ? state.revealedOps : Number.POSITIVE_INFINITY
+      const syncReveal = (entry) => {
+        if (!sync) return 1
+        if (entry.stepIndex < currentIndex) return 1
+        if (entry.stepIndex > currentIndex) return 0
+        if (entry.opIndex < sync.op) return 1
+        if (entry.opIndex > sync.op) return 0
+        return sync.progress
+      }
       const isVisible = (entry) => entry.stepIndex < currentIndex || (entry.stepIndex === currentIndex && entry.opIndex < revealedLimit)
       const marks = new Map()
       visibleSteps.forEach((entryStep, stepIndex) => {
@@ -2783,7 +2806,7 @@ const $all = (selector) => root.querySelectorAll(selector)
           columnEntries.forEach((entry) => {
             if (!isVisible(entry)) return
             const opMarks = marks.get(entry.id) || marks.get(entry.op.id) || []
-            col.appendChild(renderOp(entry.op, entry.stepIndex === currentIndex && entry.opIndex === Math.min(revealedLimit - 1, currentOps.length - 1), opMarks, Boolean(step.aside)))
+            col.appendChild(renderOp(entry.op, entry.stepIndex === currentIndex && entry.opIndex === Math.min(revealedLimit - 1, currentOps.length - 1), opMarks, Boolean(step.aside), syncReveal(entry)))
             renderedAny = true
           })
           cols.appendChild(col)
@@ -2936,6 +2959,9 @@ const $all = (selector) => root.querySelectorAll(selector)
     if (!session || session.session.state === 'completed') return
     const check = session.currentStep?.check
     if (!check) return
+    // While the synced player is still writing this step, keep the check
+    // hidden so the board and narration finish first, like a real teacher.
+    if (state.syncPlay && state.syncPlay.index === session.session.currentIndex) return
     const attempts = (session.answers || []).filter((answer) => answer.checkId === check.id)
     const latest = attempts.length ? { ...attempts[attempts.length - 1], explanation: attempts[attempts.length - 1].explanation || state.checkExplanation || '' } : null
     const key = `${session.session.id}:${check.id}`
@@ -3299,7 +3325,64 @@ const $all = (selector) => root.querySelectorAll(selector)
     })
   }
 
-  function renderOp(rawOp, isLatest = false, marks = [], isAside = false) {
+  // Reveal a value only up to count visible characters (count < 0 means fully).
+  // Like DSH's sliceInline, a formula appears whole once its share is reached
+  // and is never split mid-TeX.
+  function sliceReveal(value, count) {
+    const text = String(value ?? '')
+    if (!Number.isFinite(count) || count < 0) return text
+    return sliceInline(text, Math.floor(count))
+  }
+
+  // Split inline text into plain runs and whole formulas/bold/highlight spans.
+  function splitInline(text) {
+    const source = String(text ?? '')
+    const pattern = /(\$\$[\s\S]+?\$\$|\$[^$\n]+\$|\*\*[^*\n]+\*\*|\*[^*\n]+\*|`[^`\n]+`)/g
+    const segs = []
+    let last = 0
+    for (const match of source.matchAll(pattern)) {
+      if (match.index > last) segs.push({ kind: 'text', text: source.slice(last, match.index), plain: source.slice(last, match.index) })
+      const token = match[0]
+      if (token.startsWith('$')) segs.push({ kind: 'math', text: token, plain: token.slice(token.startsWith('$$') ? 2 : 1, token.startsWith('$$') ? -2 : -1) })
+      else if (token.startsWith('**')) segs.push({ kind: 'bold', text: token, plain: token.slice(2, -2) })
+      else if (token.startsWith('*')) segs.push({ kind: 'mark', text: token, plain: token.slice(1, -1) })
+      else segs.push({ kind: 'code', text: token, plain: token.slice(1, -1) })
+      last = match.index + token.length
+    }
+    if (last < source.length) segs.push({ kind: 'text', text: source.slice(last), plain: source.slice(last) })
+    return segs
+  }
+
+  // Same contract as DSH: 'math' stays whole; text runs are cut by visible
+  // characters; bold/mark keep their markup so rich rendering still applies.
+  function sliceInline(value, count) {
+    const out = []
+    let left = Math.max(0, count)
+    for (const seg of splitInline(value)) {
+      if (left <= 0) break
+      const chars = [...String(seg.plain ?? '')]
+      if (seg.kind === 'math') {
+        out.push(seg.text)
+        left -= Math.max(1, chars.length)
+        continue
+      }
+      if (chars.length <= left) { out.push(seg.text); left -= chars.length; continue }
+      const partial = chars.slice(0, Math.max(0, Math.floor(left))).join('')
+      if (seg.kind === 'bold') out.push('**' + partial + '**')
+      else if (seg.kind === 'mark') out.push('*' + partial + '*')
+      else if (seg.kind === 'code') out.push('`' + partial + '`')
+      else out.push(partial)
+      left = 0
+    }
+    return out.join('')
+  }
+
+  // A formula's visible width in characters, matching DSH's inlineLength.
+  function inlineVisibleLength(value) {
+    return splitInline(value).reduce((sum, seg) => sum + ([...String(seg.plain ?? '')].length || 1), 0)
+  }
+
+  function renderOp(rawOp, isLatest = false, marks = [], isAside = false, reveal = 1) {
     const op = normalizeBoardOp(rawOp)
     const type = op.t
     if (!type || type === 'mark' || type === 'col' || type === 'page' || type === 'empty') return document.createDocumentFragment()
@@ -3309,6 +3392,7 @@ const $all = (selector) => root.querySelectorAll(selector)
     if (isLatest) wrapper.dataset.now = 'true'
     if (isAside) wrapper.dataset.aside = 'true'
     if (op.at !== undefined) wrapper.dataset.at = String(op.at)
+    if (Number.isFinite(reveal) && reveal < 1) wrapper.dataset.writing = 'true'
     if (type === 'missing') {
       const label = op.of === 'anim' ? '动画未能播放，继续用文字讲解。' : '图示暂时无法绘制，老师会用文字继续讲解。'
       const missing = node('div', 'aha-op-missing')
@@ -3327,8 +3411,10 @@ const $all = (selector) => root.querySelectorAll(selector)
       if (!textValue.trim()) return document.createDocumentFragment()
       const inner = type === 'note' ? node('div', 'aha-op-note note-op') : type === 'h' ? node('div', 'aha-op-h') : type === 'title' ? node('div', 'aha-op-h aha-op-title') : node('div', 'aha-op-p')
       if (type === 'note') { inner.dataset.tone = op.tone || 'key'; inner.classList.add(`note-${op.tone || 'key'}`) }
-      if (type === 'h') { const span = node('span'); appendRich(span, textValue); inner.appendChild(span) }
-      else appendRich(inner, textValue)
+      const total = inlineVisibleLength(textValue)
+      const shownText = reveal >= 1 ? textValue : sliceReveal(textValue, total * Math.max(0, reveal))
+      if (type === 'h') { const span = node('span'); appendRich(span, shownText); inner.appendChild(span) }
+      else appendRich(inner, shownText)
       wrapper.appendChild(inner)
     } else if (type === 'math') {
       const tex = op.tex || op.latex || op.formula || op.text || ''
@@ -3339,7 +3425,20 @@ const $all = (selector) => root.querySelectorAll(selector)
       wrapper.appendChild(inner)
     } else if (type === 'list') {
       const list = node(op.ordered ? 'ol' : 'ul', 'aha-op-list board-list')
-      ;(op.items || []).forEach((item) => { const li = document.createElement('li'); appendRich(li, item); list.appendChild(li) })
+      const items = op.items || []
+      if (reveal >= 1) items.forEach((item) => { const li = document.createElement('li'); appendRich(li, item); list.appendChild(li) })
+      else {
+        const budget = Math.max(1, Math.floor(items.join(' ').length * Math.max(0, reveal)))
+        let used = 0
+        for (const item of items) {
+          if (used >= budget) break
+          const li = document.createElement('li')
+          const take = Math.min([...String(item)].length, budget - used)
+          appendRich(li, sliceReveal(item, take))
+          list.appendChild(li)
+          used += take
+        }
+      }
       wrapper.appendChild(list)
     } else if (type === 'table') {
       const table = node('table', 'aha-op-table board-table')
@@ -3372,6 +3471,7 @@ const $all = (selector) => root.querySelectorAll(selector)
       ...(options.restart || options.startCheckId || options.startStepId ? { idempotencyKey: newId('start-session') } : {}),
     })
     if (signal.aborted) return
+    if (state.playing || state.syncPlay || playbackRun) stopPlayback()
     state.session = view
     state.asidePreviewId = ''
     state.checkKey = ''
@@ -3439,7 +3539,10 @@ const $all = (selector) => root.querySelectorAll(selector)
     renderBoard()
     await refreshAll()
     if (result.answer.needsReview) showToast('答案已保存，等待老师复核。')
-    else if (result.answer.correct) showToast('回答正确，可以继续下一步。')
+    else if (result.answer.correct) {
+      showToast('回答正确，可以继续下一步。')
+      if (state.autoPlay) continueAfterCheck(true)
+    }
   }
 
   async function moveSession(delta) {
@@ -3495,13 +3598,182 @@ const $all = (selector) => root.querySelectorAll(selector)
     }
   }
 
+  // ── Board-synced player (aligned with DSH aha-tutor's player.js) ──
+  // Ops carry "at" = 0-based sentence index. While the narration runs, each
+  // sentence reveals the ops it owns; the newest op is written out character
+  // by character, and the caption follows the sentence being spoken.
+  const BOARD_STEP_GAP_MS = 450
+  const BOARD_WRITE_LEAD = 0.85
+  const BOARD_CATCH_UP = 2.5
+  const BOARD_SYLLABLE_MS = 1000 / 4.4
+  const BOARD_DIGIT_MS = BOARD_SYLLABLE_MS * 0.85
+  const BOARD_WORD_MS = 1000 / 2.6
+  const BOARD_LETTER_MS = 350
+  const BOARD_MID_PAUSE_MS = 300
+  const BOARD_END_PAUSE_MS = 400
+  const BOARD_CJK = /[぀-ヿ㐀-䶿一-鿿가-힯]/gu
+  const BOARD_NUMBER = /(?:(?<![\p{L}\p{N}.])[-−])?\d+(?:\.\d+)?/gu
+  const BOARD_MID = /[，、：；,;:]|[—–]+|…+/gu
+  const BOARD_END = /[。！？!?]+|\.(?=\s|$)/gu
+  const BOARD_SYMBOLS = { '×': 1, '·': 1, '⋅': 1, '÷': 2, '/': 1, '+': 1, '−': 1, '±': 2, '=': 2, '≈': 3, '≠': 3, '≡': 3, '∝': 3, '<': 2, '>': 2, '≤': 4, '≥': 4, '→': 1, '←': 1, '⇒': 2, '↔': 2, '⇔': 2, '%': 3, '‰': 3, '°': 1, '√': 2, '∛': 3, '∞': 3, '∫': 2, '∑': 2, '∏': 2, '∂': 2, '∇': 2, '∈': 2, '∉': 3, '⊂': 2, '∪': 1, '∩': 1, '∠': 1, '⊥': 2, '∥': 2, '△': 3, '′': 1, '″': 1, '²': 2, '³': 2 }
+  const BOARD_LETTER_CAPS = new Set(['α','β','γ','δ','ε','ζ','θ','λ','μ','π','ρ','σ','τ','φ','ω','Γ','Δ','Θ','Λ','Ξ','Π','Σ','Φ','Ψ','Ω'])
+
+  function boardSyllables(digits) {
+    const value = digits.replace(/^0+(?=\d)/u, '')
+    if (value.length > 4) return value.length
+    let count = 0; let gap = false
+    for (let i = 0; i < value.length; i += 1) {
+      const place = value.length - 1 - i
+      if (value[i] === '0') { gap = count > 0; continue }
+      if (gap) count += 1
+      gap = false
+      count += place === 0 || (place === 1 && i === 0 && value[i] === '1') ? 1 : 2
+    }
+    return Math.max(1, count)
+  }
+
+  function boardNumberSyllables(token) {
+    const unsigned = token.replace(/^[-−]/u, '')
+    const [whole, fraction = ''] = unsigned.split('.')
+    return (unsigned === token ? 0 : 1) + boardSyllables(whole) + (fraction ? 1 + fraction.length : 0)
+  }
+
+  function estimateSpeechMs(value, rate = 1) {
+    let rest = String(value ?? '').normalize('NFC')
+    let digits = 0
+    rest = rest.replace(BOARD_NUMBER, (token) => { digits += boardNumberSyllables(token); return ' ' })
+    const pauses = (rest.match(BOARD_MID) ?? []).length * BOARD_MID_PAUSE_MS + (rest.match(BOARD_END) ?? []).length * BOARD_END_PAUSE_MS
+    const cjk = (rest.match(BOARD_CJK) ?? []).length
+    rest = rest.replace(BOARD_CJK, ' ')
+    let symbols = 0
+    for (const ch of rest) {
+      if (BOARD_SYMBOLS[ch]) symbols += BOARD_SYMBOLS[ch]
+      else if (BOARD_LETTER_CAPS.has(ch)) symbols += 2
+    }
+    let words = 0; let letters = 0
+    for (const word of rest.replace(/[^\p{L}\p{M}'’]+/gu, ' ').split(' ')) {
+      if (!word) continue
+      if ([...word].length <= 4 && (word === word.toUpperCase() || !/[aeiouy]/iu.test(word.normalize('NFD')))) letters += [...word].length
+      else words += 1
+    }
+    const ms = (cjk + symbols) * BOARD_SYLLABLE_MS + digits * BOARD_DIGIT_MS + words * BOARD_WORD_MS + letters * BOARD_LETTER_MS + pauses
+    return Math.round(ms / Math.max(0.5, Math.min(2, rate || 1)))
+  }
+
+  // Same sentence rules as DSH: never split inside a formula, keep closing
+  // quotes with their sentence, and treat a newline as a sentence break.
+  function captionSentences(value) {
+    const source = String(value ?? '')
+    const out = []
+    let current = ''
+    const SENTENCE_END = new Set(['。', '！', '？', '!', '?', '；', ';'])
+    const CLOSERS = new Set(['”', '’', '」', '』', '）', ')', '】', ']', '"', "'", '…'])
+    const flush = () => { const sentence = current.trim(); if (sentence) out.push(sentence); current = '' }
+    let last = 0
+    const plain = (textValue) => {
+      const chars = [...textValue]
+      for (let index = 0; index < chars.length; index += 1) {
+        const ch = chars[index]
+        if (ch === '\n') { flush(); continue }
+        current += ch
+        const stop = ch === '.' && (index + 1 === chars.length || (/\s/u.test(chars[index + 1]) && /[\p{Lu}\p{Lo}]/u.test(chars[index + 2] ?? '')))
+        if (!SENTENCE_END.has(ch) && !stop) continue
+        while (index + 1 < chars.length && (SENTENCE_END.has(chars[index + 1]) || CLOSERS.has(chars[index + 1]))) current += chars[++index]
+        flush()
+      }
+    }
+    for (const match of source.matchAll(/\$[^$\n]+\$/gu)) {
+      plain(source.slice(last, match.index))
+      current += match[0]
+      last = match.index + match[0].length
+    }
+    plain(source.slice(last))
+    flush()
+    return out
+  }
+
+  function boardOpVisibleLength(op) {
+    const type = op?.t
+    if (type === 'title' || type === 'h' || type === 'p' || type === 'note') return String(op.text || '').length
+    if (type === 'math') return Math.min(80, String(op.tex || '').length)
+    if (type === 'list') return (op.items || []).join(' ').length
+    if (type === 'table') return (op.rows || [[], []]).flat().join(' ').length / 2
+    if (type === 'code') return Math.min(400, String(op.code || '').length / 2)
+    return 60
+  }
+
+  function estimateWriteMs(op) {
+    if (op.t === 'col' || op.t === 'page') return 0
+    if (op.t === 'mark' || op.t === 'missing') return 600
+    if (op.t === 'svg' || op.t === 'chart' || op.t === 'plot' || op.t === 'anim') return 2200
+    return Math.min(7000, Math.max(450, boardOpVisibleLength(op) * 55))
+  }
+
+  function syncOpOwners(step, count) {
+    const ops = stepOperations(step)
+    if (!step?.say || !ops.some((op) => Number.isInteger(op?.at))) return null
+    const last = Math.max(0, count - 1)
+    return ops.map((op) => Math.min(Number.isInteger(op?.at) ? op.at : 0, last))
+  }
+
+  function sentenceAtFraction(lengths, fraction) {
+    const total = lengths.reduce((sum, n) => sum + n, 0)
+    if (lengths.length < 2 || total <= 0) return 0
+    let passed = 0
+    for (let index = 0; index < lengths.length; index += 1) {
+      passed += lengths[index]
+      if (fraction * total < passed) return index
+    }
+    return lengths.length - 1
+  }
+
+  function syncStepTiming(step, { rate = 1, sentenceMs } = {}) {
+    const ops = stepOperations(step).map(normalizeBoardOp)
+    const sentences = Array.isArray(sentenceMs) && sentenceMs.length ? sentenceMs : null
+    const speak = sentences ? sentences.reduce((a, b) => a + b, 0) : estimateSpeechMs(step.say, rate)
+    const writes = ops.map(estimateWriteMs)
+    const owners = sentences ? syncOpOwners(step, sentences.length) : null
+    let scaled
+    if (owners) {
+      const stretch = sentences.reduce((a, b) => a + b, 0) > 0 ? speak / sentences.reduce((a, b) => a + b, 0) : 1
+      const starts = []; let passed = 0
+      for (const length of sentences) { starts.push(passed * stretch); passed += length }
+      scaled = writes.slice()
+      for (let first = 0; first < owners.length;) {
+        let end = first
+        while (end < owners.length && owners[end] === owners[first]) end += 1
+        const until = end < owners.length ? starts[owners[end]] : speak
+        const rawSum = writes.slice(first, end).reduce((a, b) => a + b, 0)
+        const scale = rawSum > 0 ? Math.min(1.6, Math.max(0.35, (Math.max(1, until - starts[owners[first]]) * BOARD_WRITE_LEAD) / rawSum)) : 1
+        for (let index = first; index < end; index += 1) scaled[index] = Math.round(writes[index] * scale)
+        first = end
+      }
+    } else {
+      const writeTotal = writes.reduce((a, b) => a + b, 0)
+      const target = speak > 0 ? speak * BOARD_WRITE_LEAD : writeTotal
+      const scale = writeTotal > 0 && target > 0 ? Math.min(1.6, Math.max(0.35, target / writeTotal)) : 1
+      scaled = writes.map((v) => Math.round(v * scale))
+    }
+    return { speechMs: speak, writeMs: scaled, owners }
+  }
+
+  function stopSyncVoice() {
+    // Call cancel() ourselves (guarded): some environments lack it and some
+    // throw, either of which must never break navigation or rendering.
+    try { if (typeof speechSynthesis !== 'undefined' && speechSynthesis) speechSynthesis.cancel() } catch { /* ignore */ }
+  }
+
+  // Stop everything and forget the current playback run.
   function stopPlayback() {
-    clearInterval(playbackTimer)
-    clearTimeout(playbackFinishTimer)
-    playbackTimer = null
-    playbackFinishTimer = null
+    playbackSeq += 1
+    if (playbackRaf !== null) { try { cancelAnimationFrame(playbackRaf) } catch { /* ignore */ } playbackRaf = null }
+    clearInterval(playbackTimer); playbackTimer = null
+    clearTimeout(playbackFinishTimer); playbackFinishTimer = null
+    playbackRun = null
     state.playing = false
-    try { speechSynthesis.cancel() } catch { /* Local speech is optional. */ }
+    state.syncPlay = null
+    state.syncSentence = 0
+    stopSyncVoice()
     updatePlayButton()
   }
 
@@ -3511,83 +3783,288 @@ const $all = (selector) => root.querySelectorAll(selector)
     button.textContent = state.playing ? '⏸ 暂停' : '▶ 播放'
   }
 
-  function beginPlayback(withVoice = true) {
-    if (signal.aborted || !state.session?.currentStep) return
-    if (state.playing) {
-      stopPlayback()
-      state.revealedOps = Number.POSITIVE_INFINITY
+  function setCaptionSentence(sentenceIndex) {
+    const captionBar = $('#caption-bar')
+    const run = playbackRun
+    if (!captionBar || !run) return
+    const idx = Math.max(0, Math.min(run.sentences.length - 1, sentenceIndex))
+    const line = run.sentences[idx] || ''
+    captionBar.replaceChildren()
+    appendRich(captionBar, line || (run.step?.say || ''))
+  }
+
+  // Mark which op is being written right now, so CSS can show the pencil/dim
+  // state on the freshly written block without rebuilding the board.
+  function markWritingOp() {
+    const body = $('#board-body')
+    if (!body) return
+    const sync = state.syncPlay
+    const targetId = sync && sync.writingId ? sync.writingId : ''
+    for (const el of body.querySelectorAll('.aha-op[data-writing="true"]')) {
+      if (!targetId || el.dataset.op !== targetId) el.removeAttribute('data-writing')
+    }
+  }
+
+  function revealRunFrame(run) {
+    if (!run || run.seq !== playbackSeq) return
+    const total = run.writeMs.reduce((a, b) => a + b, 0)
+    const mean = total / Math.max(1, run.sentences.length)
+    // How far through the narration the player believes it is: real voice
+    // progress when the voice reports sentences, otherwise the step clock.
+    let sentence = 0
+    const speakTotal = run.sentenceMs.reduce((a, b) => a + b, 0) || mean
+    if (!run.voiceDone && run.elapsedMs() > speakTotal * (run.exactSentence ? 1.8 : 1.15) + 1500) {
+      // The voice is not reporting progress (no events, or it stalled). Fall
+      // back to the step clock instead of leaving the lesson hanging forever.
+      run.silent = true
+      run.voiceDone = true
+    }
+    if (run.voiceDone) {
+      sentence = Math.max(0, run.sentences.length - 1)
+    } else if (run.exactSentence) {
+      sentence = Math.min(run.sentences.length - 1, run.heardSentence)
+    } else {
+      sentence = sentenceAtFraction(run.sentenceMs.map((v) => Math.max(1, v)), run.elapsedMs() / Math.max(1, speakTotal))
+    }
+    const reached = run.voiceDone && !run.silent ? Infinity : sentence
+    // A step without "at" hints writes on the step clock in order.
+    let op = 0
+    let progress = 0
+    if (run.owners) {
+      // How much of the allowed writing has been earned at the clock rate.
+      let allowed = 0
+      let cap = 0
+      while (allowed < run.writeMs.length && run.owners[allowed] <= reached) { cap += run.writeMs[allowed]; allowed += 1 }
+      const delta = Math.max(0, run.elapsedMs() - run.lastWrittenAt)
+      run.lastWrittenAt = run.elapsedMs()
+      run.written = Math.min(cap, Math.max(run.written, run.written + delta * (run.written < cap ? BOARD_CATCH_UP : 1)))
+      let acc = 0
+      op = run.writeMs.length
+      for (let i = 0; i < run.writeMs.length; i += 1) {
+        if (run.written < acc + run.writeMs[i]) { op = i; progress = run.writeMs[i] ? (run.written - acc) / run.writeMs[i] : 1; break }
+        acc += run.writeMs[i]
+      }
+    } else {
+      const clock = run.elapsedMs()
+      let acc = 0
+      op = run.writeMs.length
+      for (let i = 0; i < run.writeMs.length; i += 1) {
+        if (clock < acc + run.writeMs[i]) { op = i; progress = run.writeMs[i] ? (clock - acc) / run.writeMs[i] : 1; break }
+        acc += run.writeMs[i]
+      }
+    }
+    const changed = run.shownOp !== op || Math.abs(run.shownProgress - progress) > 0.01 || run.shownSentence !== sentence || run.shownRevealed !== run.revealed
+    run.shownOp = op
+    run.shownProgress = Math.max(0, Math.min(1, progress))
+    run.shownSentence = sentence
+    run.shownRevealed = run.revealed
+    state.syncSentence = sentence
+    const activeOp = op < run.ops.length ? run.ops[op] : null
+    state.syncPlay = {
+      index: run.index, op, progress: Math.max(0, Math.min(1, progress)),
+      reveal: run.revealed, sentence, owners: run.owners, writeMs: run.writeMs,
+      writingId: activeOp && progress < 1 ? (activeOp.id || '') : '',
+      now: run.owners && (state.playing || state.syncPlay?.paused) ? run.owners.map((o, i) => (i <= op && o === sentence ? run.ops[i]?.id : null)).filter(Boolean) : [],
+    }
+    if (changed) {
+      setCaptionSentence(sentence)
       renderBoard()
+      markWritingOp()
+    }
+    const written = op >= run.writeMs.length
+    if (written && (run.voiceDone || run.silent)) {
+      run.finishAt ??= run.elapsedMs() + BOARD_STEP_GAP_MS
+      if (run.elapsedMs() >= run.finishAt) { finishSyncStep(run); return }
+    }
+    if (state.playing && run.seq === playbackSeq) playbackRaf = requestAnimationFrame(() => revealRunFrame(run))
+  }
+
+  function finishSyncStep(run) {
+    if (!run || run.seq !== playbackSeq) return
+    state.revealedOps = Number.POSITIVE_INFINITY
+    const step = run.step
+    const check = step?.check
+    state.playing = false
+    state.syncPlay = null
+    updatePlayButton()
+    renderBoard()
+    if (check && !checkAlreadyAnswered(state.session, check.id)) {
+      // DSH waits on the check; the learner answers it here. Finishing the
+      // writing reveals the check card; it then stays until answered.
       return
     }
-    stopPlayback()
-    const step = state.session.currentStep
-    state.playing = true
-    const ops = stepOperations(step)
-    state.revealedOps = ops.length ? 1 : 0
-    renderBoard()
-    const speed = Number($('#speed').value) || 1
-    // DSH ops carry "at" = 0-based sentence index. Reveal each op when its
-    // sentence starts so the writing follows the narration; fall back to a
-    // steady per-op interval for older lessons without "at".
-    const sentences = String(step.say || '').split(/(?<=[。！？；.!?;])/).map((x) => x.trim()).filter(Boolean)
-    const sentenceCount = Math.max(1, sentences.length)
-    const owner = (op, index) => Number.isFinite(Number(op?.at)) && op.at !== null && op.at !== undefined ? Math.max(0, Math.min(sentenceCount - 1, Number(op.at))) : Math.min(sentenceCount - 1, Math.floor(index * sentenceCount / Math.max(1, ops.length)))
-    const atForOp = ops.map((op, idx) => owner(op, idx))
-    const sentenceDuration = Math.max(320, Math.min(2400, ((step.say?.length || 40) * 60) / sentenceCount / speed))
-    let sentence = 0
-    const revealBySentence = () => {
-      let count = 1
-      for (let i = 0; i < ops.length; i += 1) if (atForOp[i] <= sentence) count = i + 1
-      state.revealedOps = count
+    // Automatically move on when the voice and the writing have both finished,
+    // like a teacher continuing to the next point.
+    autoAdvanceAfterNarration(run)
+  }
+
+  function checkAlreadyAnswered(session, checkId) {
+    if (!session || !checkId) return false
+    const answers = Array.isArray(session.answers) ? session.answers : []
+    return answers.some((a) => a && a.checkId === checkId)
+  }
+
+  async function autoAdvanceAfterNarration(run) {
+    if (!state.session || state.session.session.state === 'completed') return
+    if (run.index !== state.session.session.currentIndex) return
+    if (run.seq !== playbackSeq) return
+    const check = state.session.currentStep?.check
+    if (check && !checkAlreadyAnswered(state.session, check.id)) return
+    try {
+      const view = await call('teacher.session_advance', {
+        sessionId: state.session.session.id, delta: 1,
+        expectedIndex: state.session.session.currentIndex,
+        requireCheckComplete: true,
+      })
+      if (signal.aborted || run.seq !== playbackSeq) return
+      state.session = view
+      state.checkKey = ''; state.choice = null; state.hintsUsed = 0; state.hintsShown = 0
+      state.checkExplanation = ''
+      state.revealedOps = 0
       renderBoard()
-    }
-    if (ops.length) {
-      playbackTimer = setInterval(() => {
-        if (!state.playing) return
-        if (sentence < sentenceCount - 1) {
-          sentence += 1
-          revealBySentence()
-          return
-        }
-        clearInterval(playbackTimer)
-        playbackTimer = null
-        state.revealedOps = ops.length
-        renderBoard()
-        playbackFinishTimer = setTimeout(() => {
-          state.playing = false
-          state.revealedOps = Number.POSITIVE_INFINITY
-          renderBoard()
-        }, 900 / speed)
-      }, sentenceDuration)
-    } else {
-      playbackFinishTimer = setTimeout(() => {
-        state.playing = false
-        renderBoard()
-      }, Math.max(1600, Math.min(9000, (step.say?.length || 30) * 70 / speed)))
-    }
-    if (withVoice && state.voiceEngine !== 'off' && 'speechSynthesis' in globalThis && 'SpeechSynthesisUtterance' in globalThis) {
-      try {
-        const utterance = new SpeechSynthesisUtterance(step.say || '')
-        utterance.lang = state.session.lesson.language || 'zh-CN'
-        utterance.rate = Number(state.voiceRate || speed || 1)
-        utterance.onend = () => {
-          if (!state.playing) return
-          state.revealedOps = Number.POSITIVE_INFINITY
-          state.playing = false
-          clearInterval(playbackTimer)
-          clearTimeout(playbackFinishTimer)
-          renderBoard()
-        }
-        utterance.onerror = () => {
-          if (state.playing) showToast('本地语音未能播放，板书仍会继续显示。')
-        }
-        speechSynthesis.speak(utterance)
-      } catch {
-        showToast('当前环境不支持本地语音，已切换为板书播放。')
+      await refreshAll()
+      if (run.seq === playbackSeq && state.session?.currentStep && state.session.session.state !== 'completed') beginPlayback(true)
+    } catch (error) {
+      if (run.seq === playbackSeq) {
+        const message = error?.message || ''
+        if (/check before advancing/i.test(message)) { renderBoard(); return }
+        showToast(message)
       }
     }
   }
 
+  // After a check is answered at the end of a narrated step, continue the
+  // lesson like DSH's player.answer(checkId): advance and keep playing.
+  async function continueAfterCheck(answeredCorrectly) {
+    if (!state.session || state.session.session.state === 'completed') return
+    const step = state.session.currentStep
+    if (!step?.check) return
+    if (!answeredCorrectly) return
+    if (!state.autoPlay) return
+    const seq = playbackSeq
+    stopPlayback()
+    try {
+      const view = await call('teacher.session_advance', {
+        sessionId: state.session.session.id, delta: 1,
+        expectedIndex: state.session.session.currentIndex,
+        requireCheckComplete: true,
+      })
+      if (signal.aborted || seq !== playbackSeq) return
+      state.session = view
+      state.checkKey = ''; state.choice = null; state.hintsUsed = 0; state.hintsShown = 0
+      state.checkExplanation = ''
+      state.revealedOps = 0
+      renderBoard()
+      await refreshAll()
+      if (seq === playbackSeq && state.session?.currentStep && state.session.session.state !== 'completed') beginPlayback(true)
+    } catch (error) {
+      const message = error?.message || ''
+      if (!/check before advancing/i.test(message)) showToast(message)
+    }
+  }
+
+  function startSyncVoice(run, withVoice) {
+    if (!withVoice || state.voiceEngine === 'off' || state.muted) {
+      run.silent = true; run.voiceDone = true; return
+    }
+    const hasSynth = typeof globalThis.speechSynthesis !== 'undefined' && globalThis.speechSynthesis !== null
+    if (!hasSynth || !('SpeechSynthesisUtterance' in globalThis)) { run.silent = true; run.voiceDone = true; return }
+    try {
+      run.speakIndex = 0
+      let endedCount = 0
+      const speakNext = () => {
+        if (run.seq !== playbackSeq) return
+        if (run.speakIndex >= run.sentences.length) { run.voiceDone = true; return }
+        const idx = run.speakIndex
+        const utterance = new SpeechSynthesisUtterance(run.sentences[idx])
+        utterance.lang = state.session?.lesson?.language || 'zh-CN'
+        utterance.rate = Math.max(0.5, Math.min(2, Number(run.rate || 1)))
+        utterance.onstart = () => { if (run.seq !== playbackSeq) return; run.heardSentence = idx; run.exactSentence = true }
+        utterance.onend = () => {
+          if (run.seq !== playbackSeq) return
+          endedCount += 1; run.speakIndex = idx + 1
+          speakNext()
+        }
+        utterance.onerror = () => {
+          if (run.seq !== playbackSeq || run.silent) return
+          run.silent = true
+          if (run.speakIndex === 0) showToast('本地语音未能播放，板书仍会继续显示。')
+        }
+        run.utterances.push(utterance)
+        speechSynthesis.speak(utterance)
+      }
+      speakNext()
+      if (run.sentences.length === 0) run.voiceDone = true
+    } catch {
+      run.silent = true; run.voiceDone = true
+      showToast('当前环境不支持本地语音，已切换为板书播放。')
+    }
+  }
+
+  function beginPlayback(withVoice = true) {
+    if (signal.aborted || !state.session?.currentStep) return
+    if (state.playing) {
+      // Pause: keep the board where it is and stop the voice.
+      state.playing = false
+      if (playbackRaf !== null) { try { cancelAnimationFrame(playbackRaf) } catch { /* ignore */ } playbackRaf = null }
+      stopSyncVoice()
+      if (playbackRun) { playbackRun.elapsedBefore = playbackRun.elapsedMs(); playbackRun.pausedAt = performance.now() }
+      if (state.syncPlay) state.syncPlay.paused = true
+      updatePlayButton()
+      return
+    }
+    const step = state.session.currentStep
+    const ops = stepOperations(step)
+    const sentences = captionSentences(step.say || '')
+    const narrations = sentences.length ? sentences : [String(step.say || '')]
+    // Resume if we paused inside the same step.
+    const resumeRun = playbackRun && state.syncPlay?.paused && playbackRun.step?.id === step.id ? playbackRun : null
+    if (resumeRun) {
+      resumeRun.pausedAt = null
+      resumeRun.startedAt = performance.now()
+      resumeRun.lastWrittenAt = resumeRun.elapsedMs()
+      if (!resumeRun.silent && !resumeRun.voiceDone) {
+        let idx = resumeRun.speakIndex || 0
+        try { speechSynthesis.resume() } catch { /* ignore */ }
+      }
+      state.playing = true
+      if (state.syncPlay) state.syncPlay.paused = false
+      updatePlayButton()
+      playbackRaf = requestAnimationFrame(() => revealRunFrame(resumeRun))
+      return
+    }
+    stopPlayback()
+    const seq = ++playbackSeq
+    const rate = Number($('#speed')?.value) || 1
+    const sentenceMs = narrations.map((s) => estimateSpeechMs(s, rate))
+    const timing = syncStepTiming(step, { rate, sentenceMs })
+    const owners = timing.owners
+    const run = {
+      seq, index: state.session.session.currentIndex, step, ops: ops.map(normalizeBoardOp), sentences: narrations,
+      owners, writeMs: timing.writeMs, rate, sentenceMs,
+      startedAt: performance.now(), elapsedBefore: 0, pausedAt: null,
+      elapsedMs() { return this.elapsedBefore + (this.pausedAt == null ? performance.now() - this.startedAt : 0) },
+      voiceDone: !step.say, exactSentence: false, heardSentence: 0, silent: !step.say, speakIndex: 0, utterances: [],
+      written: 0, lastWrittenAt: 0, finishAt: null,
+      revealed: 0, shownOp: -1, shownProgress: -1, shownSentence: -1, shownRevealed: -1,
+    }
+    run.lastWrittenAt = run.elapsedMs()
+    playbackRun = run
+    state.playing = true
+    state.revealedOps = 0
+    state.syncPlay = { index: run.index, op: 0, progress: 0, reveal: 0, sentence: 0, owners, writeMs: run.writeMs, now: [] }
+    state.syncSentence = 0
+    updatePlayButton()
+    setCaptionSentence(0)
+    if (ops.length === 0) {
+      // Pure narration step: wait for the voice, then move on.
+      finishSyncStep({ ...run, writeMs: [0], ops: [] })
+      if (run.silent) run.voiceDone = true
+    }
+    if (step.say) startSyncVoice(run, withVoice)
+    else { run.voiceDone = true; run.silent = true }
+    playbackRaf = requestAnimationFrame(() => revealRunFrame(run))
+  }
   async function exportLesson(lessonId = state.session?.session?.lessonId) {
     if (!lessonId) return showToast('先打开一门课')
     const result = await call('teacher.lesson_export', { lessonId })
