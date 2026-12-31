@@ -130,7 +130,7 @@ func dshCardUnit(ctx context.Context, s *Service, courseID, lessonID string) str
 	}
 	for _, planned := range raw.Skeleton {
 		if planned.ID == lessonID {
-			return dshID("unit", planned.ID)
+			return dshUnitDSHID(raw.ID, planned.ID)
 		}
 	}
 	return ""

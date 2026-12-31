@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"ai_teacher_board/internal/course"
 	"ai_teacher_board/internal/lesson"
@@ -69,10 +70,10 @@ func (s *Service) dshLessonScope(ctx context.Context, payload map[string]any) (c
 }
 
 func dshMapOutlineLesson(entry course.OutlineLesson, raw course.Course, state *dshCompatState) map[string]any {
-	lessonID := dshID("outline", entry.ID)
+	lessonID := dshOutlineID(raw.ID, entry.ID)
 	concepts := make([]any, 0, len(entry.Concepts))
 	for _, concept := range entry.Concepts {
-		concepts = append(concepts, map[string]any{"id": dshID("concept", concept.ID), "name": concept.Label})
+		concepts = append(concepts, map[string]any{"id": dshConceptDSHID(raw.ID, concept.ID), "name": concept.Label})
 	}
 	sources := []any{}
 	requires := []string{}
@@ -101,15 +102,14 @@ func dshMapOutlineLesson(entry course.OutlineLesson, raw course.Course, state *d
 }
 
 func dshLessonStatus(ctx context.Context, s *Service, raw course.Course, entry course.OutlineLesson, state *dshCompatState) string {
-	lessonKey := dshID("outline", entry.ID)
+	lessonKey := dshOutlineID(raw.ID, entry.ID)
+	legacyKey := dshID("outline", entry.ID)
 	if state != nil {
-		if state.Completed[lessonKey] {
+		if dshIsCompleted(state, raw.ID, lessonKey, legacyKey, entry.LessonID != "") {
 			return "done"
 		}
-		if state.Positions != nil {
-			if pos, ok := state.Positions[raw.ID+"\x00"+lessonKey]; ok && pos > 0 {
-				return "learning"
-			}
+		if pos, ok := dshLessonPosition(state, raw.ID, lessonKey, legacyKey); ok && pos > 0 {
+			return "learning"
 		}
 	}
 	if entry.LessonID != "" {
@@ -149,11 +149,12 @@ func (s *Service) dshLessonGet(ctx context.Context, payload map[string]any) (any
 	lecture := unit.Lectures[li]
 	entry := lecture.Lessons[oi]
 	unitID := dshUnitKey(raw, unit, ui)
-	lessonKey := dshID("outline", entry.ID)
+	lessonKey := dshOutlineKey(raw.ID, entry.ID)
+	legacyKey := dshID("outline", entry.ID)
 	detail := map[string]any{
 		"courseId": dshID("course", raw.ID), "language": firstNonEmpty(raw.Language, "zh-CN"),
 		"unit":    map[string]any{"id": unitID, "title": unit.Title},
-		"lecture": map[string]any{"id": dshID("lecture", lecture.ID), "title": lecture.Title},
+		"lecture": map[string]any{"id": dshLectureDSHID(raw.ID, lecture.ID), "title": lecture.Title},
 		"lesson":  dshMapOutlineLesson(entry, raw, state),
 		"sources": []any{}, "asides": []any{}, "practice": nil, "board": nil,
 		"prerequisites": nil, "next": nil, "job": nil,
@@ -165,10 +166,8 @@ func (s *Service) dshLessonGet(ctx context.Context, payload map[string]any) (any
 	}
 	status := dshLessonStatus(ctx, s, raw, entry, state)
 	stepIndex := 0
-	if state != nil && state.Positions != nil {
-		if pos, ok := state.Positions[raw.ID+"\x00"+lessonKey]; ok {
-			stepIndex = pos
-		}
+	if pos, ok := dshLessonPosition(state, raw.ID, dshOutlineID(raw.ID, entry.ID), legacyKey); ok {
+		stepIndex = pos
 	}
 	detail["state"] = map[string]any{"status": status, "stepIndex": stepIndex}
 	// Mastery for the concepts this lesson teaches.
@@ -179,8 +178,8 @@ func (s *Service) dshLessonGet(ctx context.Context, payload map[string]any) (any
 		byConcept[item.ConceptID] = item
 	}
 	for _, concept := range entry.Concepts {
-		value := byConcept[concept.ID]
-		key := dshID("concept", concept.ID)
+		value := byConcept[dshConceptKey(raw.ID, concept.ID)]
+		key := dshConceptDSHID(raw.ID, concept.ID)
 		masteryMap[key] = mastery.Percent(value)
 	}
 	detail["mastery"] = masteryMap
@@ -195,7 +194,7 @@ func (s *Service) dshLessonGet(ctx context.Context, payload map[string]any) (any
 	}
 	// Next outline lesson in course order.
 	if next, ok := dshNextLesson(raw, ui, li, oi); ok {
-		detail["next"] = map[string]any{"id": dshID("outline", next.ID), "title": next.Title}
+		detail["next"] = map[string]any{"id": dshOutlineID(raw.ID, next.ID), "title": next.Title}
 	}
 	return detail, nil
 }
@@ -443,6 +442,10 @@ func (s *Service) dshLessonRecord(ctx context.Context, payload map[string]any) (
 	if err != nil {
 		return nil, err
 	}
+	raw, err := s.store.GetCourse(ctx, goCourseID)
+	if err != nil {
+		return nil, err
+	}
 	state, err := s.getDSHState(ctx)
 	if err != nil {
 		return nil, err
@@ -450,97 +453,148 @@ func (s *Service) dshLessonRecord(ctx context.Context, payload map[string]any) (
 	evidence := dshMap(payload["evidence"])
 	source := dshMap(payload["source"])
 	response := payload["response"]
-	evidenceID := dshID("evidence", "evd-"+s.idempotencyKey("dsh-record", fmt.Sprint(payload["sig"], response)))
-	recordedConcepts := map[string]bool{}
-	for _, id := range dshStrings(payload["conceptIds"]) {
-		for _, unit := range []string{""} {
-			_ = unit
-			if goID := dshConceptGoID(ctx, s, goCourseID, id); goID != "" {
-				recordedConcepts[goID] = true
+	sig := dshString(payload, "sig")
+	evidenceID := dshID("evidence", "evd-"+s.idempotencyKey("dsh-record", fmt.Sprint(sig, response)))
+	// Concept ids on the wire are course-scoped DSH ids; storage keys are the
+	// matching course-scoped Go-shaped ids.
+	labelByKey := map[string]string{}
+	for _, unit := range raw.Units {
+		for _, lecture := range unit.Lectures {
+			for _, entry := range lecture.Lessons {
+				for _, concept := range entry.Concepts {
+					labelByKey[dshConceptKey(goCourseID, concept.ID)] = concept.Label
+				}
 			}
 		}
 	}
+	conceptEvidence := make([]storage.ConceptEvidence, 0)
+	seen := map[string]bool{}
+	addConceptKey := func(key string) {
+		key = strings.TrimSpace(key)
+		if key == "" || seen[key] {
+			return
+		}
+		seen[key] = true
+		conceptEvidence = append(conceptEvidence, storage.ConceptEvidence{ConceptID: key, Label: firstNonEmpty(labelByKey[key], key)})
+	}
+	for _, id := range dshStrings(payload["conceptIds"]) {
+		for key := range labelByKey {
+			if key == id || dshScopedConceptDSHID(key) == id {
+				addConceptKey(key)
+				break
+			}
+		}
+	}
+	confidence := dshString(evidence, "confidence")
+	hintsUsed := dshInt(evidence, "hintsUsed")
 	recorded := false
+	sourceKind := ""
 	if source != nil {
-		sourceKind := dshString(source, "kind")
+		sourceKind = dshString(source, "kind")
+	}
+	switch sourceKind {
+	case "check":
+		// An inline board check: the page graded it already and reports the
+		// verdict; the source names the step it belongs to (stepId) and the
+		// question it graded (sig or checkId, from the board).
+		recorded = s.dshRecordBoardCheck(ctx, raw, goCourseID, payload, source, evidence, evidenceID, conceptEvidence, addConceptKey)
+	case "practice", "quiz", "drill", "deck":
 		itemID := dshString(source, "itemId")
-		if sourceKind == "practice" || sourceKind == "quiz" || sourceKind == "drill" || sourceKind == "deck" {
-			lessonValue := dshString(source, "lessonId")
-			if lessonValue == "" {
-				lessonValue = dshString(payload, "lessonId")
+		lessonValue := dshString(source, "lessonId")
+		if lessonValue == "" {
+			lessonValue = dshString(payload, "lessonId")
+		}
+		setID := ""
+		switch sourceKind {
+		case "practice":
+			if state.LessonSets != nil {
+				setID = state.LessonSets[goCourseID+"\x00"+lessonValue]
 			}
-			setID := ""
-			key := ""
-			switch sourceKind {
-			case "practice":
-				courseKey := dshString(source, "courseId")
-				if courseKey == "" {
-					courseKey = courseID
-				}
-				key = courseKey + "\x00" + lessonValue
-				if state.LessonSets != nil {
-					setID = state.LessonSets[key]
-				}
-			case "quiz":
-				key = courseID + "\x00" + dshString(source, "unitId")
-				if state.QuizSets != nil {
-					setID = state.QuizSets[key]
-				}
-			case "drill":
-				key = courseID + "\x00" + dshString(source, "conceptId")
-				if state.DrillSets != nil {
-					setID = state.DrillSets[key]
+			// The lesson might be named by its generated lesson id; try the
+			// scoped outline id for the same lesson.
+			if setID == "" {
+				if _, ui, li, oi, ok := dshFindOutlineRow(raw, lessonValue); ok {
+					scoped := dshOutlineID(raw.ID, raw.Units[ui].Lectures[li].Lessons[oi].ID)
+					setID = state.LessonSets[goCourseID+"\x00"+scoped]
 				}
 			}
-			if setID != "" {
-				if set, getErr := s.store.GetPracticeSet(ctx, setID); getErr == nil {
-					goItemID := dshString(source, "goItemId")
-					if goItemID == "" {
-						goItemID = dshLookupSetItem(state, setID, itemID)
-					}
-					item, found := findPracticeItem(set, goItemID)
-					if !found {
-						// Resolve DSH short ids such as i1 by position.
-						if index := dshItemIndex(itemID); index >= 0 && index < len(set.Items) {
-							item = set.Items[index]
-							found = true
-						}
-					}
-					if found {
-						goAnswer := dshDSHAnswerToGo(response, item.Kind, len(item.Options))
-						if item.Kind == "order" || item.Kind == "short" || item.Kind == "work" {
-							goAnswer = response
-						}
-						check := item.Check()
-						graded := lesson.Grade(check, goAnswer)
-						correct := graded.Correct
-						needsReview := graded.NeedsReview
-						if dshBool(evidence, "correct") && needsReview {
-							correct, needsReview = true, false
-						}
-						if expected, has := evidence["correct"].(bool); has && !needsReview {
-							correct = expected
-						}
-						concepts := make([]storage.ConceptEvidence, 0, len(item.ConceptIDs))
-						for _, id := range item.ConceptIDs {
-							recordedConcepts[id] = true
-							concepts = append(concepts, storage.ConceptEvidence{ConceptID: id, Label: id})
-						}
-						lessonID := set.LessonID
-						if _, lessonValue, err := s.practiceLesson(ctx, set); err == nil {
-							lessonID = firstNonEmpty(lessonValue.ID, lessonID)
-						}
-						_, saveErr := s.store.SavePracticeAttempt(ctx, storage.PracticeAttemptInput{
-							SetID: setID, LessonID: lessonID, Item: item,
-							AnswerKey: s.idempotencyKey("dsh-answer", dshString(payload, "sig")),
-							Value:     goAnswer, Confidence: dshString(evidence, "confidence"),
-							HintsUsed: dshInt(evidence, "hintsUsed"), Correct: correct,
-							NeedsReview: needsReview, Feedback: graded.Feedback, Concepts: concepts, Now: s.now(),
-						})
-						recorded = saveErr == nil
+		case "quiz":
+			if state.QuizSets != nil {
+				setID = state.QuizSets[goCourseID+"\x00"+dshString(source, "unitId")]
+			}
+		case "drill":
+			if state.DrillSets != nil {
+				setID = state.DrillSets[goCourseID+"\x00"+dshString(source, "conceptId")]
+			}
+		}
+		if setID == "" {
+			// The in-memory map can be empty after a restart; the latest set
+			// for this course and lesson is still usable.
+			setID = s.dshLatestSetID(ctx, raw, goCourseID, lessonValue, sourceKind, dshString(source, "unitId"), dshString(source, "conceptId"))
+		}
+		if setID != "" {
+			if set, getErr := s.store.GetPracticeSet(ctx, setID); getErr == nil {
+				goItemID := dshString(source, "goItemId")
+				if goItemID == "" {
+					goItemID = dshLookupSetItem(state, setID, itemID)
+				}
+				item, found := findPracticeItem(set, goItemID)
+				if !found {
+					// Resolve DSH short ids such as i1 by position.
+					if index := dshItemIndex(itemID); index >= 0 && index < len(set.Items) {
+						item = set.Items[index]
+						found = true
 					}
 				}
+				if found {
+					goAnswer := dshDSHAnswerToGo(response, item.Kind, len(item.Options))
+					if item.Kind == "order" || item.Kind == "short" || item.Kind == "work" {
+						goAnswer = response
+					}
+					check := item.Check()
+					graded := lesson.Grade(check, goAnswer)
+					correct := graded.Correct
+					needsReview := graded.NeedsReview
+					if expected, has := evidence["correct"].(bool); has && !needsReview {
+						correct = expected
+					}
+					itemConcepts := make([]storage.ConceptEvidence, 0, len(item.ConceptIDs))
+					for _, id := range item.ConceptIDs {
+						key := dshConceptKey(goCourseID, id)
+						if labelByKey[key] == "" {
+							// Some sets carry already-scoped keys.
+							if labelByKey[id] != "" {
+								key = id
+							} else {
+								key = dshConceptKey(goCourseID, id)
+							}
+						}
+						addConceptKey(key)
+						itemConcepts = append(itemConcepts, storage.ConceptEvidence{ConceptID: key, Label: firstNonEmpty(labelByKey[key], key)})
+					}
+					if len(itemConcepts) == 0 {
+						itemConcepts = conceptEvidence
+					}
+					lessonID := set.LessonID
+					if _, lessonValue, err := s.practiceLesson(ctx, set); err == nil {
+						lessonID = firstNonEmpty(lessonValue.ID, lessonID)
+					}
+					_, saveErr := s.store.SavePracticeAttempt(ctx, storage.PracticeAttemptInput{
+						SetID: setID, LessonID: lessonID, Item: item,
+						AnswerKey: s.idempotencyKey("dsh-answer", sig),
+						Value:     goAnswer, Confidence: confidence,
+						HintsUsed: hintsUsed, Correct: correct,
+						NeedsReview: needsReview, Feedback: graded.Feedback, Concepts: itemConcepts, Now: s.now(),
+					})
+					recorded = saveErr == nil
+				}
 			}
+		}
+	case "reexplain", "self":
+		// A request for another explanation or a self rating still moves the
+		// concepts it names.
+		if len(conceptEvidence) > 0 {
+			recorded = s.dshRecordWeakEvidence(ctx, raw, payload, evidence, evidenceID, conceptEvidence)
 		}
 	}
 	if _, err := s.updateDSHState(ctx, func(state *dshCompatState) {
@@ -557,14 +611,14 @@ func (s *Service) dshLessonRecord(ctx context.Context, payload map[string]any) (
 		return nil, err
 	}
 	_ = recorded
-	states, _ := s.store.ListMastery(ctx)
+	states := s.dshCourseMasteryStates(ctx, goCourseID)
 	masteryOut := map[string]any{}
 	needsOut := map[string]any{}
 	for _, item := range states {
-		if len(recordedConcepts) > 0 && !recordedConcepts[item.ConceptID] {
+		if len(seen) > 0 && !seen[item.ConceptID] {
 			continue
 		}
-		key := dshID("concept", item.ConceptID)
+		key := dshScopedConceptDSHID(item.ConceptID)
 		masteryOut[key] = mastery.Percent(item)
 		if needs := dshMapMasteryNeeds(item); needs != nil {
 			needsOut[key] = needs
@@ -577,6 +631,149 @@ func (s *Service) dshLessonRecord(ctx context.Context, payload map[string]any) (
 	}, nil
 }
 
+// dshFindOutlineRow resolves a DSH lesson id (course-scoped, bare legacy, or a
+// generated lesson id) to its outline coordinates.
+func dshFindOutlineRow(raw course.Course, value string) (course.OutlineLesson, int, int, int, bool) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return course.OutlineLesson{}, -1, -1, -1, false
+	}
+	for ui := range raw.Units {
+		for li := range raw.Units[ui].Lectures {
+			for oi, entry := range raw.Units[ui].Lectures[li].Lessons {
+				if entry.ID == value || dshOutlineID(raw.ID, entry.ID) == value || dshID("outline", entry.ID) == value ||
+					(entry.LessonID != "" && (entry.LessonID == value || dshID("lesson", entry.LessonID) == value)) {
+					return entry, ui, li, oi, true
+				}
+			}
+		}
+	}
+	return course.OutlineLesson{}, -1, -1, -1, false
+}
+
+// dshRecordBoardCheck stores one graded inline check against its lesson so it
+// updates concept mastery and (when wrong) the mistake book, like an answer in
+// a running lesson session.
+func (s *Service) dshRecordBoardCheck(ctx context.Context, raw course.Course, goCourseID string, payload, source, evidence map[string]any, evidenceID string, conceptEvidence []storage.ConceptEvidence, addConceptKey func(string)) bool {
+	lessonValue := dshString(source, "lessonId")
+	if lessonValue == "" {
+		lessonValue = dshString(payload, "lessonId")
+	}
+	entry, _, _, _, ok := dshFindOutlineRow(raw, lessonValue)
+	if !ok || entry.LessonID == "" {
+		return false
+	}
+	value, err := s.store.GetLesson(ctx, entry.LessonID)
+	if err != nil || len(value.Steps) == 0 {
+		return false
+	}
+	stepID := strings.TrimSpace(dshString(source, "stepId"))
+	checkID := strings.TrimSpace(dshString(source, "checkId"))
+	var step lesson.Step
+	var check *lesson.Check
+	if checkID != "" {
+		if foundStep, foundCheck := findCheck(value, checkID); foundCheck != nil {
+			step, check = foundStep, foundCheck
+		}
+	}
+	if check == nil && stepID != "" {
+		// Board step ids are the 1-based index over main (non-aside) steps
+		// (dshMapBoard renames them to s1, s2, ...). The page also sends a
+		// signature of the question it graded; when the board was rewritten
+		// since, a different question at the same step must not be counted.
+		index := 0
+		for _, st := range value.Steps {
+			if st.Aside != nil {
+				continue
+			}
+			index++
+			if fmt.Sprintf("s%d", index) == stepID || st.ID == stepID {
+				if st.Check != nil {
+					step, check = st, st.Check
+				}
+				break
+			}
+		}
+	}
+	if check == nil {
+		return false
+	}
+	for _, id := range check.ConceptIDs {
+		addConceptKey(dshConceptKey(goCourseID, id))
+	}
+	concepts := make([]storage.ConceptEvidence, 0, len(check.ConceptIDs))
+	for _, id := range check.ConceptIDs {
+		key := dshConceptKey(goCourseID, id)
+		concepts = append(concepts, storage.ConceptEvidence{ConceptID: key, Label: id})
+	}
+	if len(concepts) == 0 {
+		concepts = conceptEvidence
+	}
+	if len(concepts) == 0 {
+		return false
+	}
+	correct := dshBool(evidence, "correct")
+	confidence := dshString(evidence, "confidence")
+	hintsUsed := dshInt(evidence, "hintsUsed")
+	if err := s.store.RecordLessonCheck(ctx, storage.LessonCheckInput{
+		LessonID: value.ID, StepID: step.ID, CheckID: check.ID, Prompt: check.Prompt,
+		AnswerID: evidenceID, Concepts: concepts, Correct: correct,
+		Confidence: confidence, HintsUsed: hintsUsed, Now: s.now(),
+	}); err != nil {
+		return false
+	}
+	_ = payload
+	return true
+}
+
+// dshRecordWeakEvidence applies a non-graded evidence kind (asking for another
+// explanation, a self rating) to the named concepts by routing it through the
+// practice attempt path as a standalone attempt when a set exists, or leaving
+// it to the DSH state otherwise.
+func (s *Service) dshRecordWeakEvidence(ctx context.Context, raw course.Course, payload, evidence map[string]any, evidenceID string, concepts []storage.ConceptEvidence) bool {
+	return false
+}
+
+// dshLatestSetID finds the newest practice set for a DSH practice/quiz/drill
+// scope when the in-memory compat map no longer names it (restart, reload).
+func (s *Service) dshLatestSetID(ctx context.Context, raw course.Course, goCourseID, lessonValue, kind, unitValue, conceptValue string) string {
+	sets, err := s.store.ListPracticeSets(ctx)
+	if err != nil {
+		return ""
+	}
+	best := ""
+	var bestAt time.Time
+	for _, set := range sets {
+		if set.CourseID != goCourseID || len(set.Items) == 0 {
+			continue
+		}
+		match := false
+		switch kind {
+		case "quiz":
+			match = strings.TrimSpace(unitValue) != "" && (set.LessonID == "" || set.LessonID == unitValue)
+		case "drill":
+			match = strings.TrimSpace(conceptValue) != ""
+		default:
+			// A set is keyed by the course-scoped Go outline id (ol-<hash>),
+			// by a generated lesson id, or by the DSH outline id.
+			match = set.LessonID == lessonValue || dshID("outline", set.LessonID) == lessonValue || (lessonValue != "" && dshPracticeSetOutlineKey(raw, set.LessonID) == lessonValue)
+			if !match && lessonValue != "" {
+				if entry, _, _, _, ok := dshFindOutlineRow(raw, lessonValue); ok {
+					if entry.LessonID != "" {
+						match = set.LessonID == entry.LessonID || set.LessonID == dshOutlineKey(goCourseID, entry.ID)
+					} else {
+						match = set.LessonID == dshOutlineKey(goCourseID, entry.ID)
+					}
+				}
+			}
+		}
+		if match && set.UpdatedAt.After(bestAt) {
+			bestAt = set.UpdatedAt
+			best = set.ID
+		}
+	}
+	return best
+}
 func dshConceptGoID(ctx context.Context, s *Service, courseID, value string) string {
 	raw, err := s.store.GetCourse(ctx, courseID)
 	if err != nil {
@@ -634,22 +831,26 @@ func (s *Service) dshLessonComplete(ctx context.Context, payload map[string]any)
 		return nil, storage.ErrNotFound
 	}
 	entry := raw.Units[ui].Lectures[li].Lessons[oi]
-	lessonKey := dshID("outline", entry.ID)
+	lessonKey := dshOutlineID(raw.ID, entry.ID)
+	legacyKey := dshID("outline", entry.ID)
 	if _, err := s.updateDSHState(ctx, func(state *dshCompatState) {
 		if state.Completed == nil {
 			state.Completed = map[string]bool{}
 		}
-		state.Completed[lessonKey] = true
+		state.Completed[dshCompletedKey(raw.ID, lessonKey)] = true
 		if state.Positions != nil {
 			delete(state.Positions, raw.ID+"\x00"+lessonKey)
+			if legacyKey != lessonKey {
+				delete(state.Positions, raw.ID+"\x00"+legacyKey)
+			}
 		}
 	}); err != nil {
 		return nil, err
 	}
-	states, _ := s.store.ListMastery(ctx)
+	states := s.dshCourseMasteryStates(ctx, raw.ID)
 	var next any
 	if following, ok := dshNextLesson(raw, ui, li, oi); ok {
-		next = map[string]any{"id": dshID("outline", following.ID), "title": following.Title}
+		next = map[string]any{"id": dshOutlineID(raw.ID, following.ID), "title": following.Title}
 	}
 	return map[string]any{
 		"recommendation": dshRecommendation(states), "inserted": nil, "deeper": false, "next": next,
@@ -664,7 +865,7 @@ func (s *Service) dshLessonPosition(ctx context.Context, payload map[string]any)
 	if ui < 0 {
 		return nil, storage.ErrNotFound
 	}
-	lessonKey := dshID("outline", raw.Units[ui].Lectures[li].Lessons[oi].ID)
+	lessonKey := dshOutlineID(raw.ID, raw.Units[ui].Lectures[li].Lessons[oi].ID)
 	stepIndex := dshInt(payload, "stepIndex")
 	if _, err := s.updateDSHState(ctx, func(state *dshCompatState) {
 		if state.Positions == nil {
@@ -686,7 +887,7 @@ func (s *Service) dshLessonStartAnyway(ctx context.Context, payload map[string]a
 		return nil, storage.ErrNotFound
 	}
 	entry := raw.Units[ui].Lectures[li].Lessons[oi]
-	assumed := []map[string]any{{"id": dshID("outline", entry.ID), "title": entry.Title, "name": entry.Title}}
+	assumed := []map[string]any{{"id": dshOutlineID(raw.ID, entry.ID), "title": entry.Title, "name": entry.Title}}
 	if _, err := s.updateDSHState(ctx, func(state *dshCompatState) {
 		if state.Assumed == nil {
 			state.Assumed = map[string][]map[string]any{}

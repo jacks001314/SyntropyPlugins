@@ -64,12 +64,23 @@ func (s *Service) dshFindSetForLesson(ctx context.Context, courseID, lessonValue
 	if err != nil {
 		return practice.Set{}, "", false
 	}
+	raw, courseErr := s.store.GetCourse(ctx, courseID)
 	for _, set := range sets {
 		if set.CourseID != courseID || len(set.Items) == 0 {
 			continue
 		}
 		if set.LessonID == lessonValue {
 			return set, set.ID, true
+		}
+		// Sets are keyed by the course-scoped Go outline id (ol-<hash>) or by
+		// a generated lesson id; map both to the DSH lesson id the page uses.
+		if dshID("outline", set.LessonID) == lessonValue {
+			return set, set.ID, true
+		}
+		if courseErr == nil {
+			if key := dshPracticeSetOutlineKey(raw, set.LessonID); key != "" && key == lessonValue {
+				return set, set.ID, true
+			}
 		}
 	}
 	return practice.Set{}, "", false
@@ -101,7 +112,7 @@ func (s *Service) dshLessonPractice(ctx context.Context, payload map[string]any)
 		return nil, dshErr("not-found", "找不到这一讲")
 	}
 	entry := raw.Units[ui].Lectures[li].Lessons[oi]
-	lessonKey := dshID("outline", entry.ID)
+	lessonKey := dshOutlineID(raw.ID, entry.ID)
 	state, _ := s.getDSHState(ctx)
 	if set, _, ok := s.dshFindSetForLesson(ctx, raw.ID, lessonKey, state); ok {
 		return map[string]any{"practice": map[string]any{"items": dshPracticeItemsFromSet(set, state), "setId": set.ID}}, nil
@@ -112,6 +123,9 @@ func (s *Service) dshLessonPractice(ctx context.Context, payload map[string]any)
 			return map[string]any{"practice": map[string]any{"items": dshPracticeItemsFromSet(set, state), "setId": set.ID}}, nil
 		}
 	}
+	if set, _, ok := s.dshFindSetForLesson(ctx, raw.ID, entry.ID, state); ok {
+		return map[string]any{"practice": map[string]any{"items": dshPracticeItemsFromSet(set, state), "setId": set.ID}}, nil
+	}
 	request := map[string]any{"courseId": raw.ID, "lessonId": entry.ID, "mode": "practice", "count": 5}
 	response, err := s.callTeacher(ctx, "teacher.practice_generate", request)
 	if err != nil {
@@ -121,7 +135,13 @@ func (s *Service) dshLessonPractice(ctx context.Context, payload map[string]any)
 		object := dshMap(rawResult)
 		setID := dshString(object, "id")
 		if set, getErr := s.store.GetPracticeSet(ctx, setID); getErr == nil {
-			_, _ = s.updateDSHState(ctx, func(state *dshCompatState) { dshRememberSet(state, raw.ID+"\x00"+lessonKey, set.ID, set) })
+			_, _ = s.updateDSHState(ctx, func(state *dshCompatState) {
+				dshRememberSet(state, raw.ID+"\x00"+dshOutlineID(raw.ID, entry.ID), set.ID, set)
+				dshRememberSet(state, raw.ID+"\x00"+set.LessonID, set.ID, set)
+				if entry.LessonID != "" {
+					dshRememberSet(state, raw.ID+"\x00"+entry.LessonID, set.ID, set)
+				}
+			})
 			return map[string]any{"practice": map[string]any{"items": dshPracticeItemsFromSet(set, nil), "setId": set.ID}}
 		}
 		return map[string]any{"practice": map[string]any{"items": []any{}}}
@@ -156,8 +176,8 @@ func (s *Service) dshUnitQuiz(ctx context.Context, payload map[string]any) (any,
 	}
 	if goUnitID == "" {
 		for i, planned := range raw.Skeleton {
-			if planned.ID == unitValue || dshID("unit", planned.ID) == unitValue {
-				unitKey = dshID("unit", planned.ID)
+			if planned.ID == unitValue || dshUnitDSHID(raw.ID, planned.ID) == unitValue || dshID("unit", planned.ID) == unitValue {
+				unitKey = dshUnitDSHID(raw.ID, planned.ID)
 				if i < len(raw.Units) {
 					goUnitID = raw.Units[i].ID
 				}
@@ -215,8 +235,8 @@ func (s *Service) dshConceptDrill(ctx context.Context, payload map[string]any) (
 	}
 	entry := raw.Units[ui].Lectures[li].Lessons[oi]
 	concept := entry.Concepts[ci]
-	conceptKey := dshID("concept", concept.ID)
-	lessonKey := dshID("outline", entry.ID)
+	conceptKey := dshConceptDSHID(raw.ID, concept.ID)
+	lessonKey := dshOutlineID(raw.ID, entry.ID)
 	state, _ := s.getDSHState(ctx)
 	drillPayload := func(set practice.Set) map[string]any {
 		return map[string]any{"drill": map[string]any{
@@ -309,10 +329,10 @@ func (s *Service) dshUnitSheet(ctx context.Context, payload map[string]any) (any
 	}
 	if goUnitID == "" {
 		for i, planned := range raw.Skeleton {
-			if planned.ID == unitValue || dshID("unit", planned.ID) == unitValue {
+			if planned.ID == unitValue || dshUnitDSHID(raw.ID, planned.ID) == unitValue || dshID("unit", planned.ID) == unitValue {
 				if i < len(raw.Units) {
 					goUnitID = raw.Units[i].ID
-					unitKey = dshID("unit", planned.ID)
+					unitKey = dshUnitDSHID(raw.ID, planned.ID)
 				}
 				break
 			}
@@ -432,8 +452,8 @@ func (s *Service) dshUnitCards(ctx context.Context, payload map[string]any) (any
 	}
 	if goUnitID == "" {
 		for i, planned := range raw.Skeleton {
-			if planned.ID == unitValue || dshID("unit", planned.ID) == unitValue {
-				unitKey = dshID("unit", planned.ID)
+			if planned.ID == unitValue || dshUnitDSHID(raw.ID, planned.ID) == unitValue || dshID("unit", planned.ID) == unitValue {
+				unitKey = dshUnitDSHID(raw.ID, planned.ID)
 				unitTitle = planned.Title
 				unitIndex = i
 				if i < len(raw.Units) {

@@ -10,29 +10,6 @@ import (
 	storage "ai_teacher_board/internal/storage/sqlite"
 )
 
-func (s *Service) dshCourseConfirm(ctx context.Context, payload map[string]any) (any, error) {
-	courseID, err := dshRequireID(payload, "courseId", "课程")
-	if err != nil {
-		return nil, err
-	}
-	goID, err := s.resolveCourseID(ctx, courseID)
-	if err != nil {
-		return nil, err
-	}
-	existing, err := s.store.GetCourse(ctx, goID)
-	if err != nil {
-		return nil, err
-	}
-	updated := existing
-	if updated.Status != "ready" {
-		updated.Status = "ready"
-	}
-	if _, err := s.callTeacher(ctx, "teacher.course_update", map[string]any{"course": updated}); err != nil {
-		return nil, err
-	}
-	return s.dshCompletedJob(ctx, "confirm", map[string]any{"courseId": dshID("course", goID)}), nil
-}
-
 func (s *Service) dshCourseRevise(ctx context.Context, endpoint string, payload map[string]any) (any, error) {
 	courseID, err := dshRequireID(payload, "courseId", "课程")
 	if err != nil {
@@ -211,7 +188,7 @@ func (s *Service) dshCourseSkeletonSave(ctx context.Context, payload map[string]
 		id := dshString(unitMap, "id")
 		oldID := ""
 		for _, candidate := range existing.Skeleton {
-			if dshID("unit", candidate.ID) == id || candidate.ID == id {
+			if dshUnitDSHID(goID, candidate.ID) == id || candidate.ID == id {
 				oldID = candidate.ID
 				break
 			}
@@ -629,7 +606,7 @@ func (s *Service) dshCourseExport(ctx context.Context, payload map[string]any) (
 				if entry.LessonID == "" {
 					continue
 				}
-				lessonKey := dshID("outline", entry.ID)
+				lessonKey := dshOutlineID(raw.ID, entry.ID)
 				value, getErr := s.store.GetLesson(ctx, entry.LessonID)
 				if getErr != nil {
 					continue
@@ -646,7 +623,10 @@ func (s *Service) dshCourseExport(ctx context.Context, payload map[string]any) (
 			if set.CourseID != raw.ID || len(set.Items) == 0 {
 				continue
 			}
-			key := dshID("outline", set.LessonID)
+			key := dshPracticeSetOutlineKey(raw, set.LessonID)
+			if key == "" {
+				continue
+			}
 			practiceSets[key] = map[string]any{"lessonId": key, "items": dshMapPracticeSet(set)["items"]}
 		}
 	}
@@ -1116,7 +1096,7 @@ func (s *Service) dshCourseTOCFill(ctx context.Context, payload map[string]any) 
 		for ui := range updated.Units {
 			for li := range updated.Units[ui].Lectures {
 				for _, entry := range updated.Units[ui].Lectures[li].Lessons {
-					key := dshID("outline", entry.ID)
+					key := dshOutlineKey(goID, entry.ID)
 					for _, source := range dshSlice(state.OutlineMeta[goID][key]["sources"]) {
 						if dshString(dshMap(source), "materialId") == wantedMaterial {
 							targetUnit = ui
@@ -1190,7 +1170,7 @@ func (s *Service) dshCourseTOCFill(ctx context.Context, payload map[string]any) 
 					if item == nil {
 						continue
 					}
-					key := dshID("outline", entry.ID)
+					key := dshOutlineKey(goID, entry.ID)
 					row := rows[key]
 					if row == nil {
 						row = map[string]any{}

@@ -238,13 +238,13 @@ func (s *Service) resolvePaperID(ctx context.Context, value string) (string, err
 func dshUnitKey(raw course.Course, unit course.Unit, index int) string {
 	if raw.Scope == "system" || raw.Settings.Size == "system" || len(raw.Skeleton) > 0 {
 		if index >= 0 && index < len(raw.Skeleton) {
-			return dshID("unit", raw.Skeleton[index].ID)
+			return dshUnitDSHID(raw.ID, raw.Skeleton[index].ID)
 		}
 	}
 	if unit.ID != "" {
-		return dshID("unit", unit.ID)
+		return dshUnitDSHID(raw.ID, unit.ID)
 	}
-	return dshID("unit", "index-"+itoa(index+1))
+	return dshUnitDSHID(raw.ID, "index-"+itoa(index+1))
 }
 
 func (s *Service) resolveUnitID(ctx context.Context, courseID, value string) (string, error) {
@@ -258,7 +258,7 @@ func (s *Service) resolveUnitID(ctx context.Context, courseID, value string) (st
 		}
 	}
 	for index, planned := range raw.Skeleton {
-		if planned.ID == value || dshID("unit", planned.ID) == value {
+		if planned.ID == value || dshUnitDSHID(raw.ID, planned.ID) == value {
 			if index < len(raw.Units) {
 				return raw.Units[index].ID, nil
 			}
@@ -276,7 +276,7 @@ func (s *Service) resolveOutlineLesson(ctx context.Context, courseID, value stri
 	for ui := range raw.Units {
 		for li := range raw.Units[ui].Lectures {
 			for oi, entry := range raw.Units[ui].Lectures[li].Lessons {
-				if entry.ID == value || dshID("outline", entry.ID) == value || (entry.LessonID != "" && (entry.LessonID == value || dshID("lesson", entry.LessonID) == value)) {
+				if entry.ID == value || dshOutlineID(raw.ID, entry.ID) == value || dshID("outline", entry.ID) == value || (entry.LessonID != "" && (entry.LessonID == value || dshOutlineID(raw.ID, entry.LessonID) == value || dshID("lesson", entry.LessonID) == value)) {
 					return raw, ui, li, oi, nil
 				}
 			}
@@ -304,7 +304,7 @@ func (s *Service) resolveConcept(ctx context.Context, courseID, value string) (c
 		for li := range raw.Units[ui].Lectures {
 			for oi, entry := range raw.Units[ui].Lectures[li].Lessons {
 				for ci, concept := range entry.Concepts {
-					if concept.ID == value || dshID("concept", concept.ID) == value {
+					if concept.ID == value || dshConceptDSHID(raw.ID, concept.ID) == value || dshID("concept", concept.ID) == value {
 						return raw, ui, li, oi, ci, nil
 					}
 				}
@@ -319,7 +319,7 @@ func (s *Service) findConceptLabel(raw course.Course, conceptID string) string {
 		for _, lecture := range unit.Lectures {
 			for _, entry := range lecture.Lessons {
 				for _, concept := range entry.Concepts {
-					if concept.ID == conceptID || dshID("concept", concept.ID) == conceptID {
+					if concept.ID == conceptID || dshConceptDSHID(raw.ID, concept.ID) == conceptID || dshID("concept", concept.ID) == conceptID {
 						return concept.Label
 					}
 				}

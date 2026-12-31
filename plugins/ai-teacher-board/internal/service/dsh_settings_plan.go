@@ -467,12 +467,15 @@ func dshDaysBetween(from, to string) int {
 	return int(b.Sub(a).Hours() / 24)
 }
 
+// dshNextOutlineID returns the course-scoped outline id of the first lesson
+// the view still marks as not completed. The lesson id inside a courseView is
+// the Go outline id (ol-1-1-1), which repeats across courses.
 func dshNextOutlineID(view courseView) string {
 	for _, unit := range view.Units {
 		for _, lecture := range unit.Lectures {
 			for _, entry := range lecture.Lessons {
 				if entry.Status != "completed" {
-					return dshID("outline", entry.ID)
+					return dshOutlineID(view.ID, entry.ID)
 				}
 			}
 		}
@@ -506,7 +509,17 @@ func dshMapPlanItem(item map[string]any, day string, viewByID map[string]courseV
 		}
 		if refID == "" {
 			if lid := dshString(item, "lessonId"); lid != "" {
-				refID = dshID("outline", lid)
+				refID = lid
+				// A stored plan item names the Go lesson id; display the
+				// course-scoped outline id the page links with.
+				if goCourse != "" && !strings.HasPrefix(lid, "les_") {
+					if view, ok := viewByID[goCourse]; ok {
+						refID = dshNextOutlineID(view)
+					}
+					if refID == "" {
+						refID = dshID("outline", lid)
+					}
+				}
 			}
 		}
 		if refID == "" {
@@ -783,7 +796,7 @@ func (s *Service) dshReviewItems(ctx context.Context, payload map[string]any) (a
 			if goCourse, err := s.resolveCourseID(ctx, courseValue); err == nil {
 				if raw, ui, li, oi, err := s.resolveLessonRow(ctx, goCourse, before); err == nil && ui >= 0 {
 					entry := raw.Units[ui].Lectures[li].Lessons[oi]
-					beforeLesson = map[string]any{"id": dshID("outline", entry.ID), "title": entry.Title}
+					beforeLesson = map[string]any{"id": dshOutlineID(raw.ID, entry.ID), "title": entry.Title}
 				}
 			}
 		}
@@ -815,15 +828,17 @@ func (s *Service) dshReviewItems(ctx context.Context, payload map[string]any) (a
 	for _, item := range lessons {
 		courseByLesson[item.ID] = item.CourseID
 	}
+	coursesForMistakes, _ := s.store.ListCourses(ctx)
 	outlineByLesson := map[string]string{}
-	if courseFilter != "" {
-		if raw, err := s.store.GetCourse(ctx, courseFilter); err == nil {
-			for _, unit := range raw.Units {
-				for _, lecture := range unit.Lectures {
-					for _, entry := range lecture.Lessons {
-						if entry.LessonID != "" {
-							outlineByLesson[entry.LessonID] = dshID("outline", entry.ID)
+	for _, raw := range coursesForMistakes {
+		for _, unit := range raw.Units {
+			for _, lecture := range unit.Lectures {
+				for _, entry := range lecture.Lessons {
+					if entry.LessonID != "" {
+						if raw.ID == courseFilter {
+							courseByLesson[entry.LessonID] = raw.ID
 						}
+						outlineByLesson[entry.LessonID] = dshOutlineID(raw.ID, entry.ID)
 					}
 				}
 			}

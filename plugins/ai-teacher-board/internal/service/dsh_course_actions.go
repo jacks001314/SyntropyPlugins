@@ -167,9 +167,9 @@ func (s *Service) dshCourseSkeletonRevise(ctx context.Context, payload map[strin
 	proposedUnits := make([]any, 0, len(base.Skeleton))
 	if proposalRaw, found, getErr := s.store.GetBlueprintProposal(ctx, goID); getErr == nil && found && len(proposalRaw.Units) > 0 {
 		for i, unit := range proposalRaw.Units {
-			id := dshID("unit", fmt.Sprintf("ske-%d", i+1))
+			id := dshUnitDSHID(goID, fmt.Sprintf("ske-%d", i+1))
 			if i < len(base.Skeleton) {
-				id = dshID("unit", base.Skeleton[i].ID)
+				id = dshUnitDSHID(goID, base.Skeleton[i].ID)
 			}
 			lessons := 0
 			points := make([]string, 0)
@@ -205,7 +205,7 @@ func (s *Service) dshCourseSkeletonRevise(ctx context.Context, payload map[strin
 		}
 	} else {
 		for _, planned := range base.Skeleton {
-			id := dshID("unit", planned.ID)
+			id := dshUnitDSHID(goID, planned.ID)
 			proposedUnits = append(proposedUnits, map[string]any{
 				"id": id, "title": planned.Title, "summary": planned.Summary,
 				"objectives": append([]string{}, planned.Objectives...), "points": append([]string{}, planned.Points...),
@@ -267,7 +267,7 @@ func applySkeletonInputToCourse(dst *course.Course, skeleton map[string]any) {
 		id := dshString(unitMap, "id")
 		oldID := ""
 		for _, candidate := range dst.Skeleton {
-			if dshID("unit", candidate.ID) == id || candidate.ID == id {
+			if dshUnitDSHID(dst.ID, candidate.ID) == id || dshID("unit", candidate.ID) == id || candidate.ID == id {
 				oldID = candidate.ID
 				break
 			}

@@ -569,6 +569,8 @@ func (s *Service) jobResume(ctx context.Context, raw json.RawMessage) (any, erro
 		return s.resumeBlueprintJob(ctx, job)
 	case "questions":
 		return s.resumeQuestionsJob(ctx, job)
+	case "confirm":
+		return s.confirmResume(ctx, job)
 	case "lesson", "practice", "flashcards", "sheet", "paper", "revise", "digest", "studio", "short", "assist", "aside":
 		return s.resumeGenericJob(ctx, job)
 	default:

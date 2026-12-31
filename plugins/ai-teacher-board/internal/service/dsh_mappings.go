@@ -110,10 +110,9 @@ func dshMapProject(p course.Project, raw course.Course, unitID string) map[strin
 			}
 		}
 		if unitKey == "" {
-			for i, planned := range raw.Skeleton {
+			for _, planned := range raw.Skeleton {
 				if planned.ID == p.UnitID || rawProjectSkeletonUnitID(raw, p.UnitID) == planned.ID {
-					unitKey = dshID("unit", planned.ID)
-					_ = i
+					unitKey = dshUnitDSHID(raw.ID, planned.ID)
 					break
 				}
 			}
@@ -170,16 +169,15 @@ func (s *Service) dshMapCourse(ctx context.Context, raw course.Course) (map[stri
 		for _, lecture := range unit.Lectures {
 			lessons := make([]any, 0, len(lecture.Lessons))
 			for _, entry := range lecture.Lessons {
-				lessonID := dshID("outline", entry.ID)
+				lessonID := dshOutlineID(raw.ID, entry.ID)
 				if entry.LessonID != "" {
 					// Keep the outline id: an attached generated lesson stays
 					// addressable from the course outline and DSH routes.
-					lessonID = dshID("outline", entry.ID)
 					boards = append(boards, lessonID)
 				}
 				concepts := make([]any, 0, len(entry.Concepts))
 				for _, concept := range entry.Concepts {
-					concepts = append(concepts, map[string]any{"id": dshID("concept", concept.ID), "name": concept.Label})
+					concepts = append(concepts, map[string]any{"id": dshConceptDSHID(raw.ID, concept.ID), "name": concept.Label})
 				}
 				sources := []any{}
 				requires := []string{}
@@ -212,7 +210,7 @@ func (s *Service) dshMapCourse(ctx context.Context, raw course.Course) (map[stri
 				lessons = append(lessons, lessonMap)
 			}
 			lectures = append(lectures, map[string]any{
-				"id": dshID("lecture", lecture.ID), "title": lecture.Title, "summary": lecture.Summary, "lessons": lessons,
+				"id": dshLectureDSHID(raw.ID, lecture.ID), "title": lecture.Title, "summary": lecture.Summary, "lessons": lessons,
 			})
 		}
 		unitID := dshUnitKey(raw, unit, ui)
@@ -228,7 +226,7 @@ func (s *Service) dshMapCourse(ctx context.Context, raw course.Course) (map[stri
 	skeletonUnits := make([]any, 0, len(raw.Skeleton))
 	for _, planned := range raw.Skeleton {
 		skeletonUnits = append(skeletonUnits, map[string]any{
-			"id": dshID("unit", planned.ID), "title": planned.Title, "summary": planned.Summary,
+			"id": dshUnitDSHID(raw.ID, planned.ID), "title": planned.Title, "summary": planned.Summary,
 			"objectives": append([]string{}, planned.Objectives...), "points": append([]string{}, planned.Points...),
 			"lessons": planned.Lessons,
 		})
@@ -300,7 +298,8 @@ func dshMapProgress(ctx context.Context, raw course.Course, lessons []storage.Le
 		for _, lecture := range unit.Lectures {
 			for _, entry := range lecture.Lessons {
 				total++
-				lessonID := dshID("outline", entry.ID)
+				lessonID := dshOutlineID(raw.ID, entry.ID)
+				legacyID := dshID("outline", entry.ID)
 				status := "new"
 				stepIndex := 0
 				if summary, ok := byOutline[entry.LessonID]; ok && entry.LessonID != "" {
@@ -308,30 +307,18 @@ func dshMapProgress(ctx context.Context, raw course.Course, lessons []storage.Le
 						status = "learning"
 					} else if summary.CompletedSessions > 0 {
 						status = "done"
-						completed++
-					}
-					if state != nil && state.Positions != nil {
-						stepIndex = state.Positions[raw.ID+"\x00"+lessonID]
 					}
 				}
 				if state != nil {
-					if pos, ok := state.Positions[lessonID]; ok && pos > 0 {
+					if pos, ok := dshLessonPosition(state, raw.ID, lessonID, legacyID); ok && pos > 0 {
 						stepIndex = pos
 					}
-					if state.Completed[lessonID] && status != "learning" {
+					if status != "learning" && dshIsCompleted(state, raw.ID, lessonID, legacyID, entry.LessonID != "") {
 						status = "done"
-						completed++
-					}
-					if len(entry.Concepts) > 0 {
-						for _, concept := range entry.Concepts {
-							_ = concept
-						}
 					}
 				}
-				if status == "learning" && state != nil && state.Positions != nil {
-					if pos, ok := state.Positions[raw.ID+"\x00"+lessonID]; ok {
-						stepIndex = pos
-					}
+				if status == "done" {
+					completed++
 				}
 				progressLessons[lessonID] = map[string]any{"status": status, "stepIndex": stepIndex}
 				if entry.LessonID != "" {
@@ -341,8 +328,21 @@ func dshMapProgress(ctx context.Context, raw course.Course, lessons []storage.Le
 		}
 	}
 	concepts := map[string]any{}
+	knownKeys := map[string]bool{}
+	for _, unit := range raw.Units {
+		for _, lecture := range unit.Lectures {
+			for _, entry := range lecture.Lessons {
+				for _, concept := range entry.Concepts {
+					knownKeys[dshConceptKey(raw.ID, concept.ID)] = true
+				}
+			}
+		}
+	}
 	for _, m := range states {
-		concepts[dshID("concept", m.ConceptID)] = dshMapMastery(m)
+		if len(knownKeys) > 0 && !knownKeys[m.ConceptID] {
+			continue
+		}
+		concepts[dshScopedConceptDSHID(m.ConceptID)] = dshMapMastery(m)
 	}
 	type projStatus struct {
 		Count int
@@ -376,7 +376,7 @@ func dshMapMastery(state mastery.State) map[string]any {
 		})
 	}
 	return map[string]any{
-		"id": dshID("concept", state.ConceptID), "name": state.Label, "pKnown": state.PKnown,
+		"id": dshScopedConceptDSHID(state.ConceptID), "name": state.Label, "pKnown": state.PKnown,
 		"attempts": state.Attempts, "correct": state.Correct, "streak": state.Streak,
 		"fragile": state.Fragile, "reexplains": 0,
 		"proof":      map[string]any{"count": proofCount, "first": state.LastSeen, "last": state.LastSeen, "questions": []any{}, "written": false},
@@ -401,14 +401,14 @@ func dshRecommendation(states []mastery.State) map[string]any {
 	for _, st := range states {
 		if len(st.Misconceptions) > 0 && st.PKnown < 0.9 {
 			action, reason = "remediate", "misconception"
-			ids = append(ids, dshID("concept", st.ConceptID))
+			ids = append(ids, dshScopedConceptDSHID(st.ConceptID))
 		}
 	}
 	if action == "advance" {
 		for _, st := range states {
 			if st.Attempts > 0 && st.PKnown < 0.4 {
 				action, reason = "remediate", "low-mastery"
-				ids = append(ids, dshID("concept", st.ConceptID))
+				ids = append(ids, dshScopedConceptDSHID(st.ConceptID))
 			}
 		}
 	}
@@ -416,7 +416,7 @@ func dshRecommendation(states []mastery.State) map[string]any {
 		for _, st := range states {
 			if st.PKnown < 0.7 || st.Fragile > st.Correct/2 {
 				action, reason = "review", "fragile"
-				ids = append(ids, dshID("concept", st.ConceptID))
+				ids = append(ids, dshScopedConceptDSHID(st.ConceptID))
 			}
 		}
 	}
@@ -431,7 +431,7 @@ func dshRecommendation(states []mastery.State) map[string]any {
 		if allSolid {
 			action, reason = "challenge", "solid"
 			for _, st := range states {
-				ids = append(ids, dshID("concept", st.ConceptID))
+				ids = append(ids, dshScopedConceptDSHID(st.ConceptID))
 			}
 		}
 	}
@@ -464,12 +464,12 @@ func dshMapCourseSummary(ctx context.Context, raw course.Course, s *Service) map
 		status = "ready"
 	}
 	if status == "ready" {
-		for ui, unit := range raw.Units {
-			for li, lecture := range unit.Lectures {
-				for oi, entry := range lecture.Lessons {
-					lid := dshID("outline", entry.ID)
-					p := progressMap["lessons"].(map[string]any)[lid].(map[string]any)
-					if p["status"] != "done" {
+		for _, unit := range raw.Units {
+			for _, lecture := range unit.Lectures {
+				for _, entry := range lecture.Lessons {
+					lid := dshOutlineID(raw.ID, entry.ID)
+					p, _ := progressMap["lessons"].(map[string]any)[lid].(map[string]any)
+					if p == nil || p["status"] != "done" {
 						if next == nil {
 							next = map[string]any{"lessonId": lid, "title": entry.Title, "unit": unit.Title, "lecture": lecture.Title}
 						}
@@ -479,7 +479,6 @@ func dshMapCourseSummary(ctx context.Context, raw course.Course, s *Service) map
 						}
 						minutesLeft += m
 					}
-					_, _, _ = ui, li, oi
 				}
 			}
 		}
@@ -503,7 +502,7 @@ func dshMapCheck(check *lesson.Check, state *dshCompatState, courseID string) ma
 	answer := dshAnswerToDSH(check.Answer, check.Kind, len(check.Options))
 	concepts := make([]string, 0, len(check.ConceptIDs))
 	for _, id := range check.ConceptIDs {
-		concepts = append(concepts, dshID("concept", id))
+		concepts = append(concepts, dshConceptDSHID(courseID, id))
 	}
 	result := map[string]any{
 		"id": check.ID, "kind": check.Kind, "prompt": check.Prompt, "options": options, "answer": answer,
@@ -676,7 +675,7 @@ func dshMapStep(step lesson.Step, state *dshCompatState, courseID string) map[st
 		"goal": step.Goal, "conceptIds": func() []string {
 			out := make([]string, 0, len(step.ConceptIDs))
 			for _, id := range step.ConceptIDs {
-				out = append(out, dshID("concept", id))
+				out = append(out, dshConceptDSHID(courseID, id))
 			}
 			return out
 		}(),
@@ -734,7 +733,7 @@ func dshMapBoard(value lesson.Lesson) (map[string]any, map[string]string) {
 		copyStep.ID = shortID
 		steps = append(steps, dshMapStep(copyStep, nil, value.CourseID))
 	}
-	return map[string]any{"steps": steps, "title": value.Title, "lessonId": dshID("outline", value.OutlineLessonID)}, idMap
+	return map[string]any{"steps": steps, "title": value.Title, "lessonId": dshOutlineID(value.CourseID, value.OutlineLessonID)}, idMap
 }
 
 func dshMapPracticeItem(item practice.Item, index int, state *dshCompatState, setID, courseID string) map[string]any {
@@ -745,7 +744,7 @@ func dshMapPracticeItem(item practice.Item, index int, state *dshCompatState, se
 	answer := dshAnswerToDSH(item.Answer, item.Kind, len(item.Options))
 	conceptIDs := make([]string, 0, len(item.ConceptIDs))
 	for _, id := range item.ConceptIDs {
-		conceptIDs = append(conceptIDs, dshID("concept", id))
+		conceptIDs = append(conceptIDs, dshPracticeConceptDSHID(id))
 	}
 	return map[string]any{
 		"id": fmt.Sprintf("i%d", index+1), "kind": item.Kind, "prompt": item.Prompt, "options": options,

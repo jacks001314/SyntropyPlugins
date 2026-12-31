@@ -372,6 +372,13 @@ func (s *Service) dshJobGet(ctx context.Context, payload map[string]any) (any, e
 	goID, resolveErr := s.resolveJobID(ctx, id)
 	if resolveErr == nil {
 		if stored, getErr := s.store.GetJob(ctx, goID); getErr == nil {
+			// DSH jobs live in memory and vanish with the process, so a stale
+			// running row from a previous process is "missing" to the page
+			// (the original returns null and the page offers to run again).
+			s.reconcileStaleJob(ctx, &stored)
+			if stored.Status == "interrupted" {
+				return map[string]any{"status": "missing"}, nil
+			}
 			fresh := dshJobFromGo(stored)
 			if cached != nil && dshString(cached, "status") == "done" {
 				return cached, nil

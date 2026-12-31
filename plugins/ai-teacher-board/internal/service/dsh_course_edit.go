@@ -57,7 +57,7 @@ func (s *Service) dshCourseSaveBlueprint(ctx context.Context, payload map[string
 		for ui := range updated.Units {
 			for li := range updated.Units[ui].Lectures {
 				for oi, entry := range updated.Units[ui].Lectures[li].Lessons {
-					lessonKey := dshID("outline", entry.ID)
+					lessonKey := dshOutlineKey(goID, entry.ID)
 					sourceLesson := dshBlueprintLesson(blueprint, ui, li, oi)
 					if sourceLesson == nil {
 						continue
@@ -125,6 +125,7 @@ func dshKeepLinkedLessons(updated *course.Course, existing course.Course) {
 					continue
 				}
 				oldIDs[entry.ID] = entry.LessonID
+				oldIDs[dshOutlineID(existing.ID, entry.ID)] = entry.LessonID
 				oldIDs[dshID("outline", entry.ID)] = entry.LessonID
 				oldIDs[fmt.Sprintf("pos:%d:%d:%d", ui, li, oi)] = entry.LessonID
 			}
@@ -280,13 +281,20 @@ func dshMatchUnitID(old course.Course, value string, index int) string {
 		return ""
 	}
 	for i, unit := range old.Units {
-		if unit.ID == value || dshID("unit", unit.ID) == value || dshUnitKey(old, unit, i) == value {
+		if unit.ID == value || dshUnitDSHID(old.ID, unit.ID) == value || dshID("unit", unit.ID) == value || dshUnitKey(old, unit, i) == value {
 			return unit.ID
 		}
 	}
 	if index >= 0 && index < len(old.Units) {
-		if dshID("unit", old.Units[index].ID) == value {
+		if dshUnitDSHID(old.ID, old.Units[index].ID) == value || dshID("unit", old.Units[index].ID) == value {
 			return old.Units[index].ID
+		}
+	}
+	for i, planned := range old.Skeleton {
+		if planned.ID == value || dshUnitDSHID(old.ID, planned.ID) == value {
+			if i < len(old.Units) {
+				return old.Units[i].ID
+			}
 		}
 	}
 	return ""
@@ -297,14 +305,14 @@ func dshMatchLectureID(old course.Course, value string, ui, li int) string {
 		return ""
 	}
 	for _, unit := range old.Units {
-		for _, lecture := range unit.Lectures {
-			if lecture.ID == value || dshID("lecture", lecture.ID) == value {
+		for i, lecture := range unit.Lectures {
+			if lecture.ID == value || dshLectureDSHID(old.ID, lecture.ID) == value || dshID("lecture", lecture.ID) == value || dshID("lecture", fmt.Sprintf("lec-%d-%d", ui+1, i+1)) == value {
 				return lecture.ID
 			}
 		}
 	}
 	if ui >= 0 && ui < len(old.Units) && li >= 0 && li < len(old.Units[ui].Lectures) {
-		if dshID("lecture", old.Units[ui].Lectures[li].ID) == value {
+		if dshLectureDSHID(old.ID, old.Units[ui].Lectures[li].ID) == value || dshID("lecture", old.Units[ui].Lectures[li].ID) == value {
 			return old.Units[ui].Lectures[li].ID
 		}
 	}
@@ -318,7 +326,7 @@ func dshMatchLessonID(old course.Course, value string, ui, li, oi int) string {
 	for _, unit := range old.Units {
 		for _, lecture := range unit.Lectures {
 			for _, entry := range lecture.Lessons {
-				if entry.ID == value || dshID("outline", entry.ID) == value {
+				if entry.ID == value || dshOutlineID(old.ID, entry.ID) == value || dshID("outline", entry.ID) == value {
 					return entry.ID
 				}
 			}
@@ -326,7 +334,7 @@ func dshMatchLessonID(old course.Course, value string, ui, li, oi int) string {
 	}
 	if ui >= 0 && ui < len(old.Units) && li >= 0 && li < len(old.Units[ui].Lectures) && oi >= 0 && oi < len(old.Units[ui].Lectures[li].Lessons) {
 		entry := old.Units[ui].Lectures[li].Lessons[oi]
-		if dshID("outline", entry.ID) == value {
+		if dshOutlineID(old.ID, entry.ID) == value || dshID("outline", entry.ID) == value || dshID("outline", fmt.Sprintf("ol-%d-%d-%d", ui+1, li+1, oi+1)) == value {
 			return entry.ID
 		}
 	}
@@ -338,7 +346,7 @@ func dshResolveConceptID(old course.Course, value string) string {
 		for _, lecture := range unit.Lectures {
 			for _, entry := range lecture.Lessons {
 				for _, concept := range entry.Concepts {
-					if concept.ID == value || dshID("concept", concept.ID) == value {
+					if concept.ID == value || dshConceptDSHID(old.ID, concept.ID) == value || dshID("concept", concept.ID) == value || dshID("concept", concept.ID) == value {
 						return concept.ID
 					}
 				}
@@ -378,7 +386,7 @@ func dshProjectsToGo(values []any, target *course.Course) []course.Project {
 		}
 		if unitID := dshString(projectMap, "unitId"); unitID != "" && target != nil {
 			for ui, unit := range target.Units {
-				if unit.ID == unitID || dshID("unit", unit.ID) == unitID || dshUnitKey(*target, unit, ui) == unitID {
+				if unit.ID == unitID || dshUnitDSHID(target.ID, unit.ID) == unitID || dshID("unit", unit.ID) == unitID || dshUnitKey(*target, unit, ui) == unitID {
 					project.UnitID = unit.ID
 					break
 				}

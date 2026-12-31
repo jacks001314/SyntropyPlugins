@@ -113,7 +113,7 @@ func (s *Service) dshCourseGet(ctx context.Context, payload map[string]any) (any
 	detail := mapped
 	detail["progress"] = progress
 	ready := detail["ready"].(map[string]any)
-	ready["practice"] = []any{}
+	ready["practice"] = s.dshPracticeReady(ctx, raw)
 	ready["sheets"] = dshSheetReady(raw)
 	ready["cards"] = dshCardsReady(raw, cards, now)
 	detail["mistakes"] = dshMapMistakes(mistakes, raw, lessons)
@@ -161,7 +161,7 @@ func dshCardsReady(raw course.Course, cards []flashcard.Card, now time.Time) map
 		unitKey := ""
 		if card.LessonID != "" {
 			if known[card.LessonID] {
-				unitKey = dshID("unit", card.LessonID)
+				unitKey = dshUnitDSHID(raw.ID, card.LessonID)
 			} else {
 				for _, unit := range raw.Units {
 					for _, lecture := range unit.Lectures {
@@ -211,7 +211,7 @@ func dshMapMistakes(rows []storage.Mistake, raw course.Course, lessons []storage
 		for _, lecture := range unit.Lectures {
 			for _, entry := range lecture.Lessons {
 				if entry.LessonID != "" {
-					lessonToOutline[entry.LessonID] = dshID("outline", entry.ID)
+					lessonToOutline[entry.LessonID] = dshOutlineID(raw.ID, entry.ID)
 				}
 			}
 		}
@@ -347,7 +347,7 @@ func dshSkeletonUnits(raw course.Course, s *Service) []any {
 	out := make([]any, 0, len(raw.Skeleton))
 	for _, planned := range raw.Skeleton {
 		out = append(out, map[string]any{
-			"id": dshID("unit", planned.ID), "title": planned.Title, "summary": planned.Summary,
+			"id": dshUnitDSHID(raw.ID, planned.ID), "title": planned.Title, "summary": planned.Summary,
 			"objectives": append([]string{}, planned.Objectives...), "points": append([]string{}, planned.Points...),
 			"lessons": planned.Lessons,
 		})
@@ -427,7 +427,7 @@ func dshMapCourseSkeleton(raw course.Course, s *Service, ctx context.Context) ma
 	units := make([]any, 0, len(raw.Skeleton))
 	for _, planned := range raw.Skeleton {
 		units = append(units, map[string]any{
-			"id": dshID("unit", planned.ID), "title": planned.Title, "summary": planned.Summary,
+			"id": dshUnitDSHID(raw.ID, planned.ID), "title": planned.Title, "summary": planned.Summary,
 			"objectives": append([]string{}, planned.Objectives...), "points": append([]string{}, planned.Points...),
 			"lessons": planned.Lessons,
 		})

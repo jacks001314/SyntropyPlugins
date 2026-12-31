@@ -347,6 +347,37 @@ func (s *Store) ReviewAnswer(ctx context.Context, input ReviewInput) (Answer, er
 	return s.GetAnswer(ctx, input.ID)
 }
 
+// LessonCheckInput is one answer to an inline check on a lesson board. It is
+// stored in the same mastery and mistake tables as a session answer or a
+// practice attempt, so the classroom, practice page and mistake book agree.
+type LessonCheckInput struct {
+	LessonID   string
+	StepID     string
+	CheckID    string
+	Prompt     string
+	AnswerID   string
+	Concepts   []ConceptEvidence
+	Correct    bool
+	Confidence string
+	HintsUsed  int
+	Now        time.Time
+}
+
+// RecordLessonCheck applies one graded inline check to concept mastery and the
+// mistake book. It mirrors the evidence a session answer writes, without
+// needing a running session.
+func (s *Store) RecordLessonCheck(ctx context.Context, input LessonCheckInput) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := recordGradedEvidence(ctx, tx, input.LessonID, input.StepID, input.CheckID, input.AnswerID,
+		input.Prompt, input.Concepts, input.Correct, input.Confidence, input.HintsUsed, input.Now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 func recordGradedEvidence(ctx context.Context, tx *sql.Tx, lessonID, stepID, checkID, answerID, prompt string, concepts []ConceptEvidence, correct bool, confidence string, hints int, now time.Time) error {
 	if err := updateMasteryTx(ctx, tx, concepts, correct, confidence, hints, now); err != nil {
 		return err

@@ -20,6 +20,8 @@ func (s *Service) dshGenericJobResult(ctx context.Context, kind string, raw any)
 	}
 	state, _ := s.getDSHState(ctx)
 	switch kind {
+	case "confirm":
+		return s.dshConfirmResultView(raw)
 	case "questions", "start", "blueprint", "skeleton", "revise", "expand":
 		courseID := dshString(object, "courseId")
 		if courseID == "" {
