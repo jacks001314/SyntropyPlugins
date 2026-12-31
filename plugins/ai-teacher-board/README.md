@@ -36,7 +36,9 @@ V0.3.0 起，插件拥有自己的 HTML 应用页面、自己的对话区、自�
 
 ## 界面与通信
 
-`ui/index.html` 是独立 HTML 入口，加载 `ui/app.js` 与 `ui/styles.css`。界面通过宿主窄 preload 暴露的 `window.syntropyPluginApp.invoke(method, params, { signal })` 调用 manifest `app.api` 中声明的方法。所有界面方法都走插件自己的服务与能力网关，不进入 Composer、任务对话区或任何 Agent 任务。
+`ui/index.html` 是独立 HTML 入口，加载 `ui/app.js` 与 `ui/assets/` 下的样式和字体。界面源码位于 `frontend/`，由 `npm run build` 生成到 `ui/`。
+
+界面通过宿主窄 preload 暴露的 `window.syntropyPluginApp.invoke(method, params, { signal })` 调用 manifest `app.api` 中唯一的前端网关 `teacher.dsh`，参数为 `{ endpoint, payload }`。`teacher.dsh` 在插件进程内把 aha-tutor 的 endpoint 适配到现有 `teacher.*` 服务与数据表，返回 `{ ok, value }` 或 `{ ok:false, error }`。页面运行在独立 Webview 沙箱中，CSP 的 `connect-src` 为 `'none'`，不直接访问网络、宿主 DOM 或任务上下文。
 
 首页“开始”、示例课程、课堂“举手提问”“换个讲法”“订正”等操作先通过 `teacher.request_create` 持久化到 `agent_requests`，同时把对应提示发进插件自己的对话里由 `teacher.chat_send` 处理。不再存在“交给当前任务 Agent”的派发路径。
 
@@ -66,10 +68,11 @@ plugins/ai-teacher-board/
   internal/mastery/              # 概念掌握度更新
   internal/service/              # teacher.* 方法与插件自有聊天处理
   internal/storage/sqlite/       # SQLite 持久化与迁移
+  frontend/                      # aha-tutor React 前端源码（Vite）
   ui/index.html                  # 独立 HTML 应用入口
-  ui/app.js                      # 页面状态、插件自有对话与能力调用
-  ui/template.js                 # 页面模板
-  ui/styles.css                  # 页面样式
+  ui/app.js                      # 前端构建产物（由 frontend 生成）
+  ui/assets/                     # 构建出的样式、KaTeX 字体与静态图片
+  ui/fonts/                      # 构建出的手写字体与许可证
   syntropy.plugin.yaml           # V2 清单、app.api 与 Agent 工具声明
 ```
 
@@ -78,9 +81,11 @@ plugins/ai-teacher-board/
 在插件目录执行：
 
 ```powershell
-node --check ui/template.js
-node --check ui/app.js
+cd frontend
+npm ci
+npm run build
 
+cd ..
 gofmt -l .
 go vet ./...
 go test ./...
@@ -133,6 +138,14 @@ dist/ai-teacher-board-0.5.0.syp
 | `teacher.settings_get` / `settings_update` / `plan_save` / `plan_add_exam` / `plan_remove_exam` / `plan_toggle_item` / `exam_notes` | 设置与学习计划 |
 | `teacher.paper_create` / `paper_list` / `paper_start` / `paper_get` / `paper_answer` / `paper_finish` / `paper_delete` | 限时模拟卷、交卷评分与解析 |
 | `teacher.project_get` / `project_submit` | 课程项目的详情与提交 |
+
+## DSH 前端网关（teacher.dsh）
+
+`app.api` 只向页面暴露一个 `teacher.dsh` 方法。页面每次调用都携带 `endpoint` 与 `payload`，插件按 aha-tutor 原接口的返回形状适配，包括课堂、练习与闪卡、资料库、速查表、学习计划、学习画像、模拟考试、设置和导出。长耗时动作返回 `{ job }`，页面通过 `job/get` 轮询直至完成。
+
+以下能力在平台插件内由现有服务实现：课程创建与系统课骨架展开、蓝图与骨架修订提案、教材目录对照与补全、讲次改写与先修补讲、白板课堂与即时答疑、模拟卷评分、项目提交、学习计划与画像持久化。
+
+以下能力因平台边界暂不可用，页面已相应隐藏或返回明确的 `aha-tutor/unsupported` 错误，不会崩溃：云端 TTS（`tts/speak`）、语音转写（`speech/transcribe`）、BYOK 密钥保存（`settings/set-key`）、内置示例课程导入（`samples/import`）。语音朗读保留系统 `SpeechSynthesis` 浏览器语音；密钥不会写入数据库或日志。
 
 ## 当前边界
 

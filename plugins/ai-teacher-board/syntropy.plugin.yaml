@@ -162,6 +162,8 @@ agent:
       description: List course materials and lesson sources referenced by the learning library.
 app:
   api:
+    - method: teacher.dsh
+      description: DSH-compatible app gateway used by the ported aha-tutor frontend.
     - method: teacher.status
       description: Read plugin health, database schema and learner totals.
     - method: teacher.dashboard

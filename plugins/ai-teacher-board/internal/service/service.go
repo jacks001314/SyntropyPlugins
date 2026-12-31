@@ -36,6 +36,7 @@ func runtimeVersion(configured string) string {
 }
 
 var methods = []string{
+	"teacher.dsh",
 	"teacher.status",
 	"teacher.sample_create",
 	"teacher.lesson_create",
@@ -131,6 +132,7 @@ type Service struct {
 	newID      func(string) (string, error)
 	hostCaller func(context.Context, pluginruntime.HostRequest, func(pluginruntime.HostEvent)) (json.RawMessage, error)
 	jobMu      sync.Mutex
+	compatMu   sync.Mutex
 	activeJobs map[string]*activeJob
 }
 
@@ -149,6 +151,8 @@ func (s *Service) Register(register func(string, func(context.Context, json.RawM
 
 func (s *Service) Handle(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 	switch method {
+	case "teacher.dsh":
+		return s.handleDSH(ctx, raw)
 	case "teacher.status":
 		return s.status(ctx)
 	case "teacher.sample_create":

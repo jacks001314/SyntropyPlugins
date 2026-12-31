@@ -4,3 +4,6 @@
 *.syp
 *.syp.sig.json
 
+.syntropy/
+**/node_modules/
+plugins/ai-teacher-board/frontend/node_modules/
