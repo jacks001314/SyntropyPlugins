@@ -1,17 +1,25 @@
-# AI 教师黑板 0.5.4
+# AI 教师黑板 0.5.5
 
 AI 教师黑板是一款独立长期运行的 V2 插件应用。它把结构化教学内容变成可播放的板书课堂，并持久保存课程蓝图、检查答案、概念掌握度、错题、练习、闪卡、学习计划与学员画像。当前版本对齐 [dsh-aha-tutor](https://github.com/BaronCyrus/dsh-aha-tutor) 的核心学习路径。
 
 V0.3.0 起，插件拥有自己的 HTML 应用页面、自己的对话区、自己的 SQLite 数据库与自己的消息处理。它不再注入宿主 ShadowRoot，不再导出 `mount(context)`，也不再向某个任务绑定的 Agent 派发消息。
 
 
+## 0.5.5 桌面端修复：pdf.js 资源统一使用 .js 扩展名
+
+0.5.4 在浏览器/Playwright（HTTP 静态服务）里渲染正常，但在 Windows 桌面客户端里点「看原页」会显示「原页没画出来」并退回文字视图。
+
+- **根因**：Windows 上 Go 的 `mime.TypeByExtension(".mjs")` 返回 `text/plain`，桌面 `plugin-v2-app-broker` 的 `safeContentType()` 对 `.js`/`.mjs` 只接受 `text/javascript` 或 `application/javascript`，因此 `pdf.min.mjs`、`pdf.worker.min.mjs` 与 168 个 CMap `.bcmap.mjs` 全部被拒（502「插件应用资源无效」），动态 `import()` 失败。`.js` 在 Windows 上映射为 `application/javascript`，可被接受。
+- **修复**：把 `frontend/public/pdfjs/` 与构建产物 `ui/pdfjs/` 下全部 170 个 pdf.js 文件由 `.mjs` 改为 `.js`（内容不变，仍是 ES module），`book.js` 的 `pdf.min.js`、`pdf.worker.min.js`、`cmaps/<name>.bcmap.js` 引用同步更新。
+- **验证**：新增桌面 MIME 规则模拟（`.js` → `application/javascript`，`text/plain` 一律 502）的 Playwright 冒烟 7/7 通过：811×1147 canvas 出墨、419 个文字层 span、无 502/404、无 pageerror、无阅读器 console error；真实桌面客户端点「看原页」正常渲染原页。
+
 ## 0.5.4 PDF 原页渲染：公式、图形与版面按原样显示（Issue #45）
 
 0.5.3 只提取了 PDF 的文字层，复杂公式、几何图形、表格和分页版面无法还原。本版本把原版 aha-tutor 的做法补齐到插件里：保留 PDF 原件，在界面内用离线 pdf.js 渲染真实页面。
 
 - **保留 PDF 原件**：分片上传或一次性上传 PDF 后，插件把原始字节原子写入数据目录 `originals/<materialId>.pdf`，元数据（字节数、SHA-256、时间）存在新表 `material_originals`（schema 11）。删除资料时同时删除原件文件和表行；`material/drop-original` 只丢原件、保留文本。
-- **离线 pdf.js 4.10.38 原页渲染**：`ui/pdfjs/` 内置 legacy 构建的 `pdf.min.mjs` 与 `pdf.worker.min.mjs`（随 Vite 构建从 `frontend/public/pdfjs/` 拷入，约 1.8 MB）。`material/places` 对保留原件的资料返回 `original: {bytes, sha256, mime}`，资料库「看原文」打开原页阅读器：canvas 按设备像素比绘制原页，上面叠加可选中的透明文字层（复制、划词、引用高亮、提问都继续可用）。公式、图形、表格、图片、页码版式都与原件一致。
-- **严格 CSP 下的零网络加载**：平台给插件页面的 CSP 是 `default-src 'none'; script-src 'self'; connect-src 'none'`，`fetch`/XHR 会被拦。因此（1）原件字节不走 URL、不一次性过大传输，而是通过宿主分片接口 `material/original-part`（默认 2 MB、单次最多 3 MB，base64 后不超过平台 4 MiB 的响应帧上限）按需读取，前端用 pdf.js 的 `PDFDataRangeTransport` 把分片拼成任意区间，坏一个区间可重试，缩放/回翻命中缓存；（2）开启 `disableFontFace: true`，pdf.js 用 canvas 路径直接绘制 PDF 内嵌字体的字形轮廓，不依赖系统字体或标准字体文件，中文、数学符号和公式字形都按原样绘出；（3）旧式 CJK 编码（GBK/Big5/Shift-JIS 等）需要的 CMap 被预先打包成 168 个 ES 模块（`ui/pdfjs/cmaps/<name>.bcmap.mjs`），通过动态 `import()` 加载，属于脚本加载而非网络连接，不被 `connect-src 'none'` 拦截，也不走 Worker 内 `fetch`。界面不访问任何外部网络。
+- **离线 pdf.js 4.10.38 原页渲染**：`ui/pdfjs/` 内置 legacy 构建的 `pdf.min.js` 与 `pdf.worker.min.js`（随 Vite 构建从 `frontend/public/pdfjs/` 拷入，约 1.8 MB）。`material/places` 对保留原件的资料返回 `original: {bytes, sha256, mime}`，资料库「看原文」打开原页阅读器：canvas 按设备像素比绘制原页，上面叠加可选中的透明文字层（复制、划词、引用高亮、提问都继续可用）。公式、图形、表格、图片、页码版式都与原件一致。
+- **严格 CSP 下的零网络加载**：平台给插件页面的 CSP 是 `default-src 'none'; script-src 'self'; connect-src 'none'`，`fetch`/XHR 会被拦。因此（1）原件字节不走 URL、不一次性过大传输，而是通过宿主分片接口 `material/original-part`（默认 2 MB、单次最多 3 MB，base64 后不超过平台 4 MiB 的响应帧上限）按需读取，前端用 pdf.js 的 `PDFDataRangeTransport` 把分片拼成任意区间，坏一个区间可重试，缩放/回翻命中缓存；（2）开启 `disableFontFace: true`，pdf.js 用 canvas 路径直接绘制 PDF 内嵌字体的字形轮廓，不依赖系统字体或标准字体文件，中文、数学符号和公式字形都按原样绘出；（3）旧式 CJK 编码（GBK/Big5/Shift-JIS 等）需要的 CMap 被预先打包成 168 个 ES 模块（`ui/pdfjs/cmaps/<name>.bcmap.js`），通过动态 `import()` 加载，属于脚本加载而非网络连接，不被 `connect-src 'none'` 拦截，也不走 Worker 内 `fetch`。界面不访问任何外部网络。
 - **扫描件仍是明确边界**：没有文字层的扫描版 PDF 仍按 0.5.3 的规则提示 `scan-needs-vision`，不会把占位文字当正文；原件照常保存，后续可由视觉模型阅读，但本版本不做 OCR。
 - **旧资料补上原件**：「看原文」对 0.5.3 及更早上传、没有保留原件的 PDF 显示文字页并提供「补上原件」。重新选择同一份 PDF 后走分片上传（`upload/begin` 带 `mode: "original"` 与 `materialId`，可跨重启续传；`upload/commit` 校验页数一致并重新读取文字，保住原资料 id、课程关联与学习进度），随后自动切回原页渲染。一次性 `material/attach-original` 保留兼容。
 - **仍保留文字层用途**：每页正文继续存于 `material_pages`，用于全文搜索、摘要、备课与课堂引用；图像只负责「看得见公式和图形」，文字仍负责检索与教学编排。
@@ -134,7 +142,7 @@ node tools/plugins.mjs build
 构建产物位于：
 
 ```text
-dist/ai-teacher-board-0.5.4.syp
+dist/ai-teacher-board-0.5.5.syp
 ```
 
 ## 方法

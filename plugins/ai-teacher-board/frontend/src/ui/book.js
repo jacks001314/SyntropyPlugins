@@ -23,8 +23,8 @@ export function pdfjsAvailable() {
 export function loadPdfjs() {
   if (!pdfjsPromise) {
     const base = new URL('./pdfjs/', document.baseURI)
-    workerUrl ??= new URL('pdf.worker.min.mjs', base).href
-    pdfjsPromise = import(/* @vite-ignore */ new URL('pdf.min.mjs', base).href).then(pdfjs => {
+    workerUrl ??= new URL('pdf.worker.min.js', base).href
+    pdfjsPromise = import(/* @vite-ignore */ new URL('pdf.min.js', base).href).then(pdfjs => {
       pdfjs.GlobalWorkerOptions.workerSrc = workerUrl
       return pdfjs
     }).catch(error => {
@@ -66,7 +66,7 @@ export async function readPart(api, id, from, to, { signal } = {}) {
 const cmapModules = new Map()
 async function importCmapModule(name) {
   if (!cmapModules.has(name)) {
-    const url = new URL(`./pdfjs/cmaps/${name}.bcmap.mjs`, document.baseURI).href
+    const url = new URL(`./pdfjs/cmaps/${name}.bcmap.js`, document.baseURI).href
     cmapModules.set(name, import(/* @vite-ignore */ url).then(module => module.default || '').catch(error => {
       cmapModules.delete(name)
       throw error
