@@ -190,6 +190,11 @@ func (s *Service) ingestUploadedMaterial(ctx context.Context, name, folderID str
 		if err := s.store.ReplaceMaterialPages(ctx, created.ID, pages, record.Content, s.now()); err != nil {
 			return nil, err
 		}
+		// Keep the original PDF bytes so the page reader can render the real
+		// layout (formulas, figures, tables), not only the extracted text.
+		if _, saveErr := s.store.SaveMaterialOriginal(ctx, created.ID, data, s.now()); saveErr != nil {
+			return nil, saveErr
+		}
 		if reloaded, getErr := s.store.GetMaterial(ctx, created.ID); getErr == nil {
 			created = reloaded
 		}
@@ -201,11 +206,41 @@ func (s *Service) ingestUploadedMaterial(ctx context.Context, name, folderID str
 			}
 			state.MaterialFolders[created.ID] = folderID
 		}
+		s.recordMaterialOrigin(ctx, state, created.ID)
 	})
 	if err != nil {
 		return nil, err
 	}
 	return s.dshCompletedJob(ctx, "material/upload", map[string]any{"material": dshMapMaterial(created, state)}), nil
+}
+
+// recordMaterialOrigin refreshes the compat view of a material's kept
+// original and of how many pages had text of their own, so the library list
+// and material mapping report them without touching disk per item.
+func (s *Service) recordMaterialOrigin(ctx context.Context, state *dshCompatState, materialID string) {
+	info, err := s.store.MaterialOriginalFor(ctx, materialID)
+	if err != nil {
+		return
+	}
+	if state.MaterialOriginals == nil {
+		state.MaterialOriginals = map[string]int{}
+	}
+	state.MaterialOriginals[materialID] = info.Bytes
+	if pages, pageErr := s.store.ListMaterialPages(ctx, materialID); pageErr == nil && len(pages) > 0 {
+		read := 0
+		unreadPages := make([]int, 0)
+		for _, page := range pages {
+			if strings.TrimSpace(page.Text) != "" {
+				read++
+			} else {
+				unreadPages = append(unreadPages, page.Page)
+			}
+		}
+		if state.MaterialOCR == nil {
+			state.MaterialOCR = map[string]map[string]any{}
+		}
+		state.MaterialOCR[materialID] = map[string]any{"read": read, "unread": len(unreadPages), "unreadPages": unreadPages}
+	}
 }
 
 func (s *Service) dshMaterialURL(ctx context.Context, payload map[string]any) (any, error) {
@@ -249,6 +284,14 @@ func (s *Service) dshMaterialList(ctx context.Context) (any, error) {
 		return nil, err
 	}
 	state, _ := s.getDSHState(ctx)
+	if state == nil {
+		state = &dshCompatState{}
+	}
+	for _, record := range records {
+		if _, ok := state.MaterialOriginals[record.ID]; !ok {
+			s.recordMaterialOrigin(ctx, state, record.ID)
+		}
+	}
 	out := make([]any, 0, len(records))
 	for _, record := range records {
 		item := dshMapMaterial(record, state)
@@ -332,6 +375,10 @@ func (s *Service) dshMaterialGet(ctx context.Context, payload map[string]any) (a
 		return nil, err
 	}
 	state, _ := s.getDSHState(ctx)
+	if state == nil {
+		state = &dshCompatState{}
+	}
+	s.recordMaterialOrigin(ctx, state, record.ID)
 	material := dshMapMaterial(record, state)
 	material["outline"] = dshMaterialOutline(record.Content)
 	if digest, ok := s.dshMaterialDigestFor(ctx, record.ID); ok {
@@ -426,6 +473,8 @@ func (s *Service) dshMaterialAction(ctx context.Context, endpoint string, payloa
 		_, _ = s.updateDSHState(ctx, func(state *dshCompatState) {
 			delete(state.MaterialFolders, goID)
 			delete(state.MaterialTitles, goID)
+			delete(state.MaterialOriginals, goID)
+			delete(state.MaterialOCR, goID)
 		})
 		return map[string]any{"removed": dshID("material", goID)}, nil
 	case "material/remove-many":
@@ -440,6 +489,8 @@ func (s *Service) dshMaterialAction(ctx context.Context, endpoint string, payloa
 				_, _ = s.updateDSHState(ctx, func(state *dshCompatState) {
 					delete(state.MaterialFolders, goID)
 					delete(state.MaterialTitles, goID)
+					delete(state.MaterialOriginals, goID)
+					delete(state.MaterialOCR, goID)
 				})
 			}
 		}
@@ -462,10 +513,10 @@ func (s *Service) dshMaterialAction(ctx context.Context, endpoint string, payloa
 		}
 		return map[string]any{"courses": out}, nil
 	case "material/attach-original", "material/drop-original":
-		// The plugin keeps no original file blobs: a PDF's text is already
-		// stored page by page when it is uploaded. Picking the same PDF again
-		// re-reads its text from the uploaded bytes and keeps the material id;
-		// dropping only reports the current material.
+		// An uploaded PDF keeps its original bytes (material_originals) so the
+		// page reader renders the real layout. Picking the same PDF again
+		// re-reads its text from the uploaded bytes, keeps the material id and
+		// restores the original; dropping removes the kept PDF bytes only.
 		id, err := dshRequireID(payload, "id", "资料")
 		if err != nil {
 			return nil, err
@@ -484,28 +535,15 @@ func (s *Service) dshMaterialAction(ctx context.Context, endpoint string, payloa
 			if decodeErr != nil {
 				return nil, dshErr("invalid", "文件内容不是有效的 base64")
 			}
-			extraction, extractErr := extractPDFText(data)
-			if extractErr != nil {
-				return nil, dshErr("original-unread", "这份 PDF 读不出来，请换一个文件重试")
-			}
-			if !extraction.Readable {
-				return nil, dshErr("original-unread", "这份 PDF 没有可以读取的文字")
-			}
-			if record.Pages > 0 && extraction.PageCount != record.Pages {
-				return nil, dshErr("original-pages", "页数对不上，应该不是同一份文件。")
-			}
-			pages := make([]storage.MaterialPage, 0, len(extraction.Pages))
-			for index, pageText := range extraction.Pages {
-				pages = append(pages, storage.MaterialPage{Page: index + 1, Text: pageText})
-			}
-			if updateErr := s.store.ReplaceMaterialPages(ctx, record.ID, pages, extraction.Text, s.now()); updateErr != nil {
-				return nil, updateErr
-			}
-			if reloaded, getErr := s.store.GetMaterial(ctx, record.ID); getErr == nil {
-				record = reloaded
-			}
-			return s.dshCompletedJob(ctx, "material/attach-original", map[string]any{"material": dshMapMaterial(record, state)}), nil
+			return s.attachMaterialOriginal(ctx, record.ID, data)
 		}
+		if dropErr := s.store.DeleteMaterialOriginal(ctx, record.ID); dropErr != nil {
+			return nil, dropErr
+		}
+		state, _ = s.updateDSHState(ctx, func(state *dshCompatState) {
+			delete(state.MaterialOriginals, record.ID)
+			delete(state.MaterialOCR, record.ID)
+		})
 		return map[string]any{"material": dshMapMaterial(record, state)}, nil
 	case "material/digest":
 		id, err := dshRequireID(payload, "id", "资料")
@@ -539,6 +577,42 @@ func (s *Service) dshMaterialAction(ctx context.Context, endpoint string, payloa
 		})
 	}
 	return nil, dshUnsupported(endpoint)
+}
+
+// attachMaterialOriginal checks that the picked PDF is the same book as the
+// material (same page count), reads its text again, and keeps the original
+// bytes so the page reader renders the real pages. The large-file path
+// (chunked upload with mode "original") and the small one-shot call share it.
+func (s *Service) attachMaterialOriginal(ctx context.Context, goID string, data []byte) (any, error) {
+	record, err := s.store.GetMaterial(ctx, goID)
+	if err != nil {
+		return nil, dshErr("not-found", "资料不存在或已被删除")
+	}
+	extraction, extractErr := extractPDFText(data)
+	if extractErr != nil {
+		return nil, dshErr("original-unread", "这份 PDF 读不出来，请换一个文件重试")
+	}
+	if !extraction.Readable {
+		return nil, dshErr("original-unread", "这份 PDF 没有可以读取的文字")
+	}
+	if record.Pages > 0 && extraction.PageCount != record.Pages {
+		return nil, dshErr("original-pages", "页数对不上，应该不是同一份文件。")
+	}
+	pages := make([]storage.MaterialPage, 0, len(extraction.Pages))
+	for index, pageText := range extraction.Pages {
+		pages = append(pages, storage.MaterialPage{Page: index + 1, Text: pageText})
+	}
+	if updateErr := s.store.ReplaceMaterialPages(ctx, record.ID, pages, extraction.Text, s.now()); updateErr != nil {
+		return nil, updateErr
+	}
+	if _, saveErr := s.store.SaveMaterialOriginal(ctx, record.ID, data, s.now()); saveErr != nil {
+		return nil, saveErr
+	}
+	if reloaded, getErr := s.store.GetMaterial(ctx, record.ID); getErr == nil {
+		record = reloaded
+	}
+	state, _ := s.updateDSHState(ctx, func(state *dshCompatState) { s.recordMaterialOrigin(ctx, state, record.ID) })
+	return s.dshCompletedJob(ctx, "material/attach-original", map[string]any{"material": dshMapMaterial(record, state)}), nil
 }
 
 func (s *Service) dshFolderEndpoint(ctx context.Context, endpoint string, payload map[string]any) (any, error) {

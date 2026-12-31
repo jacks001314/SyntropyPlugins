@@ -43,6 +43,10 @@ func (s *Service) dispatchDSH(ctx context.Context, endpoint string, raw json.Raw
 		return s.dshLessonEndpoint(ctx, endpoint, payload)
 	case "upload/begin", "upload/chunk", "upload/commit", "upload/abort":
 		return s.dshLibraryEndpoint(ctx, endpoint, payload)
+	case "material/original-part":
+		return s.dshOriginalPart(ctx, payload)
+	case "material/original-status":
+		return s.dshMaterialOriginalStatus(ctx, payload)
 	case "material/upload", "material/url", "material/list", "material/search", "material/get",
 		"material/rename", "material/remove", "material/remove-many", "material/usage",
 		"material/move", "material/digest", "material/books", "material/locate", "material/places",

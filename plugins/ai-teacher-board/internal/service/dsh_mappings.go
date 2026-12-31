@@ -789,6 +789,16 @@ func dshMapMaterial(record storage.MaterialRecord, state *dshCompatState) map[st
 		"fileName": record.Source, "createdAt": record.CreatedAt, "folderId": folderID,
 		"brief": map[string]any{"summary": record.Summary, "topics": []string{}, "suggestedGoal": record.Title},
 	}
+	// How many pages actually yielded text (a scan has pages but no text) and
+	// whether the original PDF is kept so the page reader can render it.
+	if record.Pages > 0 && state != nil {
+		if ocr := state.MaterialOCR[record.ID]; ocr != nil {
+			result["ocr"] = ocr
+		}
+	}
+	if state != nil && state.MaterialOriginals != nil && state.MaterialOriginals[record.ID] > 0 {
+		result["original"] = map[string]any{"bytes": state.MaterialOriginals[record.ID]}
+	}
 	return result
 }
 

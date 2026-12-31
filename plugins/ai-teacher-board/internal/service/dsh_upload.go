@@ -94,8 +94,26 @@ func (s *Service) dshUploadBegin(ctx context.Context, payload map[string]any) (a
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
+	// mode "original" stages a file for an existing material (giving it its
+	// PDF back); everything else creates a new material on commit.
+	mode := strings.TrimSpace(dshString(payload, "mode"))
+	materialID := ""
+	if mode == "original" {
+		ref, idErr := dshRequireID(payload, "materialId", "资料")
+		if idErr != nil {
+			return nil, idErr
+		}
+		materialID, idErr = s.resolveMaterialID(ctx, ref)
+		if idErr != nil {
+			return nil, idErr
+		}
+		if _, getErr := s.store.GetMaterial(ctx, materialID); getErr != nil {
+			return nil, dshErr("not-found", "资料不存在或已被删除")
+		}
+	}
 	record := storage.MaterialUpload{
 		ID: id, Name: name, FolderID: strings.TrimSpace(dshString(payload, "folderId")),
+		Mode: mode, MaterialID: materialID,
 		SizeBytes: size, ChunkCount: chunkCount, ChunkBytes: chunkBytes,
 	}
 	if err := s.store.CreateMaterialUpload(ctx, record, s.now()); err != nil {
@@ -235,13 +253,18 @@ func (s *Service) dshUploadCommit(ctx context.Context, payload map[string]any) (
 	if int64(len(data)) != record.SizeBytes {
 		return nil, dshErr("incomplete", "上传的文件大小不一致，请重新上传")
 	}
-	job, err := s.ingestUploadedMaterial(ctx, record.Name, record.FolderID, data)
+	var result any
+	if record.Mode == "original" {
+		result, err = s.attachMaterialOriginal(ctx, record.MaterialID, data)
+	} else {
+		result, err = s.ingestUploadedMaterial(ctx, record.Name, record.FolderID, data)
+	}
 	if err != nil {
 		return nil, err
 	}
 	_ = os.RemoveAll(dir)
 	_ = s.store.DeleteMaterialUpload(ctx, uploadID)
-	return job, nil
+	return result, nil
 }
 
 // dshUploadAbort drops a staging session, e.g. when the learner cancels.

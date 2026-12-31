@@ -4,12 +4,36 @@
 
 import { useRef, useState } from 'react'
 
-import { fileToBase64 } from './api.js'
+import { ApiError, UPLOAD_CHUNK_BYTES, UPLOAD_MAX_BYTES } from './api.js'
 import { useApp } from './hooks.js'
 
-// The file is sent as base64 through the platform app bridge.
+// The file is sent in chunks through the same upload session a new material
+// uses (upload/begin with mode "original" -> upload/chunk * N ->
+// upload/commit), because the platform app bridge refuses one call above
+// about 1 MiB. A small file could go in one shot, but one path is simpler.
+export async function attachOriginalInChunks(api, id, file) {
+  if (!file || !file.size) throw new ApiError('invalid', '文件是空的，传不上来')
+  if (file.size > UPLOAD_MAX_BYTES) throw new ApiError('too-large', 'The file is larger than 200 MB')
+  const begin = await api.call('upload/begin', { mode: 'original', materialId: id, name: file.name, size: file.size, chunkBytes: UPLOAD_CHUNK_BYTES })
+  const uploadId = begin.uploadId
+  const chunkCount = begin.chunkCount
+  const chunkBytes = begin.chunkBytes
+  try {
+    for (let index = 0; index < chunkCount; index += 1) {
+      const start = index * chunkBytes
+      const end = Math.min(file.size, start + chunkBytes)
+      const base64 = await base64OfBlob(file.slice(start, end))
+      await api.call('upload/chunk', { uploadId, index, base64 })
+    }
+  } catch (failure) {
+    await api.call('upload/abort', { uploadId }).catch(() => undefined)
+    throw failure
+  }
+  return (await api.follow(await api.call('upload/commit', { uploadId }))).material
+}
+
 async function giveBack(api, id, file) {
-  return (await api.follow(await api.call('material/attach-original', { id, base64: await fileToBase64(file) }))).material
+  return attachOriginalInChunks(api, id, file)
 }
 
 // A button that asks for the file. onDone(material): it is there now;

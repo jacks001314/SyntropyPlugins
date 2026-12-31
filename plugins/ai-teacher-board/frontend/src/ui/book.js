@@ -1,198 +1,266 @@
-// The Syntropy plugin app has no pdf.js and keeps no PDF file blobs. The host
-// reads a PDF's text layer page by page when it is uploaded (material_pages),
-// and the reader shows that text instead: openBook resolves to a book object
-// whose pages are text-only, so PageView draws the page's words rather than a
-// canvas. Callers that need an original file or pdf.js still fail clearly.
+// The PDF reader of the plugin app: pdf.js (bundled under ui/pdfjs, no
+// network) draws the original pages, so formulas, figures, tables and the
+// printed layout come back exactly as the file has them. The bytes never
+// travel through the bridge in one piece: a book is a *range request*
+// transport that asks the host for slices (material/original-part).
+//
+// The reader lives in this file only; PageView decides when to show a page
+// rendered like this, and when the text layer is the better answer.
 
-import { printedBox, quoteSpots, widerBox } from '../core/pages.js'
+let pdfjsPromise = null
+let workerUrl = null
 
-// What pdf.js asks for at once, and the most one request to the host takes.
-const CHUNK = 256 * 1024
-export const PART = 4 * 1024 * 1024
-// The small picture of a page its margins are measured on.
-const SAMPLE_WIDTH = 160
-// Canvas pixels of one page at most; a larger zoom is drawn less sharp.
-const MAX_PIXELS = 24_000_000
-// How long a page waits for the one facing it to be measured.
-const FACING_MS = 300
-// Pages whose drawing instructions and pictures are kept for turning back.
-const KEPT = 6
-// The picture of a page that goes with a raised hand.
-const PICTURE_WIDTH = 1100
-const PICTURE_QUALITY = 0.8
-
-const UNAVAILABLE = Object.assign(new Error('当前平台尚未开放原始 PDF 文件读取，请在资料库中查看文本内容。'), { code: 'original-unavailable' })
-
-// A photo in the library, as an address for <img>.
+// A photo in the library, as an address for <img>. Photos are not kept as
+// files on this platform (only their text), so there is nothing to show.
 export const photoUrl = _id => ''
 
-// The bytes [from, to) of a material's file. Not available on this platform.
-export async function readPart(_id, _from, _to) {
-  throw UNAVAILABLE
+export function pdfjsAvailable() {
+  return typeof window !== 'undefined' && typeof Worker === 'function'
 }
 
-async function loadPdfjs(_version) {
-  throw UNAVAILABLE
+// Loads pdf.js from the view's own directory. The bundle is an ES module;
+// the worker is a classic module worker created from the same directory.
+export function loadPdfjs() {
+  if (!pdfjsPromise) {
+    const base = new URL('./pdfjs/', document.baseURI)
+    workerUrl ??= new URL('pdf.worker.min.mjs', base).href
+    pdfjsPromise = import(/* @vite-ignore */ new URL('pdf.min.mjs', base).href).then(pdfjs => {
+      pdfjs.GlobalWorkerOptions.workerSrc = workerUrl
+      return pdfjs
+    }).catch(error => {
+      pdfjsPromise = null
+      throw error
+    })
+  }
+  return pdfjsPromise
 }
 
-const newCanvas = (width, height) => Object.assign(document.createElement('canvas'), { width: Math.max(1, Math.round(width)), height: Math.max(1, Math.round(height)) })
+import { quoteSpots } from '../core/pages.js'
 
-// A PDF of the library, open. id: the material's; bytes: the size of its
-// file; version: the pdf.js the host has. Nothing is drawn yet: see draw.
-//
-// On this platform a book is always text-only. The host keeps the page texts
-// (material/place-text) and no file blob, so openBook reports textOnly: true
-// and the reader shows the words of the page instead of a rendered page.
-export async function openBook({ id, bytes, version }) {
-  return {
-    pages: 0,
-    textOnly: true,
-    draw: async () => { throw UNAVAILABLE },
-    picture: async () => null,
-    close: () => undefined,
+// A tiny cache of files read in slices: pdf.js asks again for the same
+// ranges when a page is drawn twice (zoom, turn back), a slice is a 1 MB+
+// bridge call, so a few are kept per open book.
+// Every host part is at most 2 MiB of raw bytes: the response travels as one
+// supervisor frame capped at 4 MiB, and base64 turns 2 MiB into ~2.7 MiB.
+const ORIGINAL_SLICE_BYTES = 2 * 1024 * 1024
+
+// Reads bytes [from, to) of a material's original PDF through the host.
+// `api.call` already resolves with the value, so the response is {data,...}.
+export async function readPart(api, id, from, to, { signal } = {}) {
+  if (signal?.aborted) throw Object.assign(new Error('cancelled'), { code: 'cancelled' })
+  const result = await api.call('material/original-part', { id, from, to })
+  if (signal?.aborted) throw Object.assign(new Error('cancelled'), { code: 'cancelled' })
+  const raw = String(result?.data ?? '')
+  if (!raw) throw Object.assign(new Error('The file could not be read'), { code: 'original-gone' })
+  const binary = atob(raw)
+  const out = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i)
+  return out
+}
+
+// CMaps for legacy CJK encodings (GBK, Big5, Shift-JIS, Korean...). The
+// platform's CSP allows scripts from 'self' but blocks fetch/XHR, so a CMap
+// is wrapped as a tiny generated ES module (see scripts/pack-pdfjs-data.mjs)
+// and imported, which is a script load the CSP permits. The data is the
+// packed .bcmap binary, base64 encoded inside the module.
+const cmapModules = new Map()
+async function importCmapModule(name) {
+  if (!cmapModules.has(name)) {
+    const url = new URL(`./pdfjs/cmaps/${name}.bcmap.mjs`, document.baseURI).href
+    cmapModules.set(name, import(/* @vite-ignore */ url).then(module => module.default || '').catch(error => {
+      cmapModules.delete(name)
+      throw error
+    }))
+  }
+  return cmapModules.get(name)
+}
+function base64ToBytes(raw) {
+  const binary = atob(raw)
+  const out = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i)
+  return out
+}
+class HostCMapReaderFactory {
+  constructor({ baseUrl, isCompressed = true } = {}) {
+    this.baseUrl = baseUrl
+    this.isCompressed = isCompressed
+  }
+  async fetch({ name } = {}) {
+    if (!name) throw new Error('CMap name must be specified.')
+    const encoded = await importCmapModule(name)
+    return { cMapData: base64ToBytes(encoded), isCompressed: true }
   }
 }
 
-async function openRenderedBook({ id, bytes, version }) {
-  const { pdfjs, worker, address } = await loadPdfjs(version)
-  const closing = new AbortController()
-  let lost
-  const broken = new Promise((_, reject) => { lost = reject })
-  broken.catch(() => undefined)
-  class Parts extends pdfjs.PDFDataRangeTransport {
+// Opens the kept PDF of a material. bytes: size of the file (for pdf.js);
+// api/t: the app's API and translator; returns the same shape as the
+// original DSH reader: { pages, draw(number, host, {width, zoom, quote}),
+// picture(number), close() }.
+export async function openBook({ id, bytes, api, t }) {
+  const pdfjs = await loadPdfjs()
+  const base = new URL('./pdfjs/', document.baseURI)
+  const abort = new AbortController()
+  const closing = { stopped: false }
+  const sliceSize = ORIGINAL_SLICE_BYTES
+
+  // Range transport: pdf.js asks for ranges and we answer from the host.
+  const asks = new Map()
+  const fetchRange = (from, to) => {
+    const key = from + ':' + to
+    if (!asks.has(key)) {
+      asks.set(key, readPart(api, id, from, to, { signal: abort.signal }).then(data => data, error => {
+        asks.delete(key)
+        throw error
+      }))
+    }
+    return asks.get(key)
+  }
+  // Cache whole slices, so zooming and returning to a page never re-reads.
+  const sliceCache = new Map()
+  const readSlice = async (index, start) => {
+    if (!sliceCache.has(index)) {
+      const raw = await fetchRange(start, Math.min(bytes, start + sliceSize))
+      // Join into one stable copy: pdf.js keeps the buffer it is given.
+      const sized = new Uint8Array(Math.min(bytes, start + sliceSize) - start)
+      sized.set(raw.subarray(0, sized.length))
+      sliceCache.set(index, sized)
+    }
+    return sliceCache.get(index)
+  }
+  class HostRange extends pdfjs.PDFDataRangeTransport {
     requestDataRange(from, to) {
-      // pdf.js would wait for ever for a stretch that never comes.
-      readPart(id, from, to, { signal: closing.signal }).then(data => this.onDataRange(from, data), lost)
+      // pdf.js can ask for a range wider than one bridge response; answer in
+      // slices rather than allocating a giant base64 string.
+      const startSlice = Math.floor(from / sliceSize)
+      const endSlice = Math.floor((Math.max(to, from + 1) - 1) / sliceSize)
+      ;(async () => {
+        if (startSlice === endSlice) {
+          const slice = await readSlice(startSlice, startSlice * sliceSize)
+          this.onDataRange(from, slice.subarray(from - startSlice * sliceSize, to - startSlice * sliceSize))
+          return
+        }
+        const out = new Uint8Array(to - from)
+        let written = 0
+        for (let index = startSlice; index <= endSlice; index += 1) {
+          const start = index * sliceSize
+          const slice = await readSlice(index, start)
+          const fromIn = Math.max(from, start) - start
+          const toIn = Math.min(to, start + slice.length) - start
+          out.set(slice.subarray(fromIn, toIn), written)
+          written += toIn - fromIn
+        }
+        this.onDataRange(from, out.subarray(0, written))
+      })().catch(() => { /* closing or a failed read is handled by pdf.js */ })
     }
   }
-  const port = new Worker(worker, { type: 'module' })
-  port.addEventListener('error', () => lost(new Error('The page reader stopped')))
-  const thread = new pdfjs.PDFWorker({ port })
-  const task = pdfjs.getDocument({
-    range: new Parts(bytes, null),
-    worker: thread,
-    rangeChunkSize: CHUNK,
+  const transport = new HostRange(bytes, null)
+  const loadingTask = pdfjs.getDocument({
+    range: transport,
+    rangeChunkSize: 256 * 1024,
     disableAutoFetch: true,
     disableStream: true,
-    cMapUrl: address('cmaps/'),
-    cMapPacked: true,
-    standardFontDataUrl: address('standard_fonts/'),
-    wasmUrl: address('wasm/'),
-    iccUrl: address('iccs/'),
+    // The platform serves app documents with `connect-src 'none'`, so pdf.js
+    // must not fetch its CMap or standard-font tables with XHR/fetch (that is
+    // blocked). disableFontFace makes the renderer paint glyph outlines with
+    // canvas paths, so the rasterized page is independent of font loading:
+    // no standardFontDataUrl is needed, and every typeface is drawn exactly
+    // as embedded in the PDF. CMaps are still needed for legacy CJK encodings;
+    // they are loaded with a dynamic import of a generated JS module (script,
+    // not a network connection) through HostCMapReaderFactory below.
+    disableFontFace: true,
+    useSystemFonts: false,
+    useWorkerFetch: false,
+    CMapReaderFactory: HostCMapReaderFactory,
     enableXfa: false,
     maxImageSize: 100_000_000,
     verbosity: 0,
   })
   const close = () => {
-    closing.abort()
-    Promise.resolve(task.destroy()).catch(() => undefined).finally(() => {
-      thread.destroy()
-      port.terminate()
-    })
+    closing.stopped = true
+    abort.abort()
+    Promise.resolve(loadingTask.destroy()).catch(() => undefined)
   }
-  const settle = promise => Promise.race([promise, broken])
   let doc
   try {
-    doc = await settle(task.promise)
+    doc = await loadingTask.promise
   } catch (error) {
     close()
-    throw error
+    const failure = Object.assign(new Error(error?.message || 'The PDF could not be opened'), { code: 'original-unread' })
+    throw failure
   }
 
-  // Pages drawn last keep what it takes to draw them again.
+  const newCanvas = (width, height) => Object.assign(document.createElement('canvas'), { width: Math.max(1, Math.round(width)), height: Math.max(1, Math.round(height)) })
+  // Pages drawn last keep their drawing instructions for turning back.
   const recent = []
   const touch = number => {
     const at = recent.indexOf(number)
     if (at >= 0) recent.splice(at, 1)
     recent.push(number)
-    while (recent.length > KEPT) doc.getPage(recent.shift()).then(page => page.cleanup()).catch(() => undefined)
+    while (recent.length > 3) doc.getPage(recent.shift()).then(page => page.cleanup()).catch(() => undefined)
   }
 
-  const paint = async (page, canvas, viewport) => settle(page.render({ canvas, viewport, background: 'rgb(255,255,255)', annotationMode: pdfjs.AnnotationMode.ENABLE }).promise)
-
-  // The printed part of a page, measured once.
-  const boxes = new Map()
-  const boxOf = number => {
-    if (!boxes.has(number)) {
-      boxes.set(number, (async () => {
-        const page = await settle(doc.getPage(number))
-        const viewport = page.getViewport({ scale: SAMPLE_WIDTH / page.getViewport({ scale: 1 }).width })
-        const canvas = newCanvas(viewport.width, viewport.height)
-        await paint(page, canvas, viewport)
-        return printedBox(canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data, canvas.width, canvas.height)
-      })())
-      boxes.get(number).catch(() => boxes.delete(number))
-    }
-    return boxes.get(number)
-  }
-  // Left and right margins are left out alike on the pages seen so far, so
-  // the text keeps its size from page to page: the facing page counts too.
-  let seen = null
-  async function boxFor(number) {
-    const facing = number < doc.numPages ? Promise.race([boxOf(number + 1).catch(() => null), new Promise(resolve => { setTimeout(resolve, FACING_MS, null) })]) : null
-    const [own, next] = await Promise.all([boxOf(number), facing])
-    seen = widerBox(own, seen)
-    if (next) seen = widerBox(next, seen)
-    return { ...own, left: seen.left, right: seen.right }
-  }
-
-  // A page into `host`, as wide as `width` times `zoom` with its margins left
-  // out: the picture, the text over it to select and copy, and `quote` marked.
-  // A page drawn later replaces it only once it is ready. cancel() stops it.
-  function draw(number, host, { width, zoom = 1, quote = '' }) {
+  // Draws one page into host. width: CSS pixels the page should span; zoom:
+  // reader zoom; quote: optional text to highlight (text layer marks).
+  function draw(number, host, { width, zoom = 1 }) {
     let stopped = false
     let running = null
-    const stop = () => {
-      stopped = true
-      running?.cancel?.()
-    }
     const done = (async () => {
-      const box = await boxFor(number)
-      const page = await settle(doc.getPage(number))
-      if (stopped) return null
+      const page = await doc.getPage(number)
+      if (stopped || closing.stopped) return null
       touch(number)
       const paper = page.getViewport({ scale: 1 })
-      const scale = (width * zoom) / ((box.right - box.left) * paper.width)
-      const size = { width: (box.right - box.left) * paper.width * scale, height: (box.bottom - box.top) * paper.height * scale }
-      const from = { x: box.left * paper.width * scale, y: box.top * paper.height * scale }
-      const sharp = Math.min(window.devicePixelRatio || 1, Math.sqrt(MAX_PIXELS / (size.width * size.height)))
-      const canvas = newCanvas(size.width * sharp, size.height * sharp)
-      running = page.render({ canvas, viewport: page.getViewport({ scale: scale * sharp, offsetX: -from.x * sharp, offsetY: -from.y * sharp }), background: 'rgb(255,255,255)', annotationMode: pdfjs.AnnotationMode.ENABLE })
-      await settle(running.promise)
-      if (stopped) return null
+      const fit = width / paper.width
+      const viewport = page.getViewport({ scale: fit * zoom })
+      const ratio = Math.min(window.devicePixelRatio || 1, Math.sqrt(24_000_000 / Math.max(1, viewport.width * viewport.height)))
+      const canvas = newCanvas(viewport.width * ratio, viewport.height * ratio)
       const sheet = document.createElement('div')
       sheet.className = 'aha-pageSheet'
-      sheet.style.width = `${size.width}px`
-      sheet.style.height = `${size.height}px`
-      sheet.style.setProperty('--total-scale-factor', scale)
+      // pdf.js sizes its text layer from --scale-factor; the stylesheet's
+      // aha-pageText rules do the rest (transparent words over the picture).
+      sheet.style.setProperty('--scale-factor', String(viewport.scale))
+      sheet.style.width = `${Math.round(viewport.width)}px`
+      sheet.style.height = `${Math.round(viewport.height)}px`
       const text = document.createElement('div')
       text.className = 'aha-pageText'
-      text.style.left = `${-from.x}px`
-      text.style.top = `${-from.y}px`
       sheet.append(canvas, text)
       host.replaceChildren(sheet)
-      const layer = new pdfjs.TextLayer({ textContentSource: page.streamTextContent({ includeMarkedContent: true, disableNormalization: true }), container: text, viewport: page.getViewport({ scale }) })
-      running = layer
-      await settle(layer.render())
-      if (stopped) return null
-      return { marks: quote ? markQuote(sheet, layer, quote) : [] }
+      running = page.render({ canvasContext: canvas.getContext('2d'), viewport, transform: ratio !== 1 ? [ratio, 0, 0, ratio, 0, 0] : undefined, background: 'rgb(255,255,255)' })
+      await running.promise
+      if (stopped || closing.stopped) return null
+      // The selectable text layer over the picture: pdf.js needs it for
+      // copying a page and for a question about selected words. A page
+      // without text still shows its picture.
+      let marks = []
+      try {
+        const layer = new pdfjs.TextLayer({
+          textContentSource: page.streamTextContent({ includeMarkedContent: true, disableNormalization: true }),
+          container: text,
+          viewport,
+        })
+        running = layer
+        await layer.render()
+        if (quote) marks = markQuote(sheet, layer, quote)
+      } catch { /* text layer is optional */ }
+      if (stopped || closing.stopped) return null
+      return { marks }
     })()
-    return { done: done.catch(error => { if (stopped) return null; throw error }), stop }
+    return { done: done.catch(error => { if (stopped || closing.stopped) return null; throw error }), stop: () => { stopped = true; try { running?.cancel?.() } catch { /* ignore */ } } }
   }
 
-  // The whole page as base64 JPEG, for the teacher to see.
+  // The page as base64 JPEG, for a question that asks the teacher.
   async function picture(number) {
-    const page = await settle(doc.getPage(number))
-    const viewport = page.getViewport({ scale: PICTURE_WIDTH / page.getViewport({ scale: 1 }).width })
+    const page = await doc.getPage(number)
+    const base = page.getViewport({ scale: 1 })
+    const viewport = page.getViewport({ scale: Math.min(1.5, 1100 / base.width) })
     const canvas = newCanvas(viewport.width, viewport.height)
-    await paint(page, canvas, viewport)
-    return canvas.toDataURL('image/jpeg', PICTURE_QUALITY).replace(/^[^,]*,/u, '')
+    await page.render({ canvasContext: canvas.getContext('2d'), viewport, background: 'rgb(255,255,255)' }).promise
+    return canvas.toDataURL('image/jpeg', 0.8).replace(/^[^,]*,/u, '')
   }
 
   return { pages: doc.numPages, draw, picture, close }
 }
 
-// Marks a quote on a page just drawn; the marks, in reading order.
+// Marks a quote on a drawn page: the words are in the transparent text layer.
 function markQuote(sheet, layer, quote) {
   const base = sheet.getBoundingClientRect()
   const marks = []

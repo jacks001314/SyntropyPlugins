@@ -2,9 +2,13 @@ package sqlite
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -387,6 +391,10 @@ func (s *Store) DeleteMaterial(ctx context.Context, id string) error {
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM material_pages WHERE material_id=?`, id); err != nil {
 		return err
 	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM material_originals WHERE material_id=?`, id); err != nil {
+		return err
+	}
+	_ = os.Remove(s.MaterialOriginalPath(id))
 	result, err := s.db.ExecContext(ctx, `DELETE FROM materials WHERE id=?`, id)
 	if err != nil {
 		return err
@@ -399,6 +407,80 @@ func (s *Store) DeleteMaterial(ctx context.Context, id string) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+// SaveMaterialOriginal stores the original PDF bytes of a material, so the
+// page reader (pdf.js in the app view) can render formulas, figures and
+// layout exactly as the file prints them. Only the hash is kept in the row;
+// the bytes go to <dataDir>/originals/<id>.pdf.
+func (s *Store) SaveMaterialOriginal(ctx context.Context, materialID string, data []byte, now time.Time) (int, error) {
+	if strings.TrimSpace(materialID) == "" {
+		return 0, ErrNotFound
+	}
+	dir := filepath.Join(s.dir, "originals")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return 0, err
+	}
+	target := filepath.Join(dir, materialID+".pdf")
+	temp := target + ".tmp"
+	if err := os.WriteFile(temp, data, 0o600); err != nil {
+		return 0, err
+	}
+	if err := os.Rename(temp, target); err != nil {
+		_ = os.Remove(temp)
+		return 0, err
+	}
+	digest := sha256.Sum256(data)
+	info := MaterialOriginal{ID: materialID, Bytes: len(data), SHA256: hex.EncodeToString(digest[:]), UpdatedAt: now}
+	encoded, err := json.Marshal(info)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO material_originals(material_id,info_json,created_at_ns,updated_at_ns) VALUES(?,?,?,?)
+		ON CONFLICT(material_id) DO UPDATE SET info_json=excluded.info_json,updated_at_ns=excluded.updated_at_ns`,
+		materialID, encoded, now.UnixNano(), now.UnixNano()); err != nil {
+		return 0, err
+	}
+	return len(data), nil
+}
+
+// MaterialOriginal is the metadata of a kept PDF original.
+type MaterialOriginal struct {
+	ID        string    `json:"id"`
+	Bytes     int       `json:"bytes"`
+	SHA256    string    `json:"sha256"`
+	UpdatedAt time.Time `json:"updatedAt"`
+}
+
+// MaterialOriginalFor returns the metadata of a material's kept original.
+func (s *Store) MaterialOriginalFor(ctx context.Context, materialID string) (MaterialOriginal, error) {
+	var raw []byte
+	err := s.db.QueryRowContext(ctx, `SELECT info_json FROM material_originals WHERE material_id=?`, materialID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return MaterialOriginal{}, ErrNotFound
+	}
+	if err != nil {
+		return MaterialOriginal{}, err
+	}
+	var info MaterialOriginal
+	if err := json.Unmarshal(raw, &info); err != nil {
+		return MaterialOriginal{}, err
+	}
+	return info, nil
+}
+
+// MaterialOriginalPath is where the kept PDF bytes of a material live on disk.
+func (s *Store) MaterialOriginalPath(materialID string) string {
+	return filepath.Join(s.dir, "originals", materialID+".pdf")
+}
+
+// DeleteMaterialOriginal removes the kept PDF bytes and its row.
+func (s *Store) DeleteMaterialOriginal(ctx context.Context, materialID string) error {
+	if err := os.Remove(s.MaterialOriginalPath(materialID)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM material_originals WHERE material_id=?`, materialID)
+	return err
 }
 
 // MaterialPage is one page of text read from a paged document (a PDF): the

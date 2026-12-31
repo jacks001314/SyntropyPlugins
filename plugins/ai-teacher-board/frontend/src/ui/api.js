@@ -89,7 +89,7 @@ export function fileToBase64(file) {
 export const UPLOAD_CHUNK_BYTES = 512 * 1024
 export const UPLOAD_MAX_BYTES = 200 * 1024 * 1024
 
-function base64OfBlob(blob) {
+export function base64OfBlob(blob) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader()
     reader.onerror = () => reject(reader.error ?? new Error('read failed'))

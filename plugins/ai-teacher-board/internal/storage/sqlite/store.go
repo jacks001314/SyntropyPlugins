@@ -16,7 +16,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const SchemaVersion = 10
+const SchemaVersion = 11
 
 var (
 	ErrNotFound            = errors.New("record not found")
@@ -638,6 +638,32 @@ func (s *Store) migrate(ctx context.Context) error {
 		for _, statement := range statements {
 			if _, err := tx.ExecContext(ctx, statement); err != nil {
 				return fmt.Errorf("migrate teacher database to version 10: %w", err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	if version < 11 {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		statements := []string{
+			`CREATE TABLE IF NOT EXISTS material_originals (
+				material_id TEXT PRIMARY KEY,
+				info_json BLOB NOT NULL,
+				created_at_ns INTEGER NOT NULL,
+				updated_at_ns INTEGER NOT NULL
+			)`,
+			`ALTER TABLE material_uploads ADD COLUMN mode TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE material_uploads ADD COLUMN material_id TEXT NOT NULL DEFAULT ''`,
+			`UPDATE schema_meta SET version=11 WHERE singleton=1`,
+		}
+		for _, statement := range statements {
+			if _, err := tx.ExecContext(ctx, statement); err != nil {
+				return fmt.Errorf("migrate teacher database to version 11: %w", err)
 			}
 		}
 		if err := tx.Commit(); err != nil {

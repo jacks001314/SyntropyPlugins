@@ -42,34 +42,36 @@ type dshExamReq struct {
 }
 
 type dshCompatState struct {
-	HiddenCourses    map[string]bool                      `json:"hiddenCourses,omitempty"`
-	MaterialTitles   map[string]string                    `json:"materialTitles,omitempty"`
-	MaterialFolders  map[string]string                    `json:"materialFolders,omitempty"`
-	Folders          []dshFolder                          `json:"folders,omitempty"`
-	Positions        map[string]int                       `json:"positions,omitempty"`
-	Completed        map[string]bool                      `json:"completed,omitempty"`
-	QuizSets         map[string]string                    `json:"quizSets,omitempty"`
-	DrillSets        map[string]string                    `json:"drillSets,omitempty"`
-	ExamRequirements map[string]dshExamReq                `json:"examRequirements,omitempty"`
-	Settings         map[string]any                       `json:"settings,omitempty"`
-	Profile          map[string]any                       `json:"profile,omitempty"`
-	CalendarFile     map[string]any                       `json:"calendarFile,omitempty"`
-	TOCSkips         map[string][]any                     `json:"tocSkips,omitempty"`
-	CourseMeta       map[string]map[string]any            `json:"courseMeta,omitempty"`
-	LessonSets       map[string]string                    `json:"lessonSets,omitempty"`
-	SetItems         map[string]map[string]string         `json:"setItems,omitempty"`
-	Evidence         map[string]map[string]any            `json:"evidence,omitempty"`
-	SheetLayouts     map[string]map[string]any            `json:"sheetLayouts,omitempty"`
-	ExamStructures   map[string]map[string]any            `json:"examStructures,omitempty"`
-	ExamProposals    map[string]map[string]any            `json:"examProposals,omitempty"`
-	PaperAttempts    map[string]map[string]any            `json:"paperAttempts,omitempty"`
-	Pictures         map[string]map[string]any            `json:"pictures,omitempty"`
-	PlanChecks       map[string]bool                      `json:"planChecks,omitempty"`
-	Assumed          map[string][]map[string]any          `json:"assumed,omitempty"`
-	OutlineMeta      map[string]map[string]map[string]any `json:"outlineMeta,omitempty"`
-	CardUndo         map[string]map[string]any            `json:"cardUndo,omitempty"`
-	ProposalNotes    map[string]string                    `json:"proposalNotes,omitempty"`
-	ProposalMeta     map[string]map[string]map[string]any `json:"proposalMeta,omitempty"`
+	HiddenCourses     map[string]bool                      `json:"hiddenCourses,omitempty"`
+	MaterialTitles    map[string]string                    `json:"materialTitles,omitempty"`
+	MaterialFolders   map[string]string                    `json:"materialFolders,omitempty"`
+	MaterialOriginals map[string]int                       `json:"materialOriginals,omitempty"`
+	MaterialOCR       map[string]map[string]any            `json:"materialOCR,omitempty"`
+	Folders           []dshFolder                          `json:"folders,omitempty"`
+	Positions         map[string]int                       `json:"positions,omitempty"`
+	Completed         map[string]bool                      `json:"completed,omitempty"`
+	QuizSets          map[string]string                    `json:"quizSets,omitempty"`
+	DrillSets         map[string]string                    `json:"drillSets,omitempty"`
+	ExamRequirements  map[string]dshExamReq                `json:"examRequirements,omitempty"`
+	Settings          map[string]any                       `json:"settings,omitempty"`
+	Profile           map[string]any                       `json:"profile,omitempty"`
+	CalendarFile      map[string]any                       `json:"calendarFile,omitempty"`
+	TOCSkips          map[string][]any                     `json:"tocSkips,omitempty"`
+	CourseMeta        map[string]map[string]any            `json:"courseMeta,omitempty"`
+	LessonSets        map[string]string                    `json:"lessonSets,omitempty"`
+	SetItems          map[string]map[string]string         `json:"setItems,omitempty"`
+	Evidence          map[string]map[string]any            `json:"evidence,omitempty"`
+	SheetLayouts      map[string]map[string]any            `json:"sheetLayouts,omitempty"`
+	ExamStructures    map[string]map[string]any            `json:"examStructures,omitempty"`
+	ExamProposals     map[string]map[string]any            `json:"examProposals,omitempty"`
+	PaperAttempts     map[string]map[string]any            `json:"paperAttempts,omitempty"`
+	Pictures          map[string]map[string]any            `json:"pictures,omitempty"`
+	PlanChecks        map[string]bool                      `json:"planChecks,omitempty"`
+	Assumed           map[string][]map[string]any          `json:"assumed,omitempty"`
+	OutlineMeta       map[string]map[string]map[string]any `json:"outlineMeta,omitempty"`
+	CardUndo          map[string]map[string]any            `json:"cardUndo,omitempty"`
+	ProposalNotes     map[string]string                    `json:"proposalNotes,omitempty"`
+	ProposalMeta      map[string]map[string]map[string]any `json:"proposalMeta,omitempty"`
 }
 
 func (s *Service) getDSHState(ctx context.Context) (*dshCompatState, error) {

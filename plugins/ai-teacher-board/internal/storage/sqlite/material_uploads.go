@@ -15,6 +15,8 @@ type MaterialUpload struct {
 	ID         string
 	Name       string
 	FolderID   string
+	Mode       string // "" for a new material, "original" to give a kept material its file back
+	MaterialID string // the Go material id when Mode is "original"
 	SizeBytes  int64
 	ChunkCount int
 	ChunkBytes int
@@ -25,8 +27,8 @@ type MaterialUpload struct {
 
 func (s *Store) CreateMaterialUpload(ctx context.Context, value MaterialUpload, now time.Time) error {
 	mask := strings.Repeat("0", value.ChunkCount)
-	_, err := s.db.ExecContext(ctx, `INSERT INTO material_uploads(id,name,folder_id,size_bytes,chunk_count,chunk_bytes,received_mask,created_at_ns,updated_at_ns)
-		VALUES(?,?,?,?,?,?,?,?,?)`, value.ID, value.Name, value.FolderID, value.SizeBytes, value.ChunkCount, value.ChunkBytes, mask, now.UnixNano(), now.UnixNano())
+	_, err := s.db.ExecContext(ctx, `INSERT INTO material_uploads(id,name,folder_id,mode,material_id,size_bytes,chunk_count,chunk_bytes,received_mask,created_at_ns,updated_at_ns)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?)`, value.ID, value.Name, value.FolderID, value.Mode, value.MaterialID, value.SizeBytes, value.ChunkCount, value.ChunkBytes, mask, now.UnixNano(), now.UnixNano())
 	return err
 }
 
@@ -34,8 +36,8 @@ func (s *Store) GetMaterialUpload(ctx context.Context, id string) (MaterialUploa
 	var value MaterialUpload
 	var mask string
 	var created, updated int64
-	err := s.db.QueryRowContext(ctx, `SELECT id,name,folder_id,size_bytes,chunk_count,chunk_bytes,received_mask,created_at_ns,updated_at_ns FROM material_uploads WHERE id=?`, id).Scan(
-		&value.ID, &value.Name, &value.FolderID, &value.SizeBytes, &value.ChunkCount, &value.ChunkBytes, &mask, &created, &updated)
+	err := s.db.QueryRowContext(ctx, `SELECT id,name,folder_id,mode,material_id,size_bytes,chunk_count,chunk_bytes,received_mask,created_at_ns,updated_at_ns FROM material_uploads WHERE id=?`, id).Scan(
+		&value.ID, &value.Name, &value.FolderID, &value.Mode, &value.MaterialID, &value.SizeBytes, &value.ChunkCount, &value.ChunkBytes, &mask, &created, &updated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return MaterialUpload{}, ErrNotFound
 	}

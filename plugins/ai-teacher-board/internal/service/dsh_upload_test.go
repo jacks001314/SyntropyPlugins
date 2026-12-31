@@ -276,5 +276,214 @@ func TestUploadStagingSurvivesRestartAndAbortsCleanly(t *testing.T) {
 	}
 }
 
+// The original PDF bytes of a material travel out in parts; each part is at
+// most 4 MB and the assembled parts must equal the uploaded file exactly.
+func TestUploadedPDFKeepsOriginalBytesInParts(t *testing.T) {
+	service, _ := newTestService(t)
+	data := syntheticPDF(t, 60, 620)
+	job := uploadAsChunks(t, service, "期中复习.pdf", data, "")
+	material := dshMap(dshMap(dshMap(job["job"])["result"])["material"])
+	id := dshString(material, "id")
+
+	status := dshObject(t, service, "material/original-status", map[string]any{"id": id})
+	original := dshMap(status["original"])
+	if dshInt(original, "bytes") != len(data) || dshString(original, "mime") != "application/pdf" {
+		t.Fatalf("original-status = %#v", status)
+	}
+	if dshString(original, "sha256") == "" {
+		t.Fatalf("original-status has no sha256: %#v", status)
+	}
+	places := dshObject(t, service, "material/places", map[string]any{"id": id})
+	if dshString(places, "unit") != "page" || dshInt(places, "count") != 60 {
+		t.Fatalf("material/places = %#v", places)
+	}
+	if dshMap(places["original"]) == nil || dshString(dshMap(places["original"]), "mime") != "application/pdf" {
+		t.Fatalf("material/places lost original metadata: %#v", places)
+	}
+
+	// Read every part the way pdf.js' range transport does and join them.
+	var assembled []byte
+	from := 0
+	requests := 0
+	for from < len(data) {
+		part := dshObject(t, service, "material/original-part", map[string]any{"id": id, "from": from, "to": from + originalPartDefault})
+		if dshInt(part, "total") != len(data) || dshString(part, "mime") != "application/pdf" {
+			t.Fatalf("part metadata = %#v", part)
+		}
+		chunk, decodeErr := dshDecodeBase64(dshString(part, "data"))
+		if decodeErr != nil {
+			t.Fatalf("part %d is not valid base64: %v", requests, decodeErr)
+		}
+		// A part response must stay well under the 4 MB limit so its base64
+		// response fits a single gateway message.
+		if len(chunk) > originalPartMax || len(chunk) > 4<<20 {
+			t.Fatalf("part %d is %d bytes, want at most %d", requests, len(chunk), originalPartMax)
+		}
+		if dshInt(part, "from") != from || dshInt(part, "to") != from+len(chunk) {
+			t.Fatalf("part %d range = %v..%v, want %d..%d", requests, part["from"], part["to"], from, from+len(chunk))
+		}
+		assembled = append(assembled, chunk...)
+		from += len(chunk)
+		requests++
+		if requests > 64 {
+			t.Fatal("original-part loop did not make progress")
+		}
+	}
+	if requests < 2 {
+		t.Fatalf("synthetic PDF was read in %d part(s); want several parts to exercise slicing", requests)
+	}
+	if !bytes.Equal(assembled, data) {
+		t.Fatalf("assembled original differs: got %d bytes, want %d", len(assembled), len(data))
+	}
+	// A request past the end is empty, not an error.
+	beyond := dshObject(t, service, "material/original-part", map[string]any{"id": id, "from": len(data) + 10, "to": len(data) + 20})
+	if dshString(beyond, "data") != "" {
+		t.Fatalf("part past the end returned data: %#v", beyond)
+	}
+	// An oversized range is clamped to originalPartMax.
+	clamped := dshObject(t, service, "material/original-part", map[string]any{"id": id, "from": 0, "to": len(data) + 100})
+	if len(dshString(clamped, "data")) == 0 || dshInt(clamped, "to")-dshInt(clamped, "from") > originalPartMax {
+		t.Fatalf("oversized range was not clamped: %#v", clamped["to"])
+	}
+}
+
+// Dropping the kept original removes it from places and from disk; the
+// material's text stays. Giving the PDF back (chunked, mode "original")
+// restores it under the same material id.
+func TestDropAndAttachOriginalByChunks(t *testing.T) {
+	service, _ := newTestService(t)
+	data := syntheticPDF(t, 18, 900)
+	if len(data) <= 1<<20 {
+		t.Fatalf("synthetic PDF is %d bytes, want more than 1 MiB", len(data))
+	}
+	job := uploadAsChunks(t, service, "方程练习.pdf", data, "")
+	material := dshMap(dshMap(dshMap(job["job"])["result"])["material"])
+	id := dshString(material, "id")
+
+	dropped := dshObject(t, service, "material/drop-original", map[string]any{"id": id})
+	if dshMap(dshMap(dropped["material"])["original"]) != nil {
+		t.Fatalf("drop-original kept the original: %#v", dropped)
+	}
+	places := dshObject(t, service, "material/places", map[string]any{"id": id})
+	if places["original"] != nil {
+		t.Fatalf("places still reports an original after drop: %#v", places)
+	}
+	gone := dshObject(t, service, "material/original-part", map[string]any{"id": id, "from": 0, "to": 100})
+	if dshString(gone, "data") != "" {
+		t.Fatalf("dropped original still readable: %#v", gone)
+	}
+
+	// Give it back the way the app does: begin(mode=original), chunks, commit.
+	begin := dshObject(t, service, "upload/begin", map[string]any{"mode": "original", "materialId": id, "name": "方程练习.pdf", "size": len(data), "chunkBytes": uploadMaxChunkBytes})
+	if dshString(begin, "uploadId") == "" {
+		t.Fatalf("begin = %#v", begin)
+	}
+	uploadID := dshString(begin, "uploadId")
+	count, chunkBytes := dshInt(begin, "chunkCount"), dshInt(begin, "chunkBytes")
+	for index := 0; index < count; index++ {
+		start := index * chunkBytes
+		end := start + chunkBytes
+		if end > len(data) {
+			end = len(data)
+		}
+		dshObject(t, service, "upload/chunk", map[string]any{"uploadId": uploadID, "index": index, "base64": base64.StdEncoding.EncodeToString(data[start:end])})
+	}
+	attached := dshObject(t, service, "upload/commit", map[string]any{"uploadId": uploadID})
+	done := dshMap(attached["job"])
+	if dshString(done, "status") != "done" {
+		t.Fatalf("attach commit = %#v", attached)
+	}
+	recovered := dshMap(dshMap(done["result"])["material"])
+	if dshString(recovered, "id") != id {
+		t.Fatalf("attach changed the material id: %v -> %v", id, recovered["id"])
+	}
+	if dshMap(recovered["original"]) == nil {
+		t.Fatalf("attach did not restore original metadata: %#v", recovered)
+	}
+	places = dshObject(t, service, "material/places", map[string]any{"id": id})
+	if dshMap(places["original"]) == nil || dshInt(places, "count") != 18 {
+		t.Fatalf("places after attach = %#v", places)
+	}
+	first := dshObject(t, service, "material/original-part", map[string]any{"id": id, "from": 0, "to": 16})
+	head, _ := dshDecodeBase64(dshString(first, "data"))
+	if !bytes.Equal(head, data[:16]) {
+		t.Fatalf("restored original head = %q, want %q", head, data[:16])
+	}
+
+	// A different-sized book is refused, and the refusal leaves the staging
+	// session abortable without touching the material.
+	other := syntheticPDF(t, 5, 10)
+	badBegin := dshObject(t, service, "upload/begin", map[string]any{"mode": "original", "materialId": id, "name": "别的.pdf", "size": len(other), "chunkBytes": uploadMaxChunkBytes})
+	badID := dshString(badBegin, "uploadId")
+	dshObject(t, service, "upload/chunk", map[string]any{"uploadId": badID, "index": 0, "base64": base64.StdEncoding.EncodeToString(other)})
+	bad := callDSH(t, service, "upload/commit", map[string]any{"uploadId": badID})
+	if bad["ok"] == true {
+		t.Fatalf("a 5-page PDF replaced an 18-page original: %#v", bad)
+	}
+	if code := dshString(dshMap(bad["error"]), "code"); !strings.Contains(code, "original-pages") {
+		t.Fatalf("wrong-book error = %#v", bad["error"])
+	}
+	dshObject(t, service, "upload/abort", map[string]any{"uploadId": badID})
+}
+
+// Kept originals survive a restart (a new Store/Service over the same data
+// directory), and remain readable through material/original-part.
+func TestOriginalSurvivesRestart(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "teacher.db")
+	store, err := storage.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := New(store)
+	data := syntheticPDF(t, 3, 20)
+	job := uploadAsChunks(t, service, "重启.pdf", data, "")
+	material := dshMap(dshMap(dshMap(job["job"])["result"])["material"])
+	id := dshString(material, "id")
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := storage.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	second := New(reopened)
+	places := dshObject(t, second, "material/places", map[string]any{"id": id})
+	if dshMap(places["original"]) == nil {
+		t.Fatalf("original lost after restart: %#v", places)
+	}
+	part := dshObject(t, second, "material/original-part", map[string]any{"id": id, "from": 0, "to": len(data)})
+	got, _ := dshDecodeBase64(dshString(part, "data"))
+	if !bytes.Equal(got, data) {
+		t.Fatalf("original bytes after restart differ: got %d, want %d", len(got), len(data))
+	}
+}
+
+// Removing a material also removes its kept original file.
+func TestRemoveMaterialDeletesOriginalFile(t *testing.T) {
+	service, _ := newTestService(t)
+	data := syntheticPDF(t, 2, 10)
+	job := uploadAsChunks(t, service, "删除.pdf", data, "")
+	material := dshMap(dshMap(dshMap(job["job"])["result"])["material"])
+	id := dshString(material, "id")
+	goID, err := service.resolveMaterialID(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := service.store.MaterialOriginalPath(goID)
+	if _, statErr := os.Stat(path); statErr != nil {
+		t.Fatalf("original file missing before remove: %v", statErr)
+	}
+	dshObject(t, service, "material/remove", map[string]any{"id": id})
+	if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+		t.Fatalf("original file still present after remove: %v", statErr)
+	}
+	if _, lookupErr := service.store.MaterialOriginalFor(context.Background(), goID); lookupErr == nil {
+		t.Fatal("material_originals row still present after remove")
+	}
+}
+
 var _ = json.Marshal
 var _ = storage.MaterialUpload{}

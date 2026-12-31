@@ -40,6 +40,9 @@ func (s *Service) materialPlacesFor(ctx context.Context, record storage.Material
 		if view.Count < 1 {
 			view.Count = 1
 		}
+		if original := s.originalMeta(ctx, record.ID); original != nil {
+			view.Original = original
+		}
 	case record.Kind == "pptx":
 		view.Unit = "slide"
 		chunks := dshMaterialChunks(record.Content)
@@ -95,12 +98,19 @@ func (s *Service) dshMaterialPlaces(ctx context.Context, payload map[string]any)
 		return nil, err
 	}
 	_ = pages
-	return map[string]any{
+	result := map[string]any{
 		"id": dshID("material", record.ID), "title": record.Title, "kind": record.Kind,
 		"unit": view.Unit, "count": view.Count, "labels": view.Labels, "starts": view.Starts,
-		"titles": view.Titles, "original": view.Original, "pdfjs": nil,
-	}, nil
+		"titles": view.Titles, "original": view.Original, "pdfjs": pdfjsVersion,
+	}
+	if view.Original == nil {
+		result["pdfjs"] = nil
+	}
+	return result, nil
 }
+
+// pdfjsVersion is the pdf.js bundled in the app view (frontend/public/pdfjs).
+const pdfjsVersion = "4.10.38"
 
 func (s *Service) dshMaterialPlaceText(ctx context.Context, payload map[string]any) (any, error) {
 	id, err := dshRequireID(payload, "id", "资料")

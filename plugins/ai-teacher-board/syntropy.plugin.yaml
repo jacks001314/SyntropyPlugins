@@ -1,6 +1,6 @@
 schemaVersion: syntropy.plugin/v2
 id: syntropy.ai-teacher-board
-version: 0.5.3
+version: 0.5.4
 publisher: syntropy
 displayName: AI 教师黑板
 icon: icon.svg
@@ -349,4 +349,4 @@ permissions:
 data:
   mode: node-local
   singleWriter: true
-  schemaVersion: 10
+  schemaVersion: 11

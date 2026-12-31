@@ -49,10 +49,12 @@ export const PageView = forwardRef(function PageView({ places, target, books = [
   const [failed, setFailed] = useState(null)
   const [attempt, setAttempt] = useState(0)
   const [refused, setRefused] = useState(null)
+  const [fallback, setFallback] = useState(null)
   const book = useRef(null)
   const there = places.value?.id === target.materialId ? places.value : null
   const place = there ? placeOf(there, target) : 1
-  // No file blob can be rendered here, so the page's text is the page.
+  // A kept PDF original is drawn by pdf.js inside this view; when the host
+  // has no original, or drawing failed, the page's text is shown instead.
   const drawn = Boolean(there?.original) && !failed
   const textOnly = Boolean(there) && !drawn
   useEffect(() => { setFailed(null); setRefused(null) }, [target.materialId])
@@ -92,14 +94,19 @@ export const PageView = forwardRef(function PageView({ places, target, books = [
     {!there ? places.error ? <div className="aha-pagesNote"><ErrorLine error={places.error} /></div> : <div className="aha-pagesNote"><Spinner label={t('loading')} /></div> : null}
     {there?.original && failed ? <div className="aha-pagesNote">
       <span>{t('pageDrawFailed')}</span>
-      <button type="button" className="aha-btn" data-size="sm" onClick={() => { setFailed(null); setAttempt(value => value + 1); places.reload() }}>{t('retry')}</button>
+      <button type="button" className="aha-btn" data-size="sm" onClick={() => { setFailed(null); setFallback(null); setAttempt(value => value + 1); places.reload() }}>{t('retry')}</button>
+      {there.unit === 'page' ? <button type="button" className="aha-btn" data-size="sm" data-kind="ghost" onClick={() => setFallback(true)}>{t('readAsText')}</button> : null}
     </div> : null}
     {there && textOnly ? <div className="aha-pagesNote">
       <span>{t(there.original ? 'textOnlyOriginal' : 'textOnly')}</span>
-      {there.unit === 'page' ? <AttachOriginal id={there.id} onError={setRefused} onDone={() => { setFailed(null); places.reload() }} /> : null}
+      {there.unit === 'page' ? <AttachOriginal id={there.id} onError={setRefused} onDone={() => { setFailed(null); setFallback(null); places.reload() }} /> : null}
       <ErrorLine error={refused} />
     </div> : null}
-    {there ? !drawn ? <PlaceText id={there.id} place={place} unit={there.unit} quote={target.quote} asks={asks} />
+    {there && drawn && fallback ? <div className="aha-pagesNote">
+      <span>{t('textFallbackNote')}</span>
+      <button type="button" className="aha-btn" data-size="sm" onClick={() => { setFallback(null); setFailed(null); setAttempt(value => value + 1) }}>{t('retry')}</button>
+    </div> : null}
+    {there ? (!drawn || fallback) ? <PlaceText id={there.id} place={place} unit={there.unit} quote={target.quote} asks={asks} />
       : there.unit === 'picture' ? <div className="aha-pageFrame"><img className="aha-pagePhoto" src={photoUrl(there.id)} alt={there.title} style={{ width: `${zoom * 100}%` }} onError={() => fail(new Error('The photo could not be shown'))} /></div>
         : <BookPage key={`${there.id}:${there.original.bytes}:${attempt}`} book={book} material={there} place={place} zoom={zoom} quote={target.quote} asks={asks} onFailed={fail} /> : null}
   </section>
@@ -130,7 +137,7 @@ function PlaceField({ places, place, onTurn }) {
 // The page itself. The file opens once for all of its pages; book: a ref to
 // it, for the picture that goes with a question.
 function BookPage({ book, material, place, zoom, quote, asks, onFailed }) {
-  const { t } = useApp()
+  const { api, t } = useApp()
   const frame = useRef(null)
   useAskable(frame, asks)
   const sheet = useRef(null)
@@ -144,7 +151,7 @@ function BookPage({ book, material, place, zoom, quote, asks, onFailed }) {
   useEffect(() => {
     let live = true
     let mine = null
-    openBook({ id: material.id, bytes: material.original.bytes, version: material.pdfjs }).then(value => {
+    openBook({ id: material.id, bytes: material.original.bytes, api, t }).then(value => {
       mine = value
       if (!live) return value.close()
       book.current = value
