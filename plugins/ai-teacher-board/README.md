@@ -1,9 +1,19 @@
-# AI 教师黑板 0.5.2
+# AI 教师黑板 0.5.3
 
 AI 教师黑板是一款独立长期运行的 V2 插件应用。它把结构化教学内容变成可播放的板书课堂，并持久保存课程蓝图、检查答案、概念掌握度、错题、练习、闪卡、学习计划与学员画像。当前版本对齐 [dsh-aha-tutor](https://github.com/BaronCyrus/dsh-aha-tutor) 的核心学习路径。
 
 V0.3.0 起，插件拥有自己的 HTML 应用页面、自己的对话区、自己的 SQLite 数据库与自己的消息处理。它不再注入宿主 ShadowRoot，不再导出 `mount(context)`，也不再向某个任务绑定的 Agent 派发消息。
 
+
+## 0.5.3 PDF 上传与资料阅读（Issue #43）
+
+本版本修复了上传 PDF 时报「连不上 DSH」的问题，并让 PDF 真正可读、可检索、可引用：
+
+- **分片上传，突破平台单次 1 MiB 限制**：平台网关对单次 `teacher.dsh` 的 `params` 有 1 MiB 上限，原先整份文件转 base64 放进一次 `material/upload`，超过约 750 KB 的 PDF 都会被拒。现在前端按 512 KiB 分片（base64 约 683 KB），依次调用 `upload/begin` → `upload/chunk` → `upload/commit`；插件端把分块暂存在数据目录 `uploads/<id>/`，在 SQLite `material_uploads` 记录已收分块，支持重发同一分块（幂等）、断点续传（进程重启后可继续），提交时按序拼回原始字节再走同一套入库流程。整份文件上限 200 MB，提交时会核对每一块的字节数，缺块或大小不符会给出明确提示。保留一次性 `material/upload` 以兼容旧页面。
+- **PDF 正文按页解析**：新增纯 Go 的 PDF 文字层抽取（`pdf_extract.go`），逐页读取、清理控制字符，页数与每页正文写入新表 `material_pages`（schema 10），全部正文同时写入 `materials.content`，因此资料库的预览、全文搜索、学习工具和课程备课提示词都能直接用上 PDF 内容。与原版 aha-tutor 的分工一致：文件自带的文字由本机读取，模型不参与「认字」；页面没有文字（扫描件）时给出明确提示（`scan-needs-vision`），不会把占位符当成正文。
+- **资料阅读器可用**：`material/places`、`material/place-text`、`material/books`、`material/locate` 不再返回空值：PDF 按页、其他文档按段落返回内容，教材页码可点击打开对应页并标记引用。没有 pdf.js 和原件文件时，页面阅读器直接显示该页文字并说明原因；`material/attach-original` 用同一份 PDF 重新读取文本，`material/drop-original` 如实返回当前资料。
+- **错误不再误报「连不上 DSH」**：桥接层识别 `payload_too_large`、超时、会话失效与取消，分别给出中文提示；真正的连接失败仍显示连不上 DSH。
+- 新增 `dsh_upload_test.go`：覆盖分块重组、重发幂等、缺块拒绝、超限拒绝、重启续传、取消清理，以及大于 1 MiB 的合成 PDF 与真实 PDF 的逐页解析、按页阅读与全文搜索。
 
 ## 0.5.2 教学流程对齐与稳定性
 
@@ -61,7 +71,7 @@ V0.3.0 起，插件拥有自己的 HTML 应用页面、自己的对话区、自�
 SYNTROPY_PLUGIN_DATA_DIR/teacher.db
 ```
 
-数据库 schema 为 9。从 0.1.x/0.2.x 打开旧数据库时会自动添加课程、练习、闪卡、画像、请求表与 `chat_messages` 表；0.3.0 的 schema 3 会原地升级到 4，为对话消息补上单调插入序号，并为既有讲次补上课程关联字段。
+数据库 schema 为 10。从 0.1.x/0.2.x 打开旧数据库时会自动添加课程、练习、闪卡、画像、请求表与 `chat_messages` 表；0.3.0 的 schema 3 会原地升级到 4，为对话消息补上单调插入序号，并为既有讲次补上课程关联字段；0.5.3 的 schema 10 新增 `material_pages`（PDF 逐页正文）与 `material_uploads`（分片上传暂存）。
 
 插件使用 WAL、外键、busy timeout 和单写者约束。课程、练习、闪卡、课堂数据与插件对话写入同一个长期保存的数据目录。
 
@@ -112,7 +122,7 @@ node tools/plugins.mjs build
 构建产物位于：
 
 ```text
-dist/ai-teacher-board-0.5.2.syp
+dist/ai-teacher-board-0.5.3.syp
 ```
 
 ## 方法

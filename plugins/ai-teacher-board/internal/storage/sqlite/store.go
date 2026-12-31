@@ -16,7 +16,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const SchemaVersion = 9
+const SchemaVersion = 10
 
 var (
 	ErrNotFound            = errors.New("record not found")
@@ -26,7 +26,8 @@ var (
 )
 
 type Store struct {
-	db *sql.DB
+	db  *sql.DB
+	dir string
 }
 
 type queryer interface {
@@ -88,7 +89,7 @@ func Open(path string) (*Store, error) {
 	}
 	database.SetMaxOpenConns(1)
 	database.SetMaxIdleConns(1)
-	store := &Store{db: database}
+	store := &Store{db: database, dir: filepath.Dir(absolute)}
 	if err := store.migrate(context.Background()); err != nil {
 		_ = database.Close()
 		return nil, err
@@ -608,7 +609,51 @@ func (s *Store) migrate(ctx context.Context) error {
 			return err
 		}
 	}
+	if version < 10 {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		statements := []string{
+			`CREATE TABLE IF NOT EXISTS material_pages (
+				material_id TEXT NOT NULL,
+				page_no INTEGER NOT NULL,
+				text TEXT NOT NULL,
+				PRIMARY KEY (material_id, page_no)
+			)`,
+			`CREATE TABLE IF NOT EXISTS material_uploads (
+				id TEXT PRIMARY KEY,
+				name TEXT NOT NULL,
+				folder_id TEXT NOT NULL DEFAULT '',
+				size_bytes INTEGER NOT NULL,
+				chunk_count INTEGER NOT NULL,
+				chunk_bytes INTEGER NOT NULL,
+				received_mask TEXT NOT NULL DEFAULT '',
+				created_at_ns INTEGER NOT NULL,
+				updated_at_ns INTEGER NOT NULL
+			)`,
+			`UPDATE schema_meta SET version=10 WHERE singleton=1`,
+		}
+		for _, statement := range statements {
+			if _, err := tx.ExecContext(ctx, statement); err != nil {
+				return fmt.Errorf("migrate teacher database to version 10: %w", err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// DataDir is the directory that holds the database. The plugin keeps other
+// durable files beside it (for example upload staging areas).
+func (s *Store) DataDir() string {
+	if s == nil {
+		return ""
+	}
+	return s.dir
 }
 
 func (s *Store) Close() error {

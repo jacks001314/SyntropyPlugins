@@ -1,6 +1,8 @@
-// PDF rendering is not available in the Syntropy plugin app bridge yet.
-// These stubs preserve the existing UI contract and fail clearly when a
-// caller asks for an original PDF file or pdf.js.
+// The Syntropy plugin app has no pdf.js and keeps no PDF file blobs. The host
+// reads a PDF's text layer page by page when it is uploaded (material_pages),
+// and the reader shows that text instead: openBook resolves to a book object
+// whose pages are text-only, so PageView draws the page's words rather than a
+// canvas. Callers that need an original file or pdf.js still fail clearly.
 
 import { printedBox, quoteSpots, widerBox } from '../core/pages.js'
 
@@ -37,7 +39,21 @@ const newCanvas = (width, height) => Object.assign(document.createElement('canva
 
 // A PDF of the library, open. id: the material's; bytes: the size of its
 // file; version: the pdf.js the host has. Nothing is drawn yet: see draw.
+//
+// On this platform a book is always text-only. The host keeps the page texts
+// (material/place-text) and no file blob, so openBook reports textOnly: true
+// and the reader shows the words of the page instead of a rendered page.
 export async function openBook({ id, bytes, version }) {
+  return {
+    pages: 0,
+    textOnly: true,
+    draw: async () => { throw UNAVAILABLE },
+    picture: async () => null,
+    close: () => undefined,
+  }
+}
+
+async function openRenderedBook({ id, bytes, version }) {
   const { pdfjs, worker, address } = await loadPdfjs(version)
   const closing = new AbortController()
   let lost

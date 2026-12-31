@@ -23,7 +23,7 @@ import (
 
 const (
 	PluginID       = "syntropy.ai-teacher-board"
-	DefaultVersion = "0.5.2"
+	DefaultVersion = "0.5.3"
 )
 
 var Version = runtimeVersion(os.Getenv("SYNTROPY_PLUGIN_VERSION"))
@@ -134,6 +134,7 @@ type Service struct {
 	jobMu      sync.Mutex
 	compatMu   sync.Mutex
 	activeJobs map[string]*activeJob
+	uploadMu   sync.Mutex
 }
 
 func New(store *storage.Store) *Service {

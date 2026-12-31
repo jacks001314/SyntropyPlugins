@@ -384,6 +384,9 @@ func (s *Store) ListMaterials(ctx context.Context) ([]MaterialRecord, error) {
 }
 
 func (s *Store) DeleteMaterial(ctx context.Context, id string) error {
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM material_pages WHERE material_id=?`, id); err != nil {
+		return err
+	}
 	result, err := s.db.ExecContext(ctx, `DELETE FROM materials WHERE id=?`, id)
 	if err != nil {
 		return err
@@ -396,4 +399,63 @@ func (s *Store) DeleteMaterial(ctx context.Context, id string) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+// MaterialPage is one page of text read from a paged document (a PDF): the
+// library keeps it so the reader can open a page and lessons can cite one.
+type MaterialPage struct {
+	Page int    `json:"page"`
+	Text string `json:"text"`
+}
+
+// ReplaceMaterialPages stores the full page texts of a material. The rendered
+// text of all pages is also written to materials.content so search, digests
+// and lesson prompts that read the content keep working unchanged.
+func (s *Store) ReplaceMaterialPages(ctx context.Context, materialID string, pages []MaterialPage, content string, now time.Time) error {
+	if strings.TrimSpace(materialID) == "" {
+		return ErrNotFound
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM material_pages WHERE material_id=?`, materialID); err != nil {
+		return err
+	}
+	for _, page := range pages {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO material_pages(material_id,page_no,text) VALUES(?,?,?)`, materialID, page.Page, page.Text); err != nil {
+			return err
+		}
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE materials SET content=?,pages=?,updated_at_ns=? WHERE id=?`, content, len(pages), now.UnixNano(), materialID)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected != 1 {
+		return ErrNotFound
+	}
+	return tx.Commit()
+}
+
+// ListMaterialPages returns the stored page texts in page order.
+func (s *Store) ListMaterialPages(ctx context.Context, materialID string) ([]MaterialPage, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT page_no,text FROM material_pages WHERE material_id=? ORDER BY page_no`, materialID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := make([]MaterialPage, 0)
+	for rows.Next() {
+		var page MaterialPage
+		if err := rows.Scan(&page.Page, &page.Text); err != nil {
+			return nil, err
+		}
+		result = append(result, page)
+	}
+	return result, rows.Err()
 }

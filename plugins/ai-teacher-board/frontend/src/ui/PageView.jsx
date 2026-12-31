@@ -52,7 +52,9 @@ export const PageView = forwardRef(function PageView({ places, target, books = [
   const book = useRef(null)
   const there = places.value?.id === target.materialId ? places.value : null
   const place = there ? placeOf(there, target) : 1
+  // No file blob can be rendered here, so the page's text is the page.
   const drawn = Boolean(there?.original) && !failed
+  const textOnly = Boolean(there) && !drawn
   useEffect(() => { setFailed(null); setRefused(null) }, [target.materialId])
   // A file deleted meanwhile: the material is asked for again, and offers to
   // take the file back.
@@ -92,9 +94,9 @@ export const PageView = forwardRef(function PageView({ places, target, books = [
       <span>{t('pageDrawFailed')}</span>
       <button type="button" className="aha-btn" data-size="sm" onClick={() => { setFailed(null); setAttempt(value => value + 1); places.reload() }}>{t('retry')}</button>
     </div> : null}
-    {there && !there.original && there.unit === 'page' ? <div className="aha-pagesNote">
-      <span>{t('originalMissing')}</span>
-      <AttachOriginal id={there.id} onError={setRefused} onDone={() => { setFailed(null); places.reload() }} />
+    {there && textOnly ? <div className="aha-pagesNote">
+      <span>{t(there.original ? 'textOnlyOriginal' : 'textOnly')}</span>
+      {there.unit === 'page' ? <AttachOriginal id={there.id} onError={setRefused} onDone={() => { setFailed(null); places.reload() }} /> : null}
       <ErrorLine error={refused} />
     </div> : null}
     {there ? !drawn ? <PlaceText id={there.id} place={place} unit={there.unit} quote={target.quote} asks={asks} />

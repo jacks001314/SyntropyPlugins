@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useRef, useState } from 'react'
 
-import { ApiError, fileToBase64 } from './api.js'
+import { ApiError, fileToBase64, uploadFileInChunks } from './api.js'
 import { useApp, useLoad } from './hooks.js'
 import { ALL, FOLDER_FILE_LIMIT, foldersFromInput, inView, knownView, planFolder, readDrop, shortList, UNFILED, UPLOAD_ACCEPT, viewCounts } from './folders.js'
 import { Icon } from './icons.jsx'
@@ -159,10 +159,11 @@ export function useMaterialUpload() {
       setProgress(null)
     }
   }
-  // Files are sent as base64 through the platform app bridge.
+  // The platform app bridge caps one request at 1 MiB, so a file goes up in
+  // chunks (upload/begin -> upload/chunk -> upload/commit); the host joins
+  // them and reads the document. Small plain files use the same path.
   async function sendFile(file, { name = file.name, folderId = null } = {}) {
-    const base64 = await fileToBase64(file)
-    return (await follow(await api.call('material/upload', { name, base64, folderId }))).material
+    return await uploadFileInChunks(api, file, { name, folderId })
   }
 
   async function upload(files, { folderId = null } = {}) {

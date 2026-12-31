@@ -4,6 +4,7 @@ go 1.26.11
 
 require (
 	github.com/jacks001314/SyntropyPlugins/sdk/plugin-go v0.1.0
+	github.com/ledongthuc/pdf v0.0.0-20220302134840-0c2507a12d80
 	modernc.org/sqlite v1.57.0
 )
 

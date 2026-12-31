@@ -83,6 +83,57 @@ export function fileToBase64(file) {
   })
 }
 
+// The platform app bridge caps one teacher.dsh request at 1 MiB, so a file is
+// sent as several base64 chunks instead of one call. Each chunk stays far
+// below the cap after JSON quoting: 512 KiB of bytes -> 683 KiB of base64.
+export const UPLOAD_CHUNK_BYTES = 512 * 1024
+export const UPLOAD_MAX_BYTES = 200 * 1024 * 1024
+
+function base64OfBlob(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onerror = () => reject(reader.error ?? new Error('read failed'))
+    reader.onload = () => {
+      const result = String(reader.result ?? '')
+      resolve(result.slice(result.indexOf(',') + 1))
+    }
+    reader.readAsDataURL(blob)
+  })
+}
+
+// Send a file through the chunked upload endpoints (upload/begin ->
+// upload/chunk * N -> upload/commit) and resolve with the material. Falls
+// back to the one-shot material/upload when the host advertises no chunked
+// endpoints, so an older plugin build still works with this page.
+export async function uploadFileInChunks(api, file, { name = file.name, folderId = null } = {}) {
+  if (!file || !file.size) throw new ApiError('invalid', '文件是空的，传不上来')
+  if (file.size > UPLOAD_MAX_BYTES) throw new ApiError('too-large', 'The file is larger than 200 MB')
+  let begin
+  try {
+    begin = await api.call('upload/begin', { name, size: file.size, chunkBytes: UPLOAD_CHUNK_BYTES, folderId })
+  } catch (failure) {
+    if (failure?.code === 'aha-tutor/unsupported' || failure?.code === 'unsupported') {
+      return (await api.follow(await api.call('material/upload', { name, base64: await fileToBase64(file), folderId }))).material
+    }
+    throw failure
+  }
+  const uploadId = begin.uploadId
+  const chunkCount = begin.chunkCount
+  const chunkBytes = begin.chunkBytes
+  try {
+    for (let index = 0; index < chunkCount; index += 1) {
+      const start = index * chunkBytes
+      const end = Math.min(file.size, start + chunkBytes)
+      const base64 = await base64OfBlob(file.slice(start, end))
+      await api.call('upload/chunk', { uploadId, index, base64 })
+    }
+  } catch (failure) {
+    await api.call('upload/abort', { uploadId }).catch(() => undefined)
+    throw failure
+  }
+  return (await api.follow(await api.call('upload/commit', { uploadId }))).material
+}
+
 // A learner-visible title as a download name: no path separators or
 // characters Windows refuses, at most 60 characters.
 export function downloadName(title, fallback = 'aha') {
