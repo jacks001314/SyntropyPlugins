@@ -1,9 +1,19 @@
-# AI 教师黑板 0.5.0
+# AI 教师黑板 0.5.1
 
 AI 教师黑板是一款独立长期运行的 V2 插件应用。它把结构化教学内容变成可播放的板书课堂，并持久保存课程蓝图、检查答案、概念掌握度、错题、练习、闪卡、学习计划与学员画像。当前版本对齐 [dsh-aha-tutor](https://github.com/BaronCyrus/dsh-aha-tutor) 的核心学习路径。
 
 V0.3.0 起，插件拥有自己的 HTML 应用页面、自己的对话区、自己的 SQLite 数据库与自己的消息处理。它不再注入宿主 ShadowRoot，不再导出 `mount(context)`，也不再向某个任务绑定的 Agent 派发消息。
 
+
+## 0.5.1 教学流程对齐与稳定性
+
+本版本按「一元一次方程」课程走完整教学流程后，修复了影响对齐的四处问题（Issue #41）：
+
+- **课程进度与掌握度不再串课**：大纲条目（`ol-1-1-1`）和概念（`cpt-001`）原先按位置生成，多门课的前几讲会映射到同一个 DSH id，导致一门课勾选完成、答对随堂题后，其他课程也显示已完成、拿到同一份掌握度。现在所有对外暴露和存储的 DSH id 都带课程作用域前缀（`dsh_scope.go`），完成标记、学习位置、掌握度、错题与练习集都按课程隔离；旧版裸 id 的完成记录不再被误用。
+- **确认课程（`course/confirm`）成为真实的后台任务**：与 DSH 一致，确认时按「项目说明 → 第一单元各讲练习」分阶段推进并持续报告 `done/total`，可取消，进程重启后可从 `job/resume` 续跑；完成时才把课程标记为 `ready`。项目说明会补全 brief、里程碑与评分标准；第一单元每讲由模型生成 5 道练习并写入 `practice_sets`，`course/get` 的 `ready.practice` 随之返回这些讲次。无大纲的课程（如未展开的系统课骨架）会被拒绝并提示先生成蓝图。
+- **课堂随堂题真正写入学习数据**：在黑板课堂答对或答错随堂检查，现在会进入 `concept_mastery` 与 `mistakes`（通过新增的 `RecordLessonCheck`），不再只记一条 compat evidence。练习/测验/专项题作答也会按课程作用域的概念 id 落到同一份掌握度和错题本。`lesson/record` 响应里的 `mastery` 与 `recommendation` 只统计本课程的概念。
+- **`ready.practice` 与练习集查找一致**：`lesson/practice`、`unit/quiz`、`concept/drill` 与 `lesson/record` 统一按课程作用域 id 和已关联课堂 id 查找练习集，首次生成与再次打开返回同一个集合，重启后仍能命中。
+- 修复 `course/confirm` 首次生成练习时返回结构与前端期望不符（`value.quiz ?? value.sets?.[lessonId] ?? value.practice`）的问题。
 
 ## 0.5.0 对齐 DSH 的变化
 
@@ -101,7 +111,7 @@ node tools/plugins.mjs build
 构建产物位于：
 
 ```text
-dist/ai-teacher-board-0.5.0.syp
+dist/ai-teacher-board-0.5.1.syp
 ```
 
 ## 方法
