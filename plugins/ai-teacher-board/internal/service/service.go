@@ -23,7 +23,7 @@ import (
 
 const (
 	PluginID       = "syntropy.ai-teacher-board"
-	DefaultVersion = "0.5.1"
+	DefaultVersion = "0.5.2"
 )
 
 var Version = runtimeVersion(os.Getenv("SYNTROPY_PLUGIN_VERSION"))

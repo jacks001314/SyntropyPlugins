@@ -1,11 +1,11 @@
-# AI 教师黑板 0.5.1
+# AI 教师黑板 0.5.2
 
 AI 教师黑板是一款独立长期运行的 V2 插件应用。它把结构化教学内容变成可播放的板书课堂，并持久保存课程蓝图、检查答案、概念掌握度、错题、练习、闪卡、学习计划与学员画像。当前版本对齐 [dsh-aha-tutor](https://github.com/BaronCyrus/dsh-aha-tutor) 的核心学习路径。
 
 V0.3.0 起，插件拥有自己的 HTML 应用页面、自己的对话区、自己的 SQLite 数据库与自己的消息处理。它不再注入宿主 ShadowRoot，不再导出 `mount(context)`，也不再向某个任务绑定的 Agent 派发消息。
 
 
-## 0.5.1 教学流程对齐与稳定性
+## 0.5.2 教学流程对齐与稳定性
 
 本版本按「一元一次方程」课程走完整教学流程后，修复了影响对齐的四处问题（Issue #41）：
 
@@ -14,6 +14,7 @@ V0.3.0 起，插件拥有自己的 HTML 应用页面、自己的对话区、自�
 - **课堂随堂题真正写入学习数据**：在黑板课堂答对或答错随堂检查，现在会进入 `concept_mastery` 与 `mistakes`（通过新增的 `RecordLessonCheck`），不再只记一条 compat evidence。练习/测验/专项题作答也会按课程作用域的概念 id 落到同一份掌握度和错题本。`lesson/record` 响应里的 `mastery` 与 `recommendation` 只统计本课程的概念。
 - **`ready.practice` 与练习集查找一致**：`lesson/practice`、`unit/quiz`、`concept/drill` 与 `lesson/record` 统一按课程作用域 id 和已关联课堂 id 查找练习集，首次生成与再次打开返回同一个集合，重启后仍能命中。
 - 修复 `course/confirm` 首次生成练习时返回结构与前端期望不符（`value.quiz ?? value.sets?.[lessonId] ?? value.practice`）的问题。
+- **未备课讲次的练习作答不再丢失**：`course/confirm` 会为第一单元的讲次提前生成练习集，此时讲次还没有白板课堂（没有 `lessons` 行）。此前给这类讲次的练习答错时，错题写入 `mistakes` 触发外键失败并回滚整个事务，作答与掌握度一起丢失。现在与 Go 练习路径一致：未关联课堂的练习集按独立练习处理，作答与掌握度照常记录，错题只在该讲备好课堂后才进入错题本。
 
 ## 0.5.0 对齐 DSH 的变化
 
@@ -111,7 +112,7 @@ node tools/plugins.mjs build
 构建产物位于：
 
 ```text
-dist/ai-teacher-board-0.5.1.syp
+dist/ai-teacher-board-0.5.2.syp
 ```
 
 ## 方法
