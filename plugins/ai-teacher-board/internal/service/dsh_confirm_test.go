@@ -338,3 +338,76 @@ func TestDSHBoardCheckRecordWritesMasteryAndMistakes(t *testing.T) {
 		t.Fatalf("mastery attempts = %d, want 2", statesAfter[0].Attempts)
 	}
 }
+
+func TestDSHPracticeAnswerOnOutlineOnlyLessonRecordsMastery(t *testing.T) {
+	service, _ := newTestService(t)
+	ctx := context.Background()
+	// A ready course whose first lesson has never been prepared: no lessons row.
+	raw, _ := json.Marshal(map[string]any{
+		"idempotencyKey": "practice-outline-only",
+		"course": map[string]any{
+			"title": "一元一次方程", "goal": "学会解方程", "status": "ready", "language": "zh-CN",
+			"units": []any{map[string]any{"id": "unt-1", "title": "方程", "lectures": []any{
+				map[string]any{"id": "lec-1-1", "title": "入门", "lessons": []any{
+					map[string]any{"id": "ol-1-1-1", "title": "天平与平衡", "summary": "a", "concepts": []any{map[string]any{"id": "cpt-001", "label": "相等关系"}}, "estimatedMinutes": 15},
+				}},
+			}}},
+		},
+	})
+	if _, err := service.Handle(ctx, "teacher.course_create", raw); err != nil {
+		t.Fatal(err)
+	}
+	list := dshSlice(dshValue(t, service, "course/list", map[string]any{}))
+	courseID := dshString(dshMap(list[0]), "id")
+	detail := dshObject(t, service, "course/get", map[string]any{"courseId": courseID})
+	units := dshSlice(dshMap(detail["course"])["units"])
+	lesson := dshMap(dshSlice(dshMap(dshSlice(dshMap(units[0])["lectures"])[0])["lessons"])[0])
+	lessonID := dshString(lesson, "id")
+	conceptID := dshString(dshMap(dshSlice(lesson["concepts"])[0]), "id")
+
+	// Confirm writes a set for the lesson without any board prepared.
+	installDSHHost(t, service, []string{testPracticeJSON})
+	out := dshObject(t, service, "course/confirm", map[string]any{"courseId": courseID})
+	if dshString(dshMap(out["job"]), "status") != "done" {
+		t.Fatalf("confirm job = %#v", out)
+	}
+	ready := dshSlice(dshMap(dshObject(t, service, "course/get", map[string]any{"courseId": courseID})["ready"])["practice"])
+	if len(ready) != 1 {
+		t.Fatalf("ready.practice = %#v", ready)
+	}
+	// Fetch the practice page items and answer one wrong.
+	pv := dshObject(t, service, "lesson/practice", map[string]any{"courseId": courseID, "lessonId": lessonID})
+	items := dshSlice(dshMap(pv["practice"])["items"])
+	if len(items) == 0 {
+		t.Fatalf("lesson/practice items = %#v", pv)
+	}
+	first := dshMap(items[0])
+	rec := dshObject(t, service, "lesson/record", map[string]any{
+		"courseId": courseID, "lessonId": lessonID, "conceptIds": []any{conceptID},
+		"evidence": map[string]any{"kind": "practice", "correct": false, "confidence": "sure", "score": 0},
+		"source":   map[string]any{"kind": "practice", "courseId": courseID, "lessonId": lessonID, "itemId": dshString(first, "id")},
+		"sig":      "sig-wrong-1", "response": "zzz",
+	})
+	if len(dshMap(rec["mastery"])) == 0 {
+		t.Fatalf("lesson/record mastery = %#v", rec["mastery"])
+	}
+	states, _ := service.store.ListMastery(ctx)
+	if len(states) != 1 || states[0].Attempts != 1 || states[0].Correct != 0 {
+		t.Fatalf("mastery after wrong answer on outline-only lesson = %#v", states)
+	}
+	attempts, _ := service.store.ListPracticeAttempts(ctx, "")
+	if len(attempts) != 1 || attempts[0].Correct {
+		t.Fatalf("practice attempt was lost: %#v", attempts)
+	}
+	// A correct answer on the same set also records.
+	dshObject(t, service, "lesson/record", map[string]any{
+		"courseId": courseID, "lessonId": lessonID, "conceptIds": []any{conceptID},
+		"evidence": map[string]any{"kind": "practice", "correct": true, "confidence": "sure", "score": 1},
+		"source":   map[string]any{"kind": "practice", "courseId": courseID, "lessonId": lessonID, "itemId": dshString(dshMap(items[1]), "id")},
+		"sig":      "sig-right-2", "response": "x",
+	})
+	states, _ = service.store.ListMastery(ctx)
+	if states[0].Attempts != 2 || states[0].Correct != 1 {
+		t.Fatalf("mastery after right answer = %#v", states[0])
+	}
+}

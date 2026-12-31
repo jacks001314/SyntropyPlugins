@@ -575,9 +575,17 @@ func (s *Service) dshLessonRecord(ctx context.Context, payload map[string]any) (
 					if len(itemConcepts) == 0 {
 						itemConcepts = conceptEvidence
 					}
-					lessonID := set.LessonID
-					if _, lessonValue, err := s.practiceLesson(ctx, set); err == nil {
-						lessonID = firstNonEmpty(lessonValue.ID, lessonID)
+					// Evidence rows join lessons(id): a practice set made for an
+					// outline lesson that has no prepared board yet has no lesson
+					// row to join. Passing that outline key through would fail the
+					// foreign key on a wrong answer and roll back the whole attempt
+					// (mastery included). Match the Go practice path instead: an
+					// unattached set is standalone practice, so mastery is still
+					// recorded and only the mistake join is skipped until the
+					// lesson is prepared.
+					lessonID := ""
+					if _, lessonValue, err := s.practiceLesson(ctx, set); err == nil && lessonValue.ID != "" {
+						lessonID = lessonValue.ID
 					}
 					_, saveErr := s.store.SavePracticeAttempt(ctx, storage.PracticeAttemptInput{
 						SetID: setID, LessonID: lessonID, Item: item,
