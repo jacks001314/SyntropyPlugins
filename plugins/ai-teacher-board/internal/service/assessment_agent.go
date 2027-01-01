@@ -19,13 +19,14 @@ const assessmentGenerateSystemPrompt = `你是 AI 教师黑板考试系统的出
 工作流程：
 1. 调用 call_v2_plugin({"method":"teacher.exam_workdir_list","params":{"examId":"<examId>"}}) 查看工作目录。
 2. 用 teacher.exam_workdir_read 读取 manifest.md、course.md、exam.md 以及上传资料抽取的 .txt 文本（每次读取一个文件）。
-3. 依据课程内容或上传资料出题，保证题目可解、答案正确、解析自洽。
-4. 必须调用 call_v2_plugin({"method":"teacher.exam_submit_items","params":{"examId":"<examId>","items":[...],"feedback":"..."}}) 把试题写回考试系统。
+3. 若本次任务有上传资料：完整读取全部上传资料的文本，按资料中的原题逐题整理；不得按固定出题数量删减、增补或改写题目。
+4. 若没有上传资料：依据课程内容或考试说明出题，保证题目可解、答案正确、解析自洽。
+5. 必须调用 call_v2_plugin({"method":"teacher.exam_submit_items","params":{"examId":"<examId>","items":[...],"feedback":"..."}}) 把试题写回考试系统。
 
 每道题字段：
 - kind：choice（单选）| multi（多选）| blank（填空）| number（数值）| short（简答）| work（过程/解答）| order（排序）。
-- prompt：题干，使用 Markdown；公式用 $...$ 或 $$...$$（LaTeX）；表格用 Markdown 表格语法。
-- options：choice/multi/order 必填，至少两个字符串选项。
+- prompt：题干，使用 Markdown；公式用 $...$ 或 $$...$$（LaTeX）；表格用 Markdown 表格语法。有图时用 svg 内联矢量图或 plot（plotSvg 结构）绘制几何/函数图。
+- options：choice/multi/order 必填，至少两个字符串选项；选项中的公式同样用 $...$。
 - answer：choice 填正确选项字母（如 "B"）或选项文本；multi 填字母数组（如 ["A","C"]）；blank 填可接受答案数组；number 填数值；short/work 填参考答案文本。
 - tolerance / unit：数值题可选；rubric：简答/过程题必填评分要点数组；explanation：解析；points：分值（数字 > 0）；difficulty：1-5。
 - source / page：来自资料时注明文件名和页码（没有则为空）。
@@ -33,6 +34,13 @@ const assessmentGenerateSystemPrompt = `你是 AI 教师黑板考试系统的出
 
 只返回通过 exam_submit_items 保存的题目；保存成功后可以简短说明题量、分值与覆盖内容。`
 
+const assessmentGenerateDocumentRules = `【上传资料模式：全部原题整理】本次考试已上传资料，题量以资料为准，不存在“出题数量”参数。
+- 如果上传资料是试卷、练习卷或题库（含人教版/北师大版等校内试卷、教师版）：逐题整理资料中的全部原题，题量必须等于资料中的原题总数；不新增题、不删题、不合并、不拆分、不省略任何大题或小题，不因题量多、篇幅长而截断。
+- 保持原卷的题目顺序、题型（选择/填空/解答/探究等）、选项内容和原题分值；资料中给出的每题分值、大题说明中的每题分值必须写入 points；未给分值时才按合理默认值。
+- 若资料同时含有参考答案、解析或评分标准（如“教师版”“答案”），按题号把对应答案写入 answer、解析写入 explanation、评分要点写入 rubric；答案页不算作考题。
+- 若上传的只是讲义或教材而不是现成试卷：按讲义覆盖的知识点整理可考的题目，题量由内容决定，同样不设固定数量、不截断。
+- 如果原文含表格、公式、坐标、几何图形：用 Markdown 表格、LaTeX（$...$ / $$...$$）、svg 或 plot 还原；不能把缺失公式的残缺题干直接当作考题。
+- 无法从文字层确认的图形/公式，必须在对应 prompt/svg 中尽力还原；确实无法还原时，在 feedback 中如实说明，不要静默丢弃题目。`
 const assessmentGradingSystemPrompt = `你是 AI 教师黑板考试系统的判卷智能体。只能使用工具 call_v2_plugin 读取考试工作目录并回写成绩。
 
 工作流程：
@@ -44,20 +52,12 @@ const assessmentGradingSystemPrompt = `你是 AI 教师黑板考试系统的判�
 
 约束：不要修改题目；不要遗漏任何题目；无法确定时可以给出保守部分分并把 needsReview 设为 true，但必须保留 reason/feedback。不要虚构考生未提交的答案。`
 
+// assessmentGeneratePrompt is the tool-enabled agent.run prompt. When the
+// exam has uploaded materials, the question count is always derived from the
+// source documents, never from a user-supplied number or the 10-question
+// default used for course-only authoring.
 func assessmentGeneratePrompt(value exam.Assessment, workDir string, options map[string]any) string {
-	count := 10
-	if n, ok := options["count"].(float64); ok && n > 0 {
-		count = int(n)
-	} else if n, ok := options["count"].(int); ok && n > 0 {
-		count = n
-	}
-	if count < 1 {
-		count = 1
-	}
-	if count > assessmentMaxItems {
-		count = assessmentMaxItems
-	}
-	focus := firstNonEmpty(fmt.Sprint(options["focus"]), "")
+	documents := len(value.Files) > 0
 	difficulty := firstNonEmpty(fmt.Sprint(options["difficulty"]), "")
 	kinds := ""
 	if list, ok := options["kinds"].([]any); ok {
@@ -70,31 +70,53 @@ func assessmentGeneratePrompt(value exam.Assessment, workDir string, options map
 		kinds = text
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "请为考试《%s》（examId: %s）出 %d 道题，并通过 teacher.exam_submit_items 回写。\n", value.Title, value.ID, count)
-	fmt.Fprintf(&b, "工作目录逻辑路径：%s（在插件宿主上，仅能通过 teacher.exam_workdir_list / teacher.exam_workdir_read 访问）。\n", workDir)
-	if value.CourseTitle != "" || value.CourseID != "" {
-		fmt.Fprintf(&b, "关联课程：%s（courseId: %s）。请先读取 course.md 与课程大纲。\n", firstNonEmpty(value.CourseTitle, "未命名课程"), value.CourseID)
-	}
-	if len(value.Files) > 0 {
-		b.WriteString("已上传资料（原件和抽取文本都在工作目录）：\n")
+	if documents {
+		fmt.Fprintf(&b, "请为考试《%s》（examId: %s）整理上传资料中的全部原题，并通过 teacher.exam_submit_items 回写。\n", value.Title, value.ID)
+		fmt.Fprintf(&b, "工作目录逻辑路径：%s（在插件宿主上，仅能通过 teacher.exam_workdir_list / teacher.exam_workdir_read 访问）。\n", workDir)
+		b.WriteString(assessmentGenerateDocumentRules)
+		b.WriteString("\n已上传资料（每一份都要完整读取，逐页核对，直到读到最后一页）：\n")
 		for _, file := range value.Files {
 			fmt.Fprintf(&b, "- %s -> %s", file.Name, file.Stored)
 			if file.Extracted != "" {
 				fmt.Fprintf(&b, "（文本：%s）", file.Extracted)
+			}
+			if file.Pages > 0 {
+				fmt.Fprintf(&b, "（共 %d 页）", file.Pages)
 			}
 			if file.Warning != "" {
 				fmt.Fprintf(&b, "（警告：%s）", file.Warning)
 			}
 			b.WriteString("\n")
 		}
-	} else if value.CourseID == "" {
-		b.WriteString("当前没有关联课程，也没有上传资料。请依据 exam.md 中的标题/说明出基础题，不要虚构具体教材页码。\n")
+		b.WriteString("题量说明：没有“出题数量”参数，禁止按任何固定数量出题；最终 items 的数量与顺序必须对应资料中的全部原题。调用 teacher.exam_submit_items 时不要包含资料里的参考答案页作为题目。\n")
+	} else {
+		count := 10
+		if n, ok := options["count"].(float64); ok && n > 0 {
+			count = int(n)
+		} else if n, ok := options["count"].(int); ok && n > 0 {
+			count = n
+		}
+		if count < 1 {
+			count = 1
+		}
+		if count > assessmentMaxItems {
+			count = assessmentMaxItems
+		}
+		fmt.Fprintf(&b, "请为考试《%s》（examId: %s）出 %d 道题，并通过 teacher.exam_submit_items 回写。\n", value.Title, value.ID, count)
+		fmt.Fprintf(&b, "工作目录逻辑路径：%s（在插件宿主上，仅能通过 teacher.exam_workdir_list / teacher.exam_workdir_read 访问）。\n", workDir)
+		if value.CourseTitle != "" || value.CourseID != "" {
+			fmt.Fprintf(&b, "关联课程：%s（courseId: %s）。请先读取 course.md 与课程大纲。\n", firstNonEmpty(value.CourseTitle, "未命名课程"), value.CourseID)
+		}
+		if value.CourseID == "" {
+			b.WriteString("当前没有关联课程。请依据 exam.md 中的标题/说明出基础题，不要虚构具体教材页码。\n")
+		}
+		focus := firstNonEmpty(fmt.Sprint(options["focus"]), "")
+		if focus != "" && focus != "<nil>" {
+			fmt.Fprintf(&b, "重点范围：%s\n", focus)
+		}
 	}
 	if strings.TrimSpace(value.Instructions) != "" {
 		fmt.Fprintf(&b, "考试说明/要求：%s\n", value.Instructions)
-	}
-	if focus != "" && focus != "<nil>" {
-		fmt.Fprintf(&b, "重点范围：%s\n", focus)
 	}
 	if difficulty != "" && difficulty != "<nil>" {
 		fmt.Fprintf(&b, "难度：%s（1-5）。\n", difficulty)
@@ -124,7 +146,8 @@ func (s *Service) assessmentGenerate(ctx context.Context, raw json.RawMessage) (
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.store.GetAssessment(ctx, id); err != nil {
+	value, err := s.store.GetAssessment(ctx, id)
+	if err != nil {
 		return nil, err
 	}
 	if attempt, attemptErr := s.store.GetAssessmentAttempt(ctx, id); attemptErr == nil && (attempt.SubmittedAt != nil || attempt.Status == "in_progress" || attempt.Status == "grading") {
@@ -136,23 +159,32 @@ func (s *Service) assessmentGenerate(ctx context.Context, raw json.RawMessage) (
 	if _, err := s.ensureAssessmentWorkDir(id); err != nil {
 		return nil, err
 	}
+	// Uploaded materials define the paper: when files exist, any caller-supplied
+	// count/focus/kinds/difficulty are ignored so an old client or direct API
+	// call cannot truncate or reshape the source exam.
+	documents := len(value.Files) > 0
 	options := map[string]any{}
-	if request.Count > 0 {
-		options["count"] = request.Count
-	}
-	if strings.TrimSpace(request.Focus) != "" {
-		options["focus"] = strings.TrimSpace(request.Focus)
-	}
-	if strings.TrimSpace(request.Difficulty) != "" {
-		options["difficulty"] = strings.TrimSpace(request.Difficulty)
-	}
-	if len(request.Kinds) > 0 {
-		options["kinds"] = request.Kinds
-	}
-	for key, value := range request.Options {
-		options[key] = value
+	if !documents {
+		if request.Count > 0 {
+			options["count"] = request.Count
+		}
+		if strings.TrimSpace(request.Focus) != "" {
+			options["focus"] = strings.TrimSpace(request.Focus)
+		}
+		if strings.TrimSpace(request.Difficulty) != "" {
+			options["difficulty"] = strings.TrimSpace(request.Difficulty)
+		}
+		if len(request.Kinds) > 0 {
+			options["kinds"] = request.Kinds
+		}
+		for key, value := range request.Options {
+			options[key] = value
+		}
 	}
 	requestPayload := map[string]any{"examId": id, "options": options}
+	if documents {
+		requestPayload["mode"] = "documents"
+	}
 	return s.withGenericJob(ctx, "exam_generate", id, requestPayload, 1, "智能体出题中", func(jobCtx context.Context, tracker *jobTracker) (any, error) {
 		return s.runAssessmentGenerator(jobCtx, tracker, id, options)
 	})
@@ -196,26 +228,38 @@ func (s *Service) runAssessmentGenerator(ctx context.Context, tracker *jobTracke
 	if loadErr == nil && len(latest.Items) > 0 && latest.Status == "ready" && (latest.UpdatedAt.After(value.UpdatedAt) || latest.TotalPoints != value.TotalPoints || len(latest.Items) != len(value.Items)) {
 		return map[string]any{"ok": true, "exam": sanitizeAssessmentForStudent(latest)}, nil
 	}
+	model := ""
+	var text string
 	if runErr != nil {
-		return nil, runErr
+		// Desktop plugin apps have no bound Agent grant, so agent.run is
+		// refused by the host before any model call. Fall back to one no-tool
+		// agent.chat turn with every uploaded document embedded below.
+		if !isAgentRunUnavailable(runErr) {
+			return nil, runErr
+		}
+		tracker.setPhase("authoring", 0, 1, "未绑定 Agent，改用内置单轮模型")
+		materials, bundleErr := s.assessmentMaterialBundle(value, dir)
+		if bundleErr != nil {
+			return nil, bundleErr
+		}
+		chatPrompt := buildAssessmentGenerateChatPrompt(value, options, materials)
+		text, model, runErr = s.runAssessmentAgentChat(ctx, tracker, assessmentGenerateChatSystemPrompt, chatPrompt)
+		if runErr != nil {
+			return nil, fmt.Errorf("内置单轮模型调用失败：%w", runErr)
+		}
+	} else {
+		text, model = decodeAgentRunText(rawResult)
 	}
-	text, model := decodeAgentRunText(rawResult)
 	if strings.TrimSpace(text) == "" {
 		return nil, errors.New("智能体没有返回试题，也没有通过 exam_submit_items 写入，请重试")
 	}
-	var payload struct {
-		Items    []exam.AssessmentItem `json:"items"`
-		Feedback string                `json:"feedback"`
+	limit := assessmentMaxItems
+	if len(value.Files) > 0 {
+		limit = 0
 	}
-	if rawJSON, parseErr := extractJSONObject(text); parseErr == nil {
-		_ = json.Unmarshal(rawJSON, &payload)
-	}
-	if len(payload.Items) == 0 {
-		return nil, errors.New("智能体没有调用 teacher.exam_submit_items 写入试题，也没有返回可解析的 items JSON；原有题目已保留，可重试")
-	}
-	items, itemErr := normalizeAssessmentItems(payload.Items)
-	if itemErr != nil {
-		return nil, itemErr
+	items, _, parseErr := parseAssessmentGeneratedTextLimit(text, limit)
+	if parseErr != nil {
+		return nil, parseErr
 	}
 	latest, err = s.store.GetAssessment(ctx, examID)
 	if err != nil {
@@ -392,16 +436,23 @@ func (s *Service) assessmentSubmitItemsTool(ctx context.Context, raw json.RawMes
 	if attempt, attemptErr := s.store.GetAssessmentAttempt(ctx, id); attemptErr == nil && (attempt.SubmittedAt != nil || attempt.Status == "in_progress" || attempt.Status == "grading") {
 		return nil, errors.New("a started or submitted exam cannot be overwritten")
 	}
-	items, err := normalizeAssessmentItems(request.Items)
+	value, err := s.store.GetAssessment(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	// An uploaded paper sets its own question count: do not reject or truncate a
+	// long source paper at the manual-entry cap. Course-only and manual papers
+	// keep the 120-question safety limit.
+	limit := assessmentMaxItems
+	if len(value.Files) > 0 {
+		limit = 0
+	}
+	items, err := normalizeAssessmentItemsLimit(request.Items, limit)
 	if err != nil {
 		return nil, err
 	}
 	if len(items) == 0 {
 		return nil, errors.New("items must contain at least one question")
-	}
-	value, err := s.store.GetAssessment(ctx, id)
-	if err != nil {
-		return nil, err
 	}
 	value.Items = items
 	value.TotalPoints = assessmentTotalPoints(items)

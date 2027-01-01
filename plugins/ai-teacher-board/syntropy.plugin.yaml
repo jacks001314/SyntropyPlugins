@@ -1,6 +1,6 @@
 schemaVersion: syntropy.plugin/v2
 id: syntropy.ai-teacher-board
-version: 0.6.0
+version: 0.6.1
 publisher: syntropy
 displayName: AI 教师黑板
 icon: icon.svg
@@ -345,15 +345,15 @@ app:
     - method: teacher.assessment_delete
       description: Delete an assessment, its attempt and work directory.
     - method: teacher.assessment_generate
-      description: Run agent.run to author exam questions from the course outline and uploaded work-directory files, saving them through teacher.exam_submit_items.
+      description: Author exam questions from the course outline or uploaded work-directory files. Uploaded papers always keep every original question with no count parameter; uses agent.run when a grant is available and falls back to a single no-tool agent.chat turn otherwise.
     - method: teacher.assessment_start
       description: Start or resume a timed attempt; deadline is persisted server-side.
     - method: teacher.assessment_answer
       description: Save one answer while the attempt is in progress.
     - method: teacher.assessment_submit
-      description: Submit and start agent.run grading; the grading agent writes grades through teacher.exam_submit_grades.
+      description: Submit and start AI grading with per-question scores and feedback; uses agent.run when a grant is available and falls back to a single no-tool agent.chat turn otherwise.
     - method: teacher.assessment_regrade
-      description: Re-run agent.run grading for a submitted attempt.
+      description: Re-run AI grading for a submitted attempt.
     - method: teacher.assessment_reset
       description: Delete the current attempt so the assessment can be taken again.
     - method: teacher.paper_create

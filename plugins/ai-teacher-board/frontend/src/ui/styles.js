@@ -829,6 +829,7 @@ button[data-page-link]:not(.aha-btn):hover{text-decoration-style:solid;color:var
 .aha-assessFileBody strong{overflow-wrap:anywhere}
 .aha-assessWarn{color:#b26a00;font-size:13px}
 .aha-assessGenerateRow{align-items:flex-end;flex-wrap:wrap}
+.aha-assessAllQuestions{display:inline-flex;align-items:center;gap:7px;padding:8px 12px;border:1px solid var(--aha-border);border-radius:10px;background:var(--aha-soft);color:var(--aha-text);font-size:14px}
 .aha-row{align-items:center;flex-wrap:wrap}
 .aha-assessCard{cursor:pointer}
 .aha-assessCardFoot{margin-top:auto}

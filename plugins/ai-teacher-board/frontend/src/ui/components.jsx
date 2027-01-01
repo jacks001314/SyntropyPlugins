@@ -107,12 +107,16 @@ export function courseName(course) {
   return name.length > 40 ? `${name.slice(0, 40)}…` : name
 }
 
-// A host error in the learner's language when its code is known; the raw
-// message stays available on hover.
+// A host error in the learner's language when its code is known. A generic
+// `failed` code often still carries a specific backend explanation (for
+// example a model or grant error), so show that message instead of hiding it
+// behind "something went wrong".
 export function errorText(t, error) {
   const code = String(error?.code ?? '').replace(/^aha-tutor\//u, '')
+  const message = String(error?.message ?? '').trim()
+  if (code === 'failed' && message && message !== 'failed') return t('errorGeneric', { message })
   const key = `err_${code}`
-  return code && t(key) !== key ? t(key) : t('errorGeneric', { message: error?.message ?? String(error) })
+  return code && t(key) !== key ? t(key) : t('errorGeneric', { message: message || String(error) })
 }
 
 // reveal: a line shown under the control that failed is scrolled into view

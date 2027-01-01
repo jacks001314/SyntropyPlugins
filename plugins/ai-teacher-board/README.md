@@ -1,9 +1,20 @@
-# AI 教师黑板 0.6.0
+# AI 教师黑板 0.6.1
 
 AI 教师黑板是一款独立长期运行的 V2 插件应用。它把结构化教学内容变成可播放的板书课堂，并持久保存课程蓝图、检查答案、概念掌握度、错题、练习、闪卡、学习计划与学员画像。当前版本对齐 [dsh-aha-tutor](https://github.com/BaronCyrus/dsh-aha-tutor) 的核心学习路径。
 
 V0.3.0 起，插件拥有自己的 HTML 应用页面、自己的对话区、自己的 SQLite 数据库与自己的消息处理。它不再注入宿主 ShadowRoot，不再导出 `mount(context)`，也不再向某个任务绑定的 Agent 派发消息。
 
+
+## 0.6.1 上传试卷按全部原题整理与桌面端可用性修复（Issue #49）
+
+0.6.0 在桌面端、上传 29 页 PDF 试卷后仍显示出题数量，点「生成考题」只得到泛化错误「出了点问题，请稍后再试。」。本版本针对这条真实使用链路修复三处问题。
+
+- **上传资料不再需要选择出题数量**：只要这场考试已上传任何资料（PDF、DOCX、TXT、Markdown 等），设置页就隐藏「出题数量」与「重点范围」，改为展示资料份数与提示「已上传 N 份资料 · 将按资料中的全部原题整理」，按钮为「整理全部题目」。前端请求只带 `examId`，旧客户端或直接 API 调用随附的 `count`、`focus`、`kinds`、`difficulty`、`options` 会在 Go 服务与 DSH 网关两层被忽略，因此不会截断或改写原卷。
+- **按原卷逐题整理**：上传资料模式下，`agent.run` 提示词与内置单轮提示词都明确要求完整读取全部资料，题量等于资料中的原题总数，不新增、不删除、不合并、不拆分、不省略，保持原顺序、原题型、原选项、原分值与原答案。教师版或答案页里的参考答案、解析、评分标准按题号写入 `answer` / `explanation` / `rubric`，答案页本身不算题。没有上传资料的课程出题仍沿用「出题数量 + 重点范围」。
+- **上传资料不设题量上限**：手动出题与课程出题保留 120 题上限；只要考试已有上传资料，整理、回写与写入接口都不再套用这个上限（测试覆盖 130 题原卷完整保留），避免「上传多少考多少」被截断。
+- **桌面端 `agent.run` 不可用时自动回退 `agent.chat`**：桌面端以用户身份调用插件应用，没有绑定 Agent grant，宿主会直接拒绝 `agent.run`（`plugin agent run requires an Agent grant and plugin gateway`）。出题任务与判卷任务现在捕获这类错误后，改用一轮无工具的 `agent.chat`，把工作目录中的资料全文、题目、参考答案、评分标准与考生答案嵌入提示词，只要求模型返回 `items` / `grades` JSON，再走与工具路径相同的校验与持久化逻辑。资料文本合计超过 1 MiB 的无工具上下文上限时会明确报错，不会静默截断成一份残缺试卷。
+- **错误信息如实展示**：`failed` 类错误不再被前端替换成泛化文案，页面直接显示后端给出的真实原因（例如资料超过上下文上限、模型调用失败、JSON 无法解析等），便于用户判断是重试还是调整资料。
+- **验证**：新增 `assessment_fallback_test.go`，覆盖上传试卷忽略数量/范围并保留全部原题、课程出题仍按数量生成、无 grant 时出题与判卷回退 `agent.chat`、取消/超时/模型错误不误回退、回退失败仍保留作答与客观题预判分、超大资料显式失败。`gofmt`、`go vet ./...`、`go test ./... -count=1`、`node tools/plugins.mjs verify` 与 `node tools/plugins.mjs build` 全部通过。
 
 ## 0.5.5 桌面端修复：pdf.js 资源统一使用 .js 扩展名
 
@@ -142,7 +153,7 @@ node tools/plugins.mjs build
 构建产物位于：
 
 ```text
-dist/ai-teacher-board-0.6.0.syp
+dist/ai-teacher-board-0.6.1.syp
 ```
 
 ## 方法
@@ -200,14 +211,18 @@ dist/ai-teacher-board-0.6.0.syp
 - 首页附件读取上限为 250 KB 的单文件，文本内容最多保留 200 KB。二进制文件只保存名称、类型和大小，不做 OCR。
 - 当前没有课程删除、答案历史覆写或内置示例课程导入接口。新增内容通过追加和方法化写入保留既有学习证据。
 
-## 考试系统（0.6.0 / schema 12）
+## 考试系统（0.6.0 起，schema 12；0.6.1 更新出题与回退）
 
 左侧导航新增「考试系统」。每场考试可以单独设置时长（1–600 分钟）、可选的开始时间与最晚交卷时间、及格分和考试说明，并可关联一门课程或上传 PDF、DOCX、TXT、Markdown 等资料。
 
-- **出题**：`teacher.assessment_generate` 通过 Node 本地 `agent.run` 驱动出题智能体。插件把每个附件保存到 `<数据目录>/exams/<examId>/work/`，同时写出抽取文本、`manifest.md`、`course.md` 与 `exam.md`。智能体用一个动态工具 `call_v2_plugin` 调用 manifest `agent.tools` 中的 `teacher.exam_workdir_list`、`teacher.exam_workdir_read` 读取资料，再调用 `teacher.exam_submit_items` 回写题目；服务校验题型、答案和分值并持久化。完整的提示词、字段约定与工具名写在 `agent.md` 的「0.6.0 考试系统、工作目录与 `agent.run`」章节以及 `internal/service/assessment_agent.go` 的 system prompt 中。
+- **出题**：`teacher.assessment_generate` 优先通过 Node 本地 `agent.run` 驱动出题智能体。插件把每个附件保存到 `<数据目录>/exams/<examId>/work/`，同时写出抽取文本、`manifest.md`、`course.md` 与 `exam.md`。智能体用一个动态工具 `call_v2_plugin` 调用 manifest `agent.tools` 中的 `teacher.exam_workdir_list`、`teacher.exam_workdir_read` 读取资料，再调用 `teacher.exam_submit_items` 回写题目；服务校验题型、答案和分值并持久化。
+- **上传资料按原题全量整理（0.6.1）**：有上传资料时不存在「出题数量」与「重点范围」，题量等于资料中的原题总数，要求不增不删、不合并、不拆分，保持原顺序、原题型、原选项、原分值与答案，参考答案页不算考题。只有没有上传资料、按课程或说明出题时才使用出题数量。
+- **无 Agent grant 时的单轮回退（0.6.1）**：桌面插件应用以用户身份调用，没有绑定 Agent grant，`agent.run` 会被宿主直接拒绝。出题与判卷捕获该错误后，回退到一轮无工具的 `agent.chat`，把工作目录中的资料全文或题目、参考答案、评分标准与考生答案嵌入提示词，仅要求模型返回 `items` / `grades` JSON，再走相同的校验与持久化。资料文本合计超过 1 MiB 时显式报错，不截断。
+- 完整的提示词、字段约定与工具名写在 `agent.md` 的「0.6.0 考试系统、工作目录与 `agent.run`」章节（含 0.6.1 补充）以及 `internal/service/assessment_agent.go` 与 `internal/service/assessment_fallback.go` 的 system prompt 中。
 - **富媒体题面**：题干与选项使用 `RichText`（Markdown 表格、`$...$` / `$$...$$` LaTeX 公式、代码、列表），图形使用题目的 `svg`（前端白名单过滤）或 `plot`（函数图数据 → `plotSvg`）。表格样式已补进插件独立样式表。
 - **限时作答与恢复**：`teacher.assessment_start` 把实际截止时间 `min(startedAt + durationMinutes, exam.deadlineAt)` 持久化到 `exam_attempts`；答案逐题自动保存。页面倒计时归零自动交卷；刷新页面会恢复剩余时间与已存答案；服务端在截止后收到的保存/开始请求也会触发自动交卷。
-- **智能体判卷**：`teacher.assessment_submit` 保存作答后创建 `exam_grade` 持久任务并再次调用 `agent.run`。判卷智能体用 `teacher.exam_grading_context` 或工作目录里的 `questions.json` / `answers.json` 读取题目、参考答案、评分要点与考生答案，逐题给分（0 到该题满分、可给部分分）并写中文反馈，再调用 `teacher.exam_submit_grades` 回写。服务端夹紧分数、按 `itemId` 去重后汇总总分，未回写的题记 0 分并标 `needsReview`。若模型不可用或没有返回可解析的成绩，答案与确定性客观题得分仍会保留（`gradedBy:"auto"`），主观题记 0 分并标 `needsReview`，尝试状态为 `grading_failed` 且不会显示为及格；任务带明确错误返回，页面展示“智能体判卷未完成”并提供“重新判卷”，重试会重新调用 `agent.run`。
+- **智能体判卷**：`teacher.assessment_submit` 保存作答后创建 `exam_grade` 持久任务并调用 `agent.run`（无 Agent grant 时回退到一轮无工具的 `agent.chat`，把完整题目与考生答案嵌入提示词）。判卷智能体用 `teacher.exam_grading_context` 或工作目录里的 `questions.json` / `answers.json` 读取题目、参考答案、评分要点与考生答案，逐题给分（0 到该题满分、可给部分分）并写中文反馈，再调用 `teacher.exam_submit_grades` 回写。服务端夹紧分数、按 `itemId` 去重后汇总总分，未回写的题记 0 分并标 `needsReview`。若模型不可用或没有返回可解析的成绩，答案与确定性客观题得分仍会保留（`gradedBy:"auto"`），主观题记 0 分并标 `needsReview`，尝试状态为 `grading_failed` 且不会显示为及格；任务带明确错误返回，页面展示“智能体判卷未完成”并提供“重新判卷”，重试会重新调用 `agent.run`。
 - **公开视图不泄题**：`assessment_get` 在交卷前返回移除答案、评分要点和解析的考生视图；交卷后返回完整题目与逐题成绩报告。
 - **上传**：`upload/begin` 支持 `mode:"assessment"` + `materialId:<examId>`，沿用 200 MB 与 512 KiB 分块限制。PDF 读文字层（扫描件给警告，不做 OCR），DOCX 读 `word/document.xml`，旧版二进制 `.doc` 提示另存为 `.docx` 或 PDF。
-- **边界**：`agent.run` 的临时 workspace 由 Node 隔离创建，插件无法指定该目录；本实现用插件自己的持久工作目录 + `agent.tools` 回调实现“附件放工作目录、智能体整理后通过接口回写”。`agent.run` 需要运行时授予 Agent grant 与 `agent.run` 权限，未配置模型或 Agent 时出题/判卷会返回明确错误。
+- **边界**：`agent.run` 的临时 workspace 由 Node 隔离创建，插件无法指定该目录；本实现用插件自己的持久工作目录 + `agent.tools` 回调实现“附件放工作目录、智能体整理后通过接口回写”。`agent.run` 需要运行时授予 Agent grant 与 `agent.run` 权限，桌面端未绑定 Agent 时会自动回退到无工具的 `agent.chat` 单轮模式（资料以文本全文嵌入提示词）；若模型本身也不可用，出题返回明确原因，判卷保留作答与客观题预判分并标记 `grading_failed`。
+- **错误提示**：`failed` 类任务错误直接展示后端给出的真实原因，不再统一替换为「出了点问题，请稍后再试。」。

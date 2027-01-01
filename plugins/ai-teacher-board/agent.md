@@ -245,11 +245,11 @@
 
 ### 出题回调工具
 
-`teacher.assessment_generate {"examId":"…","count":10,"focus":"…"}` 会启动 `exam_generate` 任务并调用 `agent.run`，流程如下：
+`teacher.assessment_generate {"examId":"…"}` 会启动 `exam_generate` 任务并优先调用 `agent.run`。**有上传资料时不存在 `count` / `focus` 参数**，即使调用方传入也会被忽略；只有没有上传资料、按课程或说明出题时才使用 `count`（默认 10）与 `focus`。流程如下：
 
 1. `teacher.exam_workdir_list {"examId":"…"}`：列出工作目录文件名、大小和是否为文本。
 2. `teacher.exam_workdir_read {"examId":"…","path":"manifest.md"}`：读取清单、课程大纲、考试说明或任一 `.txt`/PDF/DOCX 抽取文本。`path` 只能是工作目录内的相对路径，`../`、绝对路径和符号链接会被拒绝。
-3. 依据课程内容或上传资料出题。没有资料时只按考试标题/说明出基础题，不虚构教材页码。默认支持 `choice`、`multi`、`blank`、`number`、`short`、`work`、`order`。
+3. 有上传资料时按资料整理全部原题（规则见 0.6.1 节）；没有资料时依据课程大纲、考试标题/说明与 `count` / `focus` 出题，不虚构教材页码。默认支持 `choice`、`multi`、`blank`、`number`、`short`、`work`、`order`。
 4. `teacher.exam_submit_items {"examId":"…","items":[…],"source":"course|document|agent","feedback":"…"}`：保存题目并重算总分、把状态置为 `ready`。该工具会校验题型、选项数、答案（choice/multi/order 必须有有效答案）并把分值限制在 0.01–1000。未调用它时，服务也会尝试解析模型最终回复里的 `{"items":[…]}` 作为兜底；两者都没有则任务失败且保留原有题目。
 
 题目对象字段：
@@ -280,3 +280,32 @@
 
 - 前端使用 `upload/begin` 的分块上传，传入 `mode:"assessment"` 与 `materialId:"<examId>"`。服务把原始文件写入工作目录，按类型抽取文本：PDF 使用现有 PDF 文本层解析（扫描件无文字层时明确警告，不做 OCR），DOCX 读取 `word/document.xml`，纯文本直接保存；旧版二进制 `.doc` 无法解析，会提示另存为 `.docx` 或 PDF。单文件上限 200 MB，与资料库一致。
 - 判卷报告不会把考生本地的 `media.path` 返回给浏览器，只保留可展示的 `media.url/alt/caption`；`teacher.exam_workdir_read` 拒绝绝对路径、`..`、目录以及路径链上的符号链接。
+
+## 0.6.1 考试系统更新：上传资料按全部原题整理与内置单轮回退（Issue #49）
+
+本节是对 0.6.0 考试系统章节的补充，冲突时以本节和 `internal/service/assessment_fallback.go` 的 system prompt 为准。
+
+### 上传资料模式：题量由资料决定
+
+- 只要考试已上传至少一份资料，`assessment_generate` 就是「上传资料模式」：不存在“出题数量”参数，`count`、`focus`、`kinds`、`difficulty`、`options` 在前端、Go 服务与 DSH 网关三层都会被忽略，避免旧客户端或直接 API 调用截断、筛选或改写原卷。
+- 上传试卷、练习卷或题库时，题量必须等于资料中的原题总数：不新增题、不删题、不合并、不拆分、不省略任何大题或小题，不因题量多、篇幅长而截断。题目顺序、题型、选项内容与原题分值保持原样；资料给出每题分值时写入 `points`，未给分值时才用合理默认值。
+- 教师版、参考答案、解析或评分标准（如“教师版”“答案”）按题号把对应内容写入 `answer`、`explanation`、`rubric`，答案页本身不算考题。
+- 上传的只是讲义或教材时，按覆盖的知识点整理可考题目，题量由内容决定，同样不设固定数量、不截断。
+- 原文中的表格、公式、坐标、几何图形分别用 Markdown 表格、LaTeX（`$...$` / `$$...$$`）、`svg` 或 `plot` 还原；文字层无法确认的图形或公式尽力还原，确实无法还原时在 `feedback` 中如实说明，不静默丢弃题目。
+- 没有上传资料时才回到课程出题：使用调用方给出的 `count`（默认 10，上限 120）与 `focus`，提示词中保留「出 N 道题」「重点范围：…」。
+- 上传资料模式不使用 120 题的课程出题上限：`teacher.exam_submit_items`、最终 JSON 解析与 `assessment_update` 在 `files` 非空时都不限制题数，原卷有多少题就保存多少题；只有手动出题与课程出题保留 120 题上限。
+
+### 运行路径：`agent.run` 优先，无 Agent grant 时回退一轮 `agent.chat`
+
+- 出题与判卷仍以 `agent.run` + `agent.tools` 回调为主路径（`teacher.exam_workdir_list`、`exam_workdir_read`、`exam_submit_items` / `exam_grading_context` / `exam_submit_grades`）。
+- 桌面插件应用以用户身份调用，没有绑定 Agent grant，宿主会在调用模型前直接拒绝 `agent.run`：`plugin agent run requires an Agent grant and plugin gateway`。服务识别这类“Agent grant / plugin gateway / runtime 未配置”错误后，自动改用一轮无工具的 `agent.chat`；取消、超时与上游模型错误不会触发回退，仍按原逻辑失败。
+- 回退模式使用的 system prompt 明确写明：当前是无工具单轮模式，没有向模型提供任何工具，忽略 `agent.md` 中关于 `call_v2_plugin`、`teacher.exam_*` 的调用说明，不要调用工具、不要假装调用工具、不要要求先读取工作目录，用户消息已包含全部资料与规则，只输出合法 JSON。
+- 无工具回退时，服务把工作目录中每份上传资料的抽取文本（缺失时从保留的原件重新抽取）按顺序拼进用户提示词，带文件名、页数与警告；没有上传资料时拼入 `course.md` 与 `exam.md`。资料文本合计超过 1 MiB 的无工具上下文上限时显式报错并保留原有题目，不静默截断。
+- 出题回退要求模型只返回 `{"items":[...],"feedback":"..."}`；判卷回退把全部题目、参考答案、`rubric`/`explanation`、考生答案以及客观题确定性预判 `objectiveSuggestions` 以 JSON 嵌入提示词，要求每题恰好一条 grade，只返回 `{"grades":[...],"feedback":"总评"}`。两者都复用与工具路径相同的 `normalizeAssessmentItems` / 分数夹紧 / 去重汇总 / 持久化逻辑。
+- 回退调用失败或返回内容无法解析时：出题任务失败并保留原有题目；判卷任务按 0.6.0 的降级规则保留作答与客观题预判分（`gradedBy:"auto"`、主观题 `needsReview:true`、`status:"grading_failed"`），可用 `assessment_regrade` 重试。
+- 页面错误提示：`failed` 类错误直接展示后端真实原因（例如资料超过上下文上限、模型调用失败、JSON 无法解析），不再统一显示「出了点问题，请稍后再试。」。
+
+### 前端展示
+
+- 设置页上传至少一份资料后：不再渲染「出题数量」与「重点范围」输入框；标题变为「按上传资料整理全部考题」，展示“已上传 N 份资料 · 将按资料中的全部原题整理”，按钮为「整理全部题目」，进行中显示「智能体正在逐题整理全部资料…」。请求体只发送 `{"examId": …}`。
+- 未上传任何资料时：保持「出题数量 + 重点范围 + 生成考题」的原有界面与请求。

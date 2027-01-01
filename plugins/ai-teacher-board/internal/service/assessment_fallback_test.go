@@ -1,0 +1,491 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+
+	pluginruntime "github.com/jacks001314/SyntropyPlugins/sdk/plugin-go/runtime"
+)
+
+const grantDeniedMessage = "plugin agent run requires an Agent grant and plugin gateway"
+
+func TestAssessmentUploadedPapersKeepEveryQuestionAndIgnoreCount(t *testing.T) {
+	ctx := context.Background()
+	service, _ := newTestService(t)
+	exam := createTestAssessment(t, service, map[string]any{"title": "上传试卷不出数量"})
+	id := dshString(exam, "id")
+	uploadAsChunksWithMode(t, service, "期中试卷.txt", []byte("1. 第一题 2+2=?\n2. 第二题 3+3=?\n3. 第三题 4+4=?"), "assessment", id)
+
+	calls := installAssessmentHost(t, service, func(call assessmentHostCall) (json.RawMessage, error) {
+		if call.Method == "run" {
+			system, _ := call.Params["system"].(string)
+			messages, _ := call.Params["messages"].([]any)
+			content := dshString(dshMap(messages[0]), "content")
+			for _, forbidden := range []string{"出 10 道题", "出 1 道题", "请为考试《上传试卷不出数量》（examId: " + id + "）出"} {
+				if strings.Contains(content, forbidden) {
+					t.Fatalf("uploaded-paper prompt still asks for a fixed count: %q\n%s", forbidden, content)
+				}
+			}
+			if strings.Contains(content, "重点范围：") {
+				t.Fatalf("uploaded-paper prompt still applies a focus filter: %s", content)
+			}
+			for _, required := range []string{"全部原题", "不新增题", "不删题", "不合并", "不拆分", "题目顺序", "参考答案", "题量说明：没有“出题数量”参数"} {
+				if !strings.Contains(content, required) {
+					t.Fatalf("uploaded-paper prompt lacks %q:\n%s", required, content)
+				}
+			}
+			if !strings.Contains(system, "上传资料") || !strings.Contains(system, "全部") {
+				t.Fatalf("system prompt must prefer full source transcription: %s", system)
+			}
+			return mustRaw(map[string]any{"text": "```json\n" + testGeneratedItemsJSON + "\n```", "model": "doc-run"}), nil
+		}
+		return nil, errors.New("unexpected host call")
+	})
+
+	// A stale client or direct API caller sends count/focus/options; with
+	// uploads present they must all be ignored.
+	value, err := service.Handle(ctx, "teacher.assessment_generate", mustRaw(map[string]any{
+		"examId": id, "count": 1, "focus": "只看第一章", "kinds": []string{"choice"},
+		"options": map[string]any{"count": 2, "focus": "只看第一章"},
+	}))
+	if err != nil {
+		t.Fatalf("assessment_generate: %v", err)
+	}
+	if status := dshString(dshMap(dshMap(value)["job"]), "status"); status != "completed" {
+		t.Fatalf("generate job = %#v", value)
+	}
+	if len(*calls) != 1 || (*calls)[0].Method != "run" {
+		t.Fatalf("calls = %#v", *calls)
+	}
+	payload := (*calls)[0].Params
+	requestJSON := string(mustRaw(payload))
+	if strings.Contains(requestJSON, `"count"`) {
+		t.Fatalf("count leaked into uploaded-paper prompt/options: %s", requestJSON)
+	}
+	stored, _ := service.store.GetAssessment(ctx, id)
+	if len(stored.Items) != 3 || stored.TotalPoints != 20 {
+		t.Fatalf("uploaded-paper generation did not keep all returned items: %d items, %.2f points", len(stored.Items), stored.TotalPoints)
+	}
+
+	// DSH gateway must strip the same fields for older frontends.
+	dshCalls := installAssessmentHost(t, service, func(call assessmentHostCall) (json.RawMessage, error) {
+		if call.Method != "run" {
+			return nil, errors.New("unexpected host call")
+		}
+		if strings.Contains(string(mustRaw(call.Params)), `"count"`) {
+			t.Fatalf("dsh assessment/generate forwarded count for uploaded paper: %s", mustRaw(call.Params))
+		}
+		return mustRaw(map[string]any{"text": testGeneratedItemsJSON, "model": "doc-run"}), nil
+	})
+	_, _ = service.Handle(ctx, "teacher.assessment_reset", mustRaw(map[string]any{"examId": id}))
+	first := dshObject(t, service, "assessment/generate", map[string]any{"examId": dshID("exam", id), "count": 7, "focus": "x"})
+	if job := dshMap(first["job"]); job != nil && dshString(job, "status") == "failed" {
+		t.Fatalf("dsh uploaded generate failed: %#v", job)
+	}
+	if len(*dshCalls) < 1 {
+		t.Fatalf("dsh generate did not reach the host")
+	}
+}
+
+func TestAssessmentUploadedPaperIsNotCappedAtCourseAuthoringLimit(t *testing.T) {
+	ctx := context.Background()
+	service, _ := newTestService(t)
+	exam := createTestAssessment(t, service, map[string]any{"title": "超长上传试卷"})
+	id := dshString(exam, "id")
+	uploadAsChunksWithMode(t, service, "大卷.txt", []byte("1. 第一题\n2. 第二题"), "assessment", id)
+
+	// 130 questions: beyond the 120-question limit used for course-only
+	// authoring, but an uploaded paper must keep every original question.
+	var b strings.Builder
+	b.WriteString(`{"items":[`)
+	for index := 0; index < 130; index++ {
+		if index > 0 {
+			b.WriteString(",")
+		}
+		fmt.Fprintf(&b, `{"kind":"choice","prompt":"第 %d 题","options":["A项","B项"],"answer":"A","points":2}`, index+1)
+	}
+	b.WriteString(`],"feedback":"共 130 题"}`)
+	generated := b.String()
+
+	service.hostCaller = func(_ context.Context, request pluginruntime.HostRequest, emit func(pluginruntime.HostEvent)) (json.RawMessage, error) {
+		if request.Method == "run" {
+			return nil, errors.New(grantDeniedMessage)
+		}
+		emit(pluginruntime.HostEvent{Event: "done", Done: true})
+		return mustRaw(map[string]any{"text": generated, "model": "chat-long"}), nil
+	}
+
+	value, err := service.Handle(ctx, "teacher.assessment_generate", mustRaw(map[string]any{"examId": id}))
+	if err != nil {
+		t.Fatalf("assessment_generate: %v", err)
+	}
+	job := dshMap(dshMap(value)["job"])
+	if dshString(job, "status") != "completed" {
+		t.Fatalf("long uploaded paper job = %#v (value %#v)", job, value)
+	}
+	stored, err := service.store.GetAssessment(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stored.Items) != 130 || stored.TotalPoints != 260 || stored.Status != "ready" {
+		t.Fatalf("uploaded paper was capped or truncated: %d items, %.2f points, status %q", len(stored.Items), stored.TotalPoints, stored.Status)
+	}
+	if stored.Items[129].Number != 130 || stored.Items[129].Prompt != "第 130 题" {
+		t.Fatalf("last uploaded question changed: %+v", stored.Items[129])
+	}
+
+	// Course-only authoring keeps its 120-question limit.
+	service2, _ := newTestService(t)
+	exam2 := createTestAssessment(t, service2, map[string]any{"title": "课程上限"})
+	id2 := dshString(exam2, "id")
+	service2.hostCaller = func(_ context.Context, request pluginruntime.HostRequest, emit func(pluginruntime.HostEvent)) (json.RawMessage, error) {
+		emit(pluginruntime.HostEvent{Event: "done", Done: true})
+		return mustRaw(map[string]any{"text": generated, "model": "chat-long"}), nil
+	}
+	value2, err := service2.Handle(ctx, "teacher.assessment_generate", mustRaw(map[string]any{"examId": id2}))
+	if err != nil {
+		t.Fatalf("course generate transport: %v", err)
+	}
+	if status := dshString(dshMap(dshMap(value2)["job"]), "status"); status == "completed" {
+		t.Fatalf("course-only generation accepted 130 items past its 120 limit: %#v", value2)
+	}
+}
+
+func TestAssessmentCourseOnlyGenerateKeepsQuestionCount(t *testing.T) {
+	ctx := context.Background()
+	service, _ := newTestService(t)
+	exam := createTestAssessment(t, service, map[string]any{"title": "课程出题"})
+	id := dshString(exam, "id")
+	installAssessmentHost(t, service, func(call assessmentHostCall) (json.RawMessage, error) {
+		messages, _ := call.Params["messages"].([]any)
+		content := dshString(dshMap(messages[0]), "content")
+		if !strings.Contains(content, "出 4 道题") || !strings.Contains(content, "重点范围：第二章") {
+			t.Fatalf("course-only prompt lost its count/focus: %s", content)
+		}
+		if strings.Contains(content, "没有“出题数量”参数") {
+			t.Fatalf("course-only prompt wrongly used document rules: %s", content)
+		}
+		return mustRaw(map[string]any{"text": testGeneratedItemsJSON, "model": "course-run"}), nil
+	})
+	if _, err := service.Handle(ctx, "teacher.assessment_generate", mustRaw(map[string]any{"examId": id, "count": 4, "focus": "第二章"})); err != nil {
+		t.Fatalf("course-only generate: %v", err)
+	}
+	stored, _ := service.store.GetAssessment(ctx, id)
+	if len(stored.Items) != 3 {
+		t.Fatalf("course-only generate saved %d items", len(stored.Items))
+	}
+}
+
+func TestAssessmentGenerateFallsBackToAgentChatWithoutGrant(t *testing.T) {
+	ctx := context.Background()
+	service, _ := newTestService(t)
+	exam := createTestAssessment(t, service, map[string]any{"title": "桌面端资料出题"})
+	id := dshString(exam, "id")
+	uploadAsChunksWithMode(t, service, "讲义.txt", []byte("特征值定义：Av=λv，v≠0。\n矩阵的迹等于特征值之和。"), "assessment", id)
+	uploadAsChunksWithMode(t, service, "习题.txt", []byte("1. 求矩阵 [[2,0],[0,3]] 的特征值。"), "assessment", id)
+
+	var calls []assessmentHostCall
+	service.hostCaller = func(_ context.Context, request pluginruntime.HostRequest, emit func(pluginruntime.HostEvent)) (json.RawMessage, error) {
+		var params map[string]any
+		if err := json.Unmarshal(mustRaw(request.Params), &params); err != nil {
+			t.Fatalf("decode params: %v", err)
+		}
+		call := assessmentHostCall{Capability: request.Capability, Method: request.Method, Params: params}
+		calls = append(calls, call)
+		switch call.Method {
+		case "run":
+			return nil, errors.New(grantDeniedMessage)
+		case "chat":
+			// Streamed deltas arrive before the final payload.
+			emit(pluginruntime.HostEvent{Event: "delta", Seq: 1, Data: json.RawMessage(`{"text":"working"}`)})
+			emit(pluginruntime.HostEvent{Event: "done", Seq: 2, Done: true})
+			return mustRaw(map[string]any{"text": "```json\n" + testGeneratedItemsJSON + "\n```", "model": "chat-fallback", "streamed": true}), nil
+		}
+		return nil, errors.New("unexpected host method " + call.Method)
+	}
+
+	value, err := service.Handle(ctx, "teacher.assessment_generate", mustRaw(map[string]any{"examId": id, "count": 1}))
+	if err != nil {
+		t.Fatalf("generate transport error: %v", err)
+	}
+	job := dshMap(dshMap(value)["job"])
+	if dshString(job, "status") != "completed" {
+		t.Fatalf("fallback job = %#v (value %#v)", job, value)
+	}
+	if len(calls) != 2 || calls[0].Method != "run" || calls[1].Capability != "agent" || calls[1].Method != "chat" {
+		t.Fatalf("call sequence = %#v", calls)
+	}
+	system, _ := calls[1].Params["system"].(string)
+	if !strings.Contains(system, "无工具单轮模式") || !strings.Contains(system, "不要调用工具") || strings.Contains(system, "必须调用 call_v2_plugin") {
+		t.Fatalf("fallback system prompt must disable tool expectations: %s", system)
+	}
+	if strings.Contains(string(mustRaw(calls[1].Params)), `"role":"system"`) {
+		t.Fatalf("fallback duplicated the system prompt inside messages: %s", mustRaw(calls[1].Params))
+	}
+	if _, isString := calls[1].Params["system"].(string); !isString {
+		t.Fatalf("fallback system prompt must use the top-level system field: %#v", calls[1].Params)
+	}
+	messages, _ := calls[1].Params["messages"].([]any)
+	if len(messages) != 1 || dshString(dshMap(messages[0]), "role") != "user" {
+		t.Fatalf("fallback messages must be a single user turn, got %#v", messages)
+	}
+	prompt := dshString(dshMap(messages[0]), "content")
+	for _, required := range []string{
+		"特征值定义：Av=λv", "矩阵的迹等于特征值之和", "求矩阵 [[2,0],[0,3]] 的特征值",
+		"讲义.txt", "习题.txt", "全部原题", "只返回 JSON",
+	} {
+		if !strings.Contains(prompt, required) {
+			t.Fatalf("fallback prompt missing %q:\n%s", required, prompt)
+		}
+	}
+	if strings.Contains(prompt, "call_v2_plugin") && !strings.Contains(prompt, "忽略 agent.md") {
+		t.Fatalf("fallback prompt still asks for tools: %s", prompt)
+	}
+	stored, _ := service.store.GetAssessment(ctx, id)
+	if stored.Status != "ready" || len(stored.Items) != 3 || stored.Items[0].Kind != "choice" || stored.Items[1].Answer != float64(5) {
+		t.Fatalf("fallback stored exam = %+v", stored)
+	}
+	if !strings.Contains(stored.Items[0].Prompt, "$A$") {
+		t.Fatalf("fallback lost rich math prompt: %q", stored.Items[0].Prompt)
+	}
+}
+
+func TestAssessmentGenerateFallbackDoesNotRetryCancellationOrModelError(t *testing.T) {
+	ctx := context.Background()
+	for _, cause := range []error{context.Canceled, context.DeadlineExceeded, errors.New("upstream model timeout")} {
+		service, _ := newTestService(t)
+		exam := createTestAssessment(t, service, map[string]any{"title": "不回退"})
+		id := dshString(exam, "id")
+		var methods []string
+		service.hostCaller = func(_ context.Context, request pluginruntime.HostRequest, _ func(pluginruntime.HostEvent)) (json.RawMessage, error) {
+			methods = append(methods, request.Method)
+			return nil, cause
+		}
+		value, err := service.Handle(ctx, "teacher.assessment_generate", mustRaw(map[string]any{"examId": id}))
+		if err != nil {
+			t.Fatalf("generate transport error: %v", err)
+		}
+		if ok, _ := dshMap(value)["ok"].(bool); ok {
+			t.Fatalf("error %v was reported as success: %#v", cause, value)
+		}
+		if len(methods) != 1 || methods[0] != "run" {
+			t.Fatalf("error %v retried as %v; only grant/gateway errors may fall back", cause, methods)
+		}
+	}
+}
+
+func TestAssessmentGradingFallsBackToAgentChatWithoutGrant(t *testing.T) {
+	ctx := context.Background()
+	service, _ := newTestService(t)
+	exam := createTestAssessment(t, service, map[string]any{
+		"title": "桌面端回退判卷", "durationMinutes": 30,
+		"items": []map[string]any{
+			{"kind": "choice", "prompt": "1+1=?", "options": []string{"1", "2"}, "answer": "B", "points": 5},
+			{"kind": "work", "prompt": "证明：偶数加偶数仍是偶数。", "answer": "设 2m、2n，求和 2(m+n)", "rubric": []string{"设元", "化简", "结论"}, "points": 10},
+		},
+	})
+	id := dshString(exam, "id")
+	mustSucceed(t, service, "teacher.assessment_start", map[string]any{"examId": id})
+	mustSucceed(t, service, "teacher.assessment_answer", map[string]any{"examId": id, "itemId": "q-1", "answer": "B"})
+	mustSucceed(t, service, "teacher.assessment_answer", map[string]any{"examId": id, "itemId": "q-2", "answer": "设偶数为 2m 和 2n，和为 2(m+n)，仍是偶数。"})
+
+	var calls []assessmentHostCall
+	service.hostCaller = func(_ context.Context, request pluginruntime.HostRequest, emit func(pluginruntime.HostEvent)) (json.RawMessage, error) {
+		var params map[string]any
+		if err := json.Unmarshal(mustRaw(request.Params), &params); err != nil {
+			t.Fatalf("decode params: %v", err)
+		}
+		call := assessmentHostCall{Capability: request.Capability, Method: request.Method, Params: params}
+		calls = append(calls, call)
+		if call.Method == "run" {
+			return nil, errors.New(grantDeniedMessage)
+		}
+		if call.Method != "chat" {
+			return nil, errors.New("unexpected method " + call.Method)
+		}
+		emit(pluginruntime.HostEvent{Event: "done", Done: true})
+		return mustRaw(map[string]any{
+			"text":  `{"grades":[{"itemId":"q-1","points":5,"feedback":"正确","reference":"B"},{"itemId":"q-2","points":8,"feedback":"思路完整，结论规范。","reference":"2(m+n)","keyPoints":["设元","化简","结论"]}],"feedback":"整体很好"}`,
+			"model": "chat-grader",
+		}), nil
+	}
+
+	value, err := service.Handle(ctx, "teacher.assessment_submit", mustRaw(map[string]any{"examId": id}))
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	if status := dshString(dshMap(dshMap(value)["job"]), "status"); status != "completed" {
+		t.Fatalf("grading job = %#v (value %#v)", status, value)
+	}
+	if len(calls) != 2 || calls[0].Method != "run" || calls[1].Method != "chat" {
+		t.Fatalf("grading calls = %#v", calls)
+	}
+	system, _ := calls[1].Params["system"].(string)
+	if !strings.Contains(system, "无工具单轮模式") || !strings.Contains(system, "不要调用工具") {
+		t.Fatalf("grading fallback system = %s", system)
+	}
+	messages, _ := calls[1].Params["messages"].([]any)
+	if len(messages) != 1 || dshString(dshMap(messages[0]), "role") != "user" {
+		t.Fatalf("grading fallback messages must be a single user turn, got %#v", messages)
+	}
+	prompt := dshString(dshMap(messages[0]), "content")
+	for _, required := range []string{"桌面端回退判卷", "证明：偶数加偶数仍是偶数", "设 2m、2n", "2(m+n)，仍是偶数", "objectiveSuggestions", "只输出"} {
+		if !strings.Contains(prompt, required) {
+			t.Fatalf("grading fallback prompt missing %q:\n%s", required, prompt)
+		}
+	}
+	attempt, _ := service.store.GetAssessmentAttempt(ctx, id)
+	if attempt.Status != "graded" || attempt.Score != 13 || attempt.GradedBy != "agent" || attempt.Feedback != "整体很好" {
+		t.Fatalf("fallback graded attempt = %+v", attempt)
+	}
+	if attempt.Grades["q-2"].Points != 8 || attempt.Grades["q-2"].Feedback == "" || attempt.Grades["q-1"].Points != 5 {
+		t.Fatalf("fallback grades = %#v", attempt.Grades)
+	}
+}
+
+func TestAssessmentSubmitAfterFailedGradingStartsFreshGradeJob(t *testing.T) {
+	ctx := context.Background()
+	service, _ := newTestService(t)
+	exam := createTestAssessment(t, service, map[string]any{
+		"title": "判卷失败后重试", "durationMinutes": 30,
+		"items": []map[string]any{
+			{"kind": "choice", "prompt": "1+1=?", "options": []string{"1", "2"}, "answer": "B", "points": 5},
+			{"kind": "work", "prompt": "证明：奇数加奇数仍是偶数。", "answer": "2m+1+2n+1=2(m+n+1)", "rubric": []string{"设元", "化简"}, "points": 10},
+		},
+	})
+	id := dshString(exam, "id")
+	mustSucceed(t, service, "teacher.assessment_start", map[string]any{"examId": id})
+	mustSucceed(t, service, "teacher.assessment_answer", map[string]any{"examId": id, "itemId": "q-1", "answer": "B"})
+	mustSucceed(t, service, "teacher.assessment_answer", map[string]any{"examId": id, "itemId": "q-2", "answer": "2m+1+2n+1=2(m+n+1)"})
+
+	attemptCount := 0
+	service.hostCaller = func(_ context.Context, request pluginruntime.HostRequest, emit func(pluginruntime.HostEvent)) (json.RawMessage, error) {
+		if request.Method == "run" {
+			return nil, errors.New(grantDeniedMessage)
+		}
+		attemptCount++
+		emit(pluginruntime.HostEvent{Event: "done", Done: true})
+		if attemptCount == 1 {
+			return nil, errors.New("单轮模型没有返回正文")
+		}
+		return mustRaw(map[string]any{
+			"text":  `{"grades":[{"itemId":"q-1","points":5,"feedback":"正确"},{"itemId":"q-2","points":9,"feedback":"完整，结论可更清楚"}],"feedback":"重试成功"}`,
+			"model": "chat-grader",
+		}), nil
+	}
+
+	// First submission: chat also fails, so the attempt ends grading_failed
+	// while the learner's answers and objective pre-grade stay saved.
+	first, err := service.Handle(ctx, "teacher.assessment_submit", mustRaw(map[string]any{"examId": id}))
+	if err != nil {
+		t.Fatalf("first submit transport: %v", err)
+	}
+	if status := dshString(dshMap(dshMap(first)["job"]), "status"); status != "failed" {
+		t.Fatalf("first grading job should fail, got %q (%#v)", status, first)
+	}
+	failed, _ := service.store.GetAssessmentAttempt(ctx, id)
+	if failed.Status != "grading_failed" || failed.GradedBy != "auto" || failed.Score != 5 || len(failed.Answers) != 2 {
+		t.Fatalf("failed attempt must keep answers and objective score: %+v", failed)
+	}
+
+	// The page retries by submitting again. It must start a fresh grading job
+	// instead of attaching to the finished failed job.
+	second, err := service.Handle(ctx, "teacher.assessment_submit", mustRaw(map[string]any{"examId": id}))
+	if err != nil {
+		t.Fatalf("second submit transport: %v", err)
+	}
+	secondJob := dshMap(dshMap(second)["job"])
+	if dshString(secondJob, "status") != "completed" {
+		t.Fatalf("retry grading job = %#v (value %#v)", secondJob, second)
+	}
+	if dshString(secondJob, "id") == dshString(dshMap(dshMap(first)["job"]), "id") {
+		t.Fatalf("retry attached to the finished failed job: %#v", secondJob)
+	}
+	if attemptCount != 2 {
+		t.Fatalf("chat fallback calls = %d, want 2", attemptCount)
+	}
+	graded, _ := service.store.GetAssessmentAttempt(ctx, id)
+	if graded.Status != "graded" || graded.Score != 14 || graded.GradedBy != "agent" || graded.Feedback != "重试成功" || graded.Error != "" {
+		t.Fatalf("retried grading result = %+v", graded)
+	}
+	if len(graded.Answers) != 2 {
+		t.Fatalf("answers lost after retry: %#v", graded.Answers)
+	}
+}
+
+func TestAssessmentGradingFallbackKeepsAnswersWhenChatAlsoFails(t *testing.T) {
+	ctx := context.Background()
+	service, _ := newTestService(t)
+	exam := createTestAssessment(t, service, map[string]any{
+		"title": "回退也失败", "durationMinutes": 30,
+		"items": []map[string]any{
+			{"kind": "choice", "prompt": "1+1=?", "options": []string{"1", "2"}, "answer": "B", "points": 5},
+			{"kind": "short", "prompt": "解释质数", "answer": "只有 1 和本身两个因数", "rubric": []string{"定义"}, "points": 5},
+		},
+	})
+	id := dshString(exam, "id")
+	mustSucceed(t, service, "teacher.assessment_start", map[string]any{"examId": id})
+	mustSucceed(t, service, "teacher.assessment_answer", map[string]any{"examId": id, "itemId": "q-1", "answer": "B"})
+	mustSucceed(t, service, "teacher.assessment_answer", map[string]any{"examId": id, "itemId": "q-2", "answer": "我的解释"})
+	service.hostCaller = func(_ context.Context, request pluginruntime.HostRequest, _ func(pluginruntime.HostEvent)) (json.RawMessage, error) {
+		if request.Method == "run" {
+			return nil, errors.New(grantDeniedMessage)
+		}
+		return nil, errors.New("单轮模型也没有返回内容")
+	}
+	value, err := service.Handle(ctx, "teacher.assessment_submit", mustRaw(map[string]any{"examId": id}))
+	if err != nil {
+		t.Fatalf("grading transport error: %v", err)
+	}
+	if ok, _ := dshMap(value)["ok"].(bool); ok {
+		t.Fatalf("failed grading reported ok: %#v", value)
+	}
+	if status := dshString(dshMap(dshMap(value)["job"]), "status"); status != "failed" {
+		t.Fatalf("failed grading job status = %q: %#v", status, value)
+	}
+	attempt, _ := service.store.GetAssessmentAttempt(ctx, id)
+	if attempt.Status != "grading_failed" || dshString(attempt.Answers, "q-2") != "我的解释" {
+		t.Fatalf("failed fallback attempt = %+v", attempt)
+	}
+	if attempt.Grades["q-1"].Points != 5 || !attempt.Grades["q-2"].NeedsReview || attempt.GradedBy != "auto" {
+		t.Fatalf("failed fallback must keep objective-only score and flag subjective: %#v", attempt.Grades)
+	}
+	if !strings.Contains(attempt.Error, "无工具") && !strings.Contains(attempt.Error, "单轮模型") {
+		t.Fatalf("attempt error should say what failed: %q", attempt.Error)
+	}
+}
+
+func TestAssessmentGenerateFallbackMaterialTooLargeFailsExplicitly(t *testing.T) {
+	ctx := context.Background()
+	service, _ := newTestService(t)
+	exam := createTestAssessment(t, service, map[string]any{"title": "超大资料"})
+	id := dshString(exam, "id")
+	huge := strings.Repeat("题", assessmentFallbackMaxMaterialBytes/3+10)
+	uploadAsChunksWithMode(t, service, "超大.txt", []byte(huge), "assessment", id)
+	chatCalled := false
+	service.hostCaller = func(_ context.Context, request pluginruntime.HostRequest, _ func(pluginruntime.HostEvent)) (json.RawMessage, error) {
+		if request.Method == "run" {
+			return nil, errors.New(grantDeniedMessage)
+		}
+		chatCalled = true
+		return mustRaw(map[string]any{"text": testGeneratedItemsJSON}), nil
+	}
+	value, err := service.Handle(ctx, "teacher.assessment_generate", mustRaw(map[string]any{"examId": id}))
+	if err != nil {
+		t.Fatalf("generate transport error: %v", err)
+	}
+	if ok, _ := dshMap(value)["ok"].(bool); ok {
+		t.Fatalf("oversized material was truncated silently: %#v", value)
+	}
+	if chatCalled {
+		t.Fatal("fallback model was called with a truncated upload")
+	}
+	stored, _ := service.store.GetAssessment(ctx, id)
+	if len(stored.Items) != 0 {
+		t.Fatalf("oversized fallback saved partial items: %#v", stored.Items)
+	}
+}

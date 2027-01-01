@@ -59,20 +59,29 @@ func (s *Service) dshAssessmentEndpoint(ctx context.Context, endpoint string, pa
 	case "assessment/delete", "assessment/remove":
 		return s.dshCallGo(ctx, "teacher.assessment_delete", map[string]any{"examId": dshString(payload, "examId")})
 	case "assessment/generate":
+		// Uploaded papers are always processed in full: ignore any count,
+		// focus, difficulty or kind filters when the exam has source files,
+		// even if an older client still sends them.
 		request := map[string]any{"examId": dshString(payload, "examId")}
-		if count := dshInt(payload, "count"); count > 0 {
+		hasDocuments := false
+		if id, resolveErr := s.resolveAssessmentID(ctx, dshString(payload, "examId")); resolveErr == nil {
+			if value, getErr := s.store.GetAssessment(ctx, id); getErr == nil && len(value.Files) > 0 {
+				hasDocuments = true
+			}
+		}
+		if count := dshInt(payload, "count"); count > 0 && !hasDocuments {
 			request["count"] = count
 		}
-		if focus := strings.TrimSpace(dshString(payload, "focus")); focus != "" {
+		if focus := strings.TrimSpace(dshString(payload, "focus")); focus != "" && !hasDocuments {
 			request["focus"] = focus
 		}
-		if difficulty := strings.TrimSpace(dshString(payload, "difficulty")); difficulty != "" {
+		if difficulty := strings.TrimSpace(dshString(payload, "difficulty")); difficulty != "" && !hasDocuments {
 			request["difficulty"] = difficulty
 		}
-		if kinds := dshStrings(payload["kinds"]); len(kinds) > 0 {
+		if kinds := dshStrings(payload["kinds"]); len(kinds) > 0 && !hasDocuments {
 			request["kinds"] = kinds
 		}
-		if options := dshMap(payload["options"]); len(options) > 0 {
+		if options := dshMap(payload["options"]); len(options) > 0 && !hasDocuments {
 			request["options"] = options
 		}
 		response, err := s.callTeacher(ctx, "teacher.assessment_generate", request)

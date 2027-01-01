@@ -111,9 +111,16 @@ function Setup({ data, generating, error, onReload, courseList }) {
     } catch (failure) { setLocalError(failure) } finally { setSaving(false) }
   }
 
+  const hasFiles = (exam.files ?? []).length > 0
+
   async function generate() {
     setLocalError(null)
-    await generating.run('assessment/generate', { examId: exam.id, count: generatingCount, focus })
+    // Uploaded papers define their own question count: never send a fixed
+    // count or a focus filter that could narrow the source exam.
+    const request = hasFiles
+      ? { examId: exam.id }
+      : { examId: exam.id, count: generatingCount, focus }
+    await generating.run('assessment/generate', request)
       .then(() => onReload())
       .catch(() => {})
       .finally(() => onReload())
@@ -224,9 +231,14 @@ function Setup({ data, generating, error, onReload, courseList }) {
     </section>
 
     <section className="aha-card">
-      <h3 className="aha-cardTitle">{t('assessGenerateTitle')}</h3>
-      <p className="aha-hint">{t('assessGenerateHint')}</p>
-      <div className="aha-row aha-assessGenerateRow">
+      <h3 className="aha-cardTitle">{t(hasFiles ? 'assessGenerateFromFilesTitle' : 'assessGenerateTitle')}</h3>
+      <p className="aha-hint">{t(hasFiles ? 'assessGenerateFromFilesHint' : 'assessGenerateHint')}</p>
+      {hasFiles ? <div className="aha-row aha-assessGenerateRow">
+        <span className="aha-assessAllQuestions" role="status"><Icon name="folder" size={16} />{t('assessAllQuestionsNotice', { count: exam.files?.length ?? 0 })}</span>
+        <button type="button" className="aha-btn" data-kind="primary" disabled={generating.running || uploading || saving} onClick={generate}>
+          {generating.running ? <span className="aha-spinner" /> : <Icon name="spark" size={16} />}{t(generating.running ? 'assessOrganizing' : 'assessOrganizeAll')}
+        </button>
+      </div> : <div className="aha-row aha-assessGenerateRow">
         <label className="aha-assessField"><span>{t('assessCount')}</span>
           <input className="aha-input" type="number" min="1" max="50" value={generatingCount} onChange={event => setGeneratingCount(Number(event.target.value) || 10)} />
         </label>
@@ -236,8 +248,8 @@ function Setup({ data, generating, error, onReload, courseList }) {
         <button type="button" className="aha-btn" data-kind="primary" disabled={generating.running || uploading || saving} onClick={generate}>
           {generating.running ? <span className="aha-spinner" /> : <Icon name="spark" size={16} />}{t(generating.running ? 'assessGenerating' : 'assessGenerate')}
         </button>
-      </div>
-      {generating.running ? <JobProgress progress={generating.progress} label={t('assessGenerating')} /> : null}
+      </div>}
+      {generating.running ? <JobProgress progress={generating.progress} label={t(hasFiles ? 'assessOrganizing' : 'assessGenerating')} /> : null}
       <ErrorLine error={error || generating.error} />
     </section>
 

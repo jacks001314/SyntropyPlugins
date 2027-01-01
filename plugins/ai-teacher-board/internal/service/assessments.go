@@ -288,8 +288,16 @@ func (s *Service) resolveAssessmentID(ctx context.Context, value string) (string
 }
 
 func normalizeAssessmentItems(raw []exam.AssessmentItem) ([]exam.AssessmentItem, error) {
-	if len(raw) > assessmentMaxItems {
-		return nil, fmt.Errorf("a paper can contain at most %d questions", assessmentMaxItems)
+	return normalizeAssessmentItemsLimit(raw, assessmentMaxItems)
+}
+
+// normalizeAssessmentItemsLimit validates and normalizes a question list. A
+// non-positive limit means the list length is dictated by the uploaded paper
+// and must not be capped; course-only authoring and manual entry still pass
+// assessmentMaxItems so a stray request cannot grow without bound.
+func normalizeAssessmentItemsLimit(raw []exam.AssessmentItem, limit int) ([]exam.AssessmentItem, error) {
+	if limit > 0 && len(raw) > limit {
+		return nil, fmt.Errorf("超过单卷 %d 题上限：本次返回 %d 题。请确认资料是否重复上传，或分批整理", limit, len(raw))
 	}
 	items := make([]exam.AssessmentItem, 0, len(raw))
 	seen := map[string]bool{}
@@ -494,7 +502,11 @@ func (s *Service) assessmentUpdate(ctx context.Context, raw json.RawMessage) (an
 		}
 	}
 	if request.assessmentPayload.Items != nil {
-		items, itemErr := normalizeAssessmentItems(request.assessmentPayload.Items)
+		limit := assessmentMaxItems
+		if len(existing.Files) > 0 {
+			limit = 0
+		}
+		items, itemErr := normalizeAssessmentItemsLimit(request.assessmentPayload.Items, limit)
 		if itemErr != nil {
 			return nil, itemErr
 		}
@@ -1196,10 +1208,23 @@ func (s *Service) runAssessmentGrader(ctx context.Context, tracker *jobTracker, 
 		value, _ = s.store.GetAssessment(ctx, examID)
 		return map[string]any{"ok": true, "exam": value, "attempt": latest, "report": assessmentReport(value, latest)}, nil
 	}
+	model := ""
+	var text string
+	fallback := false
 	if runErr != nil {
-		return s.failAssessmentGrading(ctx, examID, value, attempt, preGrades, runErr)
+		if !isAgentRunUnavailable(runErr) {
+			return s.failAssessmentGrading(ctx, examID, value, attempt, preGrades, runErr)
+		}
+		fallback = true
+		tracker.setPhase("grading", 0, 1, "未绑定 Agent，改用内置单轮模型判卷")
+		chatPrompt := buildAssessmentGradingChatPrompt(value, attempt, preGrades)
+		text, model, runErr = s.runAssessmentAgentChat(ctx, tracker, assessmentGradingChatSystemPrompt, chatPrompt)
+		if runErr != nil {
+			return s.failAssessmentGrading(ctx, examID, value, attempt, preGrades, fmt.Errorf("内置单轮模型判卷失败：%w", runErr))
+		}
+	} else {
+		text, model = decodeAgentRunText(rawResult)
 	}
-	text, model := decodeAgentRunText(rawResult)
 	if strings.TrimSpace(text) != "" {
 		if grades, feedback, parseErr := parseGradesFromAgentText(text, value); parseErr == nil && len(grades) > 0 {
 			graded, saveErr := s.saveAssessmentGrades(ctx, examID, attempt.ID, grades, feedback, "agent")
@@ -1213,6 +1238,9 @@ func (s *Service) runAssessmentGrader(ctx context.Context, tracker *jobTracker, 
 	// Keep the submission and show deterministic objective results; subjective
 	// items stay explicitly marked for review. The attempt remains retryable.
 	cause := errors.New("智能体没有通过 exam_submit_grades 回写成绩，也没有返回可解析的成绩 JSON；答案已保留，可重试判卷")
+	if fallback {
+		cause = errors.New("内置单轮模型没有返回可解析的成绩 JSON；答案已保留，可重试判卷")
+	}
 	return s.failAssessmentGrading(ctx, examID, value, attempt, preGrades, cause)
 }
 
