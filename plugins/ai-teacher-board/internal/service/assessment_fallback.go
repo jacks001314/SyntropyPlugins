@@ -33,11 +33,16 @@ const assessmentGenerateChatSystemPrompt = `你是 AI 教师黑板考试系统�
 items 中每道题都必须包含（键名严格使用下列英文名，不要用 type 代替 kind）：
 - id：字符串，从 "q-1" 开始按题号顺序递增；number：整数题号，从 1 开始。
 - kind：只能是 choice（单选）| multi（多选）| blank（填空）| number（数值）| short（简答）| work（过程/解答）| order（排序）之一；不要写中文题型。
-- prompt：完整题干，使用 Markdown；公式用 $...$ 或 $$...$$（LaTeX）；表格用 Markdown 表格语法；几何/函数图形用 svg（安全内联 SVG：不含脚本、事件属性、外链）或 plot（函数图数据）。
-- options：choice/multi/order 必填，至少两个字符串选项；只写选项正文，不要带 "A." 前缀；选项里的公式同样用 $...$，不能留空选项；其他题型写 []。
+- prompt：完整题干，使用 Markdown；公式用 $...$ 或 $$...$$（LaTeX）；表格用 Markdown 表格语法。
+- options：choice/multi/order 必填，至少两个字符串选项；只写选项正文，不要带 "A." 前缀；选项里的公式同样用 $...$，不能留空选项，不能用占位文字；其他题型写 []。
+- media：数组，原卷图引用写成 {"path":"assets/fig-pN-M.jpg","alt":"…"}，path 必须是用户消息的版面转写里出现过的 [原卷图 assets/…] 文件名；没有图写 []。
+- 版面转写记号：x^{2} 是上标、S_{1} 是下标、\\frac{1}{2} 是分数，必须转成规范 LaTeX（$x^2$、$S_1$、$\\frac{1}{2}$）；不能把 ^、_、\\frac 这些记号直接留在正文里。□ 是未识别字形，用上下文或答案页还原，不能原样输出。
+- rubric：字符串数组，简答（short）与解答题（work）必填 2–5 条可给分的步骤要点；只有一条也要写成数组，选择题/填空题写 []。
+- 解答题/证明题的 answer 写完整参考解答（关键步骤与结论），不能只写「证明见解析」；explanation 每题都要有实际推理，不能写「略」或「查答案」。原卷的条件逐字核对后照抄（原卷没有的绝对值、括号不要自行添加），无法确认就写进 feedback。
+- svg 只有在原卷没有对应图时才用于自绘；函数图象也可以用 plot。原卷已有图时用 media 引用，不要用 SVG 重画，也不要输出「原卷公式为图片，无法还原」之类的占位。
 - answer：choice 填正确选项字母（如 "B"）；multi/order 填字母数组（如 ["A","C"]）；blank 填可接受答案数组（如 ["15"]）；number 填数值；short/work 填参考答案。
 - points：数字分值（> 0），资料给出每题分值时按原分值；不要写成字符串。
-- tolerance：数值题可选数字；unit：单位字符串；rubric：字符串数组，每项一条评分要点（即使只有一条也写成数组）；explanation：解析字符串；difficulty：1-5 的整数。
+- tolerance：数值题可选数字；unit：单位字符串；explanation：解析字符串；difficulty：1-5 的整数。
 - source：资料名，page：页码（没有则省略或留空）。
 
 资料完整性是最高优先级：上传资料是试卷时，必须整理资料中的全部原题，不得只出少量题。`
@@ -54,6 +59,7 @@ const assessmentGradingChatSystemPrompt = `你是 AI 教师黑板考试系统的
 - 必须为试卷中的每一道题都给出恰好一条 grade，itemId 必须与输入一致，不得遗漏，不得编造新题。
 - points 必须在 0 到该题满分之间，可给部分分；客观题按标准答案判断（多选/排序按集合或顺序，数值题考虑 tolerance）；简答与过程题依据 rubric/参考答案、推理完整性和结论给分。
 - feedback 用简洁具体的中文指出正确点、失分原因与如何改进；reference 写参考答案摘要；keyPoints 写关键得分点。
+- 每条 grade 的键名固定为 itemId / points / feedback / reference / keyPoints / needsReview；得分写 points（不要用 score），评语写 feedback（不要用 comment）。总评的分数必须等于各题 points 之和。
 - 无法确定时给出保守部分分并把 needsReview 设为 true，同时说明原因；不要虚构考生未提交的答案。`
 
 const assessmentFallbackMaxMaterialBytes = 1 << 20
@@ -173,11 +179,18 @@ func (s *Service) assessmentMaterialBundle(value exam.Assessment, dir string) (s
 	if len(value.Files) > 0 {
 		for index, file := range value.Files {
 			text := ""
-			if file.Extracted != "" {
-				loaded, err := readLimitedAssessmentText(dir, file.Extracted)
+			if file.Layout != "" {
+				loaded, err := readLimitedAssessmentText(dir, file.Layout)
 				if err == nil {
 					text = loaded
 				}
+			}
+			if text == "" && file.Kind == "pdf" {
+				// PDFs must be read through the pdf.js layout transcription:
+				// the old Go extraction drops superscripts and formula glyphs and
+				// produced placeholder options. Fail loudly instead of silently
+				// authoring from a mutilated copy.
+				return "", fmt.Errorf("PDF《%s》尚未完成版面还原，无法交给模型整理。请关闭后重新打开考试页面，等待 PDF 显示「已还原版面」后再生成。", file.Name)
 			}
 			if text == "" && file.Stored != "" {
 				// Older uploads may not have an extracted copy yet; try once
@@ -204,6 +217,9 @@ func (s *Service) assessmentMaterialBundle(value exam.Assessment, dir string) (s
 			heading := fmt.Sprintf("上传资料 %d：%s", index+1, file.Name)
 			if file.Pages > 0 {
 				heading += fmt.Sprintf("（共 %d 页）", file.Pages)
+			}
+			if file.Layout != "" {
+				heading += fmt.Sprintf("；正文来自版面还原 %s，[原卷图 assets/…] 是原卷图形的裁剪文件，写入该题 media 的 path", file.Layout)
 			}
 			if err := appendSection(heading, text); err != nil {
 				return "", err
@@ -276,7 +292,7 @@ func buildAssessmentGenerateChatPrompt(value exam.Assessment, options map[string
 	}
 	b.WriteString("\n## 可用资料全文\n")
 	b.WriteString(materials)
-	b.WriteString("\n\n## 本轮输出\n只返回 JSON：{\"items\":[...],\"feedback\":\"...\"}。题干支持 Markdown 表格、$...$ / $$...$$ LaTeX 公式、svg 与 plot。")
+	b.WriteString("\n\n## 本轮输出\n只返回 JSON：{\"items\":[...],\"feedback\":\"...\"}。题干支持 Markdown 表格、$...$ / $$...$$ LaTeX 公式；原卷图写进 items 的 media:[{\"path\":\"assets/fig-pN-M.jpg\",\"alt\":\"…\"}]。")
 	return b.String()
 }
 
@@ -321,7 +337,7 @@ func buildAssessmentGradingChatPrompt(value exam.Assessment, attempt exam.Assess
 	b.WriteString("```json\n")
 	b.Write(encoded)
 	b.WriteString("\n```\n\n")
-	b.WriteString("请为 items 中的每道题各返回一条 grade（itemId 精确匹配），只输出 {\"grades\":[...],\"feedback\":\"总评\"}。")
+	b.WriteString("请为 items 中的每道题各返回一条 grade（itemId 精确匹配），每条用 points（得分，0 到该题满分）与 feedback（中文评语）、reference、keyPoints、needsReview，只输出 {\"grades\":[...],\"feedback\":\"总评\"}；总评分数必须等于各题 points 之和。")
 	return b.String()
 }
 
@@ -398,6 +414,14 @@ func decodeAssessmentItemsFlexibly(raw []byte) ([]exam.AssessmentItem, error) {
 	items := make([]exam.AssessmentItem, 0, len(envelope.Items))
 	for index, entry := range envelope.Items {
 		item := exam.AssessmentItem{ID: fmt.Sprintf("q-%d", index+1), Number: index + 1}
+		// Real models capitalise keys ("Media", "Rubric", "Explanation",
+		// "Answer", "Points"...). This flexible map decoder normalises them
+		// once so every field below is read case-insensitively.
+		lowerEntry := make(map[string]json.RawMessage, len(entry))
+		for key, value := range entry {
+			lowerEntry[strings.ToLower(strings.TrimSpace(key))] = value
+		}
+		entry = lowerEntry
 		if rawID, ok := entry["id"]; ok {
 			_ = json.Unmarshal(rawID, &item.ID)
 		}
@@ -415,12 +439,15 @@ func decodeAssessmentItemsFlexibly(raw []byte) ([]exam.AssessmentItem, error) {
 			}
 		}
 		if rawOptions, ok := entry["options"]; ok {
-			_ = json.Unmarshal(rawOptions, &item.Options)
+			item.Options = flexibleOptionTexts(rawOptions)
 		}
 		if len(item.Options) == 0 {
 			for _, alias := range []string{"choices", "optionList", "optionsList"} {
-				if v, ok := entry[alias]; ok && json.Unmarshal(v, &item.Options) == nil && len(item.Options) > 0 {
-					break
+				if v, ok := entry[alias]; ok {
+					if parsed := flexibleOptionTexts(v); len(parsed) > 0 {
+						item.Options = parsed
+						break
+					}
 				}
 			}
 		}
@@ -523,6 +550,26 @@ func decodeAssessmentItemsFlexibly(raw []byte) ([]exam.AssessmentItem, error) {
 		if rawSVG, ok := entry["svg"]; ok {
 			_ = json.Unmarshal(rawSVG, &item.SVG)
 		}
+		// Original figures of an uploaded paper: media:[{path|url|file|src,
+		// alt?, caption?}]. The strict decoder knows Media already; the flexible
+		// decoder needs the same so real models that omit tool calls keep them.
+		// Key lookup is case-insensitive: real models emit "Media", "Rubric",
+		// "Explanation" and "Answer" capitalised (Go's encoding/json matches
+		// "media" case-insensitively for the strict struct, but this flexible
+		// map decoder is exact-match unless we normalise).
+		if rawMedia, ok := entry["media"]; ok && len(rawMedia) > 0 && string(rawMedia) != "null" {
+			item.Media = decodeFlexibleMedia(rawMedia)
+		}
+		if len(item.Media) == 0 {
+			for _, alias := range []string{"images", "figures", "figureslist"} {
+				if v, ok := entry[alias]; ok {
+					if parsed := decodeFlexibleMedia(v); len(parsed) > 0 {
+						item.Media = parsed
+						break
+					}
+				}
+			}
+		}
 		if rawPlot, ok := entry["plot"]; ok && len(rawPlot) > 0 && string(rawPlot) != "null" {
 			item.Plot = append(json.RawMessage(nil), rawPlot...)
 		}
@@ -534,6 +581,131 @@ func decodeAssessmentItemsFlexibly(raw []byte) ([]exam.AssessmentItem, error) {
 		items = append(items, item)
 	}
 	return items, nil
+}
+
+// flexibleOptionTexts accepts the option shapes real models emit: plain
+// strings, or objects such as {"label":"A","text":"实"} / {"key":"A","value":"$x^2$"}.
+// Objects are reduced to their text; a bare label that duplicates the letter
+// already drawn by the UI ("A", "A.") is dropped.
+func flexibleOptionTexts(raw json.RawMessage) []string {
+	var plain []string
+	if json.Unmarshal(raw, &plain) == nil {
+		return plain
+	}
+	var objects []map[string]any
+	if json.Unmarshal(raw, &objects) != nil {
+		var mixed []any
+		if json.Unmarshal(raw, &mixed) != nil {
+			return nil
+		}
+		out := make([]string, 0, len(mixed))
+		for _, entry := range mixed {
+			switch value := entry.(type) {
+			case string:
+				out = append(out, value)
+			case map[string]any:
+				if text := optionObjectText(value); text != "" {
+					out = append(out, text)
+				}
+			case float64:
+				out = append(out, strconv.FormatFloat(value, 'f', -1, 64))
+			}
+		}
+		return out
+	}
+	out := make([]string, 0, len(objects))
+	for _, entry := range objects {
+		if text := optionObjectText(entry); text != "" {
+			out = append(out, text)
+		}
+	}
+	return out
+}
+
+// lowerKeys returns a copy of a decoded JSON object with lower-cased keys, so
+// {"Label":"A","Content":"..."} and {"label":"A","text":"..."} are equivalent.
+func lowerKeys(entry map[string]any) map[string]any {
+	out := make(map[string]any, len(entry))
+	for key, value := range entry {
+		out[strings.ToLower(strings.TrimSpace(key))] = value
+	}
+	return out
+}
+
+func optionObjectText(raw map[string]any) string {
+	entry := lowerKeys(raw)
+	text := func(keys ...string) string {
+		for _, key := range keys {
+			if value, ok := entry[key]; ok {
+				if s, isString := value.(string); isString && strings.TrimSpace(s) != "" {
+					return strings.TrimSpace(s)
+				}
+			}
+		}
+		return ""
+	}
+	label := text("label", "key", "letter", "id")
+	body := text("text", "content", "value", "latex", "math", "option", "title", "description", "md")
+	if body == "" {
+		// {"C":"中"} — the option letter used as the key. Take the first
+		// string value whose key is not itself a label-ish field.
+		for key, value := range entry {
+			if s, ok := value.(string); ok && strings.TrimSpace(s) != "" && key != "label" && key != "key" && key != "id" && key != "letter" {
+				body = strings.TrimSpace(s)
+				break
+			}
+		}
+	}
+	if body == "" {
+		return label
+	}
+	// Some models write {"label":"A","text":"A. $x^2$"}: the letter already
+	// drawn by the page (and by normalizeFlexibleOptions) must not repeat.
+	body = strings.TrimSpace(body)
+	if label != "" && len([]rune(label)) <= 3 {
+		for _, sep := range []string{".", "．", "、", ")", "）", ":", "："} {
+			if strings.HasPrefix(body, label+sep) {
+				if rest := strings.TrimSpace(strings.TrimPrefix(body, label+sep)); rest != "" {
+					return rest
+				}
+			}
+		}
+	}
+	return body
+}
+
+// decodeFlexibleMedia accepts objects with path/url/file/src plus alt/caption.
+func decodeFlexibleMedia(raw json.RawMessage) []exam.Media {
+	var list []map[string]any
+	if json.Unmarshal(raw, &list) != nil {
+		var single map[string]any
+		if json.Unmarshal(raw, &single) == nil && single != nil {
+			list = []map[string]any{single}
+		}
+	}
+	out := make([]exam.Media, 0, len(list))
+	for _, raw := range list {
+		if raw == nil {
+			continue
+		}
+		entry := lowerKeys(raw)
+		text := func(keys ...string) string {
+			for _, key := range keys {
+				if value, ok := entry[key].(string); ok && strings.TrimSpace(value) != "" {
+					return strings.TrimSpace(value)
+				}
+			}
+			return ""
+		}
+		media := exam.Media{
+			Path: text("path", "url", "file", "src", "image"), Alt: text("alt", "title", "description", "name"),
+			Caption: text("caption", "label"),
+		}
+		if media.Path != "" {
+			out = append(out, media)
+		}
+	}
+	return out
 }
 
 // normalizeFlexibleOptions trims option text, drops blank entries and removes a

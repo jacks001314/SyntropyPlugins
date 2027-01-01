@@ -126,6 +126,14 @@ func (s *Service) dshAssessmentEndpoint(ctx context.Context, endpoint string, pa
 		return s.dshAssessmentJob(ctx, response, "assessment/regrade", dshAssessmentResultView)
 	case "assessment/reset":
 		return s.dshCallGo(ctx, "teacher.assessment_reset", map[string]any{"examId": dshString(payload, "examId")})
+	case "assessment/file-part":
+		return s.dshAssessmentFilePart(ctx, payload)
+	case "assessment/save-layout":
+		return s.dshAssessmentSaveLayout(ctx, payload)
+	case "assessment/save-asset":
+		return s.dshAssessmentSaveAsset(ctx, payload)
+	case "assessment/asset":
+		return s.dshAssessmentAsset(ctx, payload)
 	}
 	return nil, dshUnsupported(endpoint)
 }
@@ -307,7 +315,8 @@ func dshAssessmentResultsView(results []any) []any {
 					continue
 				}
 				mapped = append(mapped, map[string]any{
-					"url": dshString(m, "url"), "alt": dshString(m, "alt"), "caption": dshString(m, "caption"),
+					"url": dshString(m, "url"), "path": firstNonEmpty(dshString(m, "path"), dshString(m, "url")),
+					"alt": dshString(m, "alt"), "caption": dshString(m, "caption"),
 				})
 			}
 			item["media"] = mapped

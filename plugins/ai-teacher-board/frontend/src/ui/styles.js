@@ -841,6 +841,9 @@ button[data-page-link]:not(.aha-btn):hover{text-decoration-style:solid;color:var
 .aha-assessQuestionList{display:flex;flex-direction:column;gap:12px}
 .aha-assessQuestionPreview{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border:1px solid var(--aha-border);border-radius:10px;background:var(--aha-soft)}
 .aha-assessSittingHead{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap}
+.aha-assessSittingMeta{display:flex;align-items:center;gap:12px;min-height:22px;margin:4px 0 0}
+.aha-assessSaved{display:inline-flex;align-items:center;min-height:22px;color:var(--aha-brand);font-size:13px;white-space:nowrap}
+.aha-assessSaved:empty{visibility:hidden}
 .aha-assessTimer{display:flex;flex-direction:column;align-items:flex-end;gap:2px;padding:8px 14px;border:1px solid var(--aha-border);border-radius:12px;background:var(--aha-surface);font-variant-numeric:tabular-nums}
 .aha-assessTimer span{font-size:12.5px;color:var(--aha-muted)}
 .aha-assessTimer strong{font-size:24px;letter-spacing:.02em}
@@ -856,6 +859,9 @@ button[data-page-link]:not(.aha-btn):hover{text-decoration-style:solid;color:var
 .aha-assessAnswerInput{max-width:220px}
 .aha-assessWork{min-height:110px}
 .aha-assessMedia{max-width:100%;border-radius:8px;border:1px solid var(--aha-border)}
+.aha-assessFigures{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-start}
+.aha-assessFigure{margin:0;display:flex;flex-direction:column;gap:4px;max-width:100%}
+.aha-assessLayoutStatus{display:flex;align-items:center;gap:8px;margin:0;padding:8px 12px;border:1px solid var(--aha-border);border-radius:10px;background:var(--aha-soft);color:var(--aha-text);font-size:13.5px}
 .aha-assessSubmitBar{position:sticky;bottom:12px;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 14px;border:1px solid var(--aha-border);border-radius:12px;background:var(--aha-surface);box-shadow:0 8px 24px rgba(0,0,0,.12)}
 .aha-assessReportHead{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}
 .aha-assessReportHead[data-passed=true]{border-color:#9ad4b6}

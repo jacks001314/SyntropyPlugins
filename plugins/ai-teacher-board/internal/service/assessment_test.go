@@ -34,6 +34,9 @@ func installAssessmentHost(t *testing.T, service *Service, reply func(call asses
 		*calls = append(*calls, call)
 		emit(pluginruntime.HostEvent{Event: "delta", Seq: 1, Data: json.RawMessage(`{"text":"正在处理"}`)})
 		emit(pluginruntime.HostEvent{Event: "done", Seq: 2, Done: true})
+		if fixed := repairReplyFor(call.Params); fixed != "" {
+			return mustRaw(map[string]any{"text": fixed, "model": "repair"}), nil
+		}
 		return reply(call)
 	}
 	return calls
@@ -286,8 +289,11 @@ func TestAssessmentGenerateUsesAgentRunAndCallbackTool(t *testing.T) {
 	if job == nil || job["status"] != "completed" {
 		t.Fatalf("generate job = %#v", object)
 	}
-	if len(*calls) != 1 {
-		t.Fatalf("agent.run calls = %d", len(*calls))
+	if len(*calls) != 2 || (*calls)[0].Method != "run" || (*calls)[1].Method != "chat" {
+		t.Fatalf("agent.run + reference repair calls = %d (%s, %s)", len(*calls), (*calls)[0].Method, (*calls)[len(*calls)-1].Method)
+	}
+	if repair := repairReplyFor((*calls)[1].Params); repair == "" {
+		t.Fatalf("second call is not the reference repair request")
 	}
 	stored, err := service.store.GetAssessment(ctx, id)
 	if err != nil {

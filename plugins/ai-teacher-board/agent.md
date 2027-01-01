@@ -310,3 +310,53 @@
 
 - 设置页上传至少一份资料后：不再渲染「出题数量」与「重点范围」输入框；标题变为「按上传资料整理全部考题」，展示“已上传 N 份资料 · 将按资料中的全部原题整理”，按钮为「整理全部题目」，进行中显示「智能体正在逐题整理全部资料…」。请求体只发送 `{"examId": …}`。
 - 未上传任何资料时：保持「出题数量 + 重点范围 + 生成考题」的原有界面与请求。
+## 0.6.2 PDF 版面还原、原卷图形与真实模型兼容（Issue #50）
+
+本节是对 0.6.0/0.6.1 考试系统的修正，冲突时以本节和 `internal/service/assessment_agent.go`、`internal/service/assessment_fallback.go` 的 system prompt 为准。
+
+### 背景：为什么不再用 Go 文本抽取给模型读 PDF
+
+- 旧版 `internal/service/pdf_extract.go` 用通用库抽 PDF 文本，会丢掉大量数学排版的公式字形：整式乘除的上下标、分式、∠/△/≌/∥/⊥/° 等 Symbol 字体字符，以及原卷里的几何图（嵌入位图）。真实 29 页初二期中数学教师版 PDF 上，模型只拿到残缺文本，于是出现了「原卷四个选项均为图片公式，无法还原」这类占位选项和坐标写错。
+- 运行环境核实：桌面插件应用的 `agent.run` 线程只有动态工具 `call_v2_plugin`，没有文件读取、shell 或看图能力，工具返回值只能是文本。因此「把 PDF 丢进目录让 agent.run 自己看图」在当前宿主不可行；插件改用浏览器里的 **pdf.js** 做版面还原，把还原后的正文和原卷图裁剪件写入考试工作目录，智能体读取的是这份还原结果，原件 PDF 一直保留在工作目录里。
+
+### 页面端（浏览器，pdf.js 4.10.38，全部资源在插件 `ui/pdfjs/` 内，无外网）
+
+- `frontend/src/core/pdf-layout.js`：`transcribePdfPage(items, {page, figures})` 把 pdf.js `getTextContent({disableNormalization:true})` 返回的逐字形片段（含坐标、宽高）还原为按页按行的正文：
+  - 按纵向区间把不同数学字体的片段聚成一行；忽略着重号（全角句点）与印刷页脚「第 N 页/共 N 页」；
+  - 行顶部上方的通栏水印/广告（如培训机构横幅、二维码提示）整行丢弃；
+  - 小字号且相对基线抬高的片段写成 `x^{2}`，降低的写成 `S_{1}`；多字符数学块（如 `"x y"`、`"a b"`、`"ab"`）里的脚本按横向位置拆开挂到它前面的字母：`x y`+上标 3 → `x^{3}y`，`a b`+上标 2 → `a^{2}b`；
+  - 同一位置上下叠放的分子/分母（算子后的上标与下标）写成 `\frac{1}{2}`；相邻同角色片段合并为一个指数；`S` 后的 Δ + 字母并入下标（`S_{\triangle ABC}`）；
+  - Symbol 字体的私有区码位（U+F0xx）映射回数学符号：∠ × ÷ ⋅ ° ± ≤ ≥ ≠ ∴ Δ → 等（`PDF_SYMBOL_MAP`）；多片大字括号（F0E6–E8、F0EC–EF、F0F6–F8）丢弃；仍未知的字形输出 `□`，并在提示词中告知模型这是不可读字形。
+  - 原卷嵌入位图（`getOperatorList()` 的 `paintImageXObject` 等算子经 CTM 变换得到 PDF 用户坐标包围盒）过滤掉 8pt 以下的小点与右上角二维码/机构印章，按阅读顺序在正文对应位置插入 `[原卷图 assets/fig-pN-M.jpg]`。
+- `frontend/src/ui/exam-pdf.js`：上传后（或打开旧考试发现 PDF 没有 `layout` 字段时）自动在页面里用 pdf.js 解析：`assessment/file-part` 分段取 PDF 原件（新上传直接用浏览器里的 File 字节）→ 逐页转写 → 把每个图形用同一页面渲染到 2x canvas 后按包围盒裁成 JPEG（≤380KB/张）→ `assessment/save-asset` 写入 `<workdir>/assets/` → `assessment/save-layout` 写入 `<stored>.layout.md`。
+- 还原过程中页面显示「正在用 pdf.js 还原 PDF 版面…第 N / M 页」与裁剪进度；还原完成前「整理全部题目」按钮禁用，失败时显示明确原因并阻止用残缺资料出题。文件行显示「已还原版面」。
+
+### 服务端（Go）
+
+- `exam.AssessmentFile` 新增 `layout` 字段（工作目录里的 `.layout.md` 文件名）。PDF 上传后 `extracted` 为空、`warning` 说明「将在页面用 pdf.js 还原版面」；不再把 Go 抽取文本当作 PDF 的题目正文（TXT/Markdown/DOCX 仍走 `extracted` 的 `.txt`）。
+- 新增 DSH 端点（`internal/service/assessment_layout.go`，在 `dsh_dispatch.go`/`dsh_assessments.go` 注册）：
+  - `assessment/file-part {examId, stored, from, to}`：按区间返回 PDF 原件 base64（每段 ≤3MiB，沿用 `originalPartDefault/originalPartMax` 常量），`stored` 必须是本次考试上传的 PDF；
+  - `assessment/save-layout {examId, stored, text}`：写 `<stored>.layout.md`（≤4MiB），把文件的 `layout` 设为该文件名、清空 `extracted`/`warning`，重写 `manifest.md`；考试已开始或已交卷时拒绝；
+  - `assessment/save-asset {examId, name, base64}`：单张 JPEG/PNG ≤512KB，文件名必须匹配 `^[A-Za-z0-9][A-Za-z0-9._-]{0,80}\.(jpg|jpeg|png|webp)$`，写入 `<workdir>/assets/`，拒绝 `../`、子目录、符号链接和其他扩展名；
+  - `assessment/asset {examId, name}`：返回该原卷图形的 base64 与 mime，供页面 `<img>` 显示（考试中、报告、出题预览都用它），同样做文件名与符号链接校验。
+- `teacher.exam_workdir_read` 读取 `.pdf` 时改为返回 `<stored>.layout.md`（带 `layout:true`），没有还原结果时返回明确错误「这份 PDF 还没有版面还原结果…」，不再返回旧 Go 抽取文本；`.txt`/`.md` 等照旧。
+- `manifest.md` 额外写出每份文件的 layout/旧抽取说明与「读取约定」：`x^{2}`、`S_{1}`、`\frac{1}{2}` 的含义，`[原卷图 assets/…]` 对应 `media` 的写法，表格与公式要求。
+- 题目写入时 `bindAssessmentItemAssets` 校验 `media`：只保留 `path`（或 `url`）指向本次考试某份 layout 中出现过的 `[原卷图 assets/…]`、且文件真实存在于 `assets/` 的项，重写为 `path:"assets/fig-pN-M.jpg"`；绝对路径、URL scheme、`../`、未在本卷 layout 出现过的图、不存在的文件全部丢弃。`teacher.exam_submit_items` 与「模型只返回 JSON」两条路径都调用它。
+- `sanitizeAssessmentForStudent`、`assessmentReport`、`dshAssessmentResultsView` 完整保留并映射 `media.path`（0.6.0/0.6.1 在报告映射时丢了 `path`，导致考试页与成绩页看不到图）。
+
+### 提示词（system prompt 与任务提示，均随代码维护）
+
+- `assessmentGenerateSystemPrompt`（agent.run 主路径）与 `assessmentGenerateDocumentRules` 明确：先读 manifest.md，PDF 读 `*.layout.md`（全部页含末尾答案页），不把 `.pdf` 原件或旧抽取文本当题目正文；layout 记号转规范 LaTeX（`x^{2}`→`$x^2$`、`S_{1}`→`$S_1$`、`\frac{1}{2}`→`$\frac{1}{2}$`）；每个 `[原卷图 assets/fig-pN-M.jpg]` 写进对应题的 `media:[{"path":"assets/fig-pN-M.jpg","alt":"…"}]`，不要用 SVG 重画原卷已有图；`□` 用上下文/答案页还原；**禁止**「原卷公式为图片，无法还原」「原卷选项均为图片，文字无法抽取」「此处省略公式」「（略）」等占位，每个题干和每个选项必须完整；表格转 Markdown 表格；答案页不算考题；简答/过程题 `answer` 写完整参考解答、`rubric` 给 2–5 条可给分步骤要点、`explanation` 写实际推理（不得只写「证明见解析」「略」）；原卷条件逐字照抄，不自行添加原文没有的绝对值/括号，疑点写进 feedback。
+- `assessmentGenerateChatSystemPrompt`（agent.chat 无工具回退）补充同样的字段约定：`media` 数组、`rubric` 字符串数组、版面记号转 LaTeX、禁止占位。
+- `assessmentMaterialBundle`（回退的上下文打包）优先读 `file.layout`（找不到 layout 的 PDF 直接报错要求先在页面完成还原，不再用 Go 抽取顶替），把 layout 全文按原样嵌入，并在每份资料标题后说明正文来自版面还原、图形标签需写进 media。资料合计超过 1 MiB 仍显式报错不截断。
+- 真实判卷字段兼容：真实判卷模型返回 `{"itemId":"q-1","score":3,"comment":"选C，正确。"}`（score/comment）而非任务要求的 `points/feedback`。原先直接反序列化到 `exam.AssessmentGrade`，导致所有分数静默变成 0、评语为空，而总评仍写着 "总分106/120"——一份全对的卷子被记成 0 分。现在 `decodeGradesFlexibly`（`assessments.go`）同时服务「模型只返回 JSON」与 `teacher.exam_submit_grades` 回调两条路径：键名大小写不敏感，得分接受 `points/point/score/marks/grade/value` 及 `"3分"`、`"2/3"`、`{"score":3}` 等写法，评语接受 `feedback/comment/reason/remark/note/explanation`，`itemId` 接受 `q-3/3/"第3题"/数字`；缺评语但有得分时补默认中文评语；支持 `summary` 作为总评、`results` 作为成绩列表别名。真实返回样本固化为 `testdata/real_grade_score_comment.json`，回归测试 `grade_compat_test.go` 校验 29 题逐题得分与评语均保留、逐题之和 106 = 总评 106/120。判卷 system prompt 与回退提示同时明确要求写 `points/feedback` 并保持总分等于逐题之和。
+- 开始考试的路由修复：`Setup.startExam()` 原先只调用 `navigate('assessment', { examId })`，但 `App.jsx` 以 `route.screen + JSON.stringify(route.params)` 作为页面 key，参数没变导致不会重新挂载，`useLoad` 缓存仍是开考前的 `attempt` 为空，点击「开始考试」后一直停在设置页（真实 E2E 在等待倒计时时超时发现）。现在带上 `started: Date.now()` 触发重载，倒计时、29 道题、公式与原卷图立即出现。
+- 真实模型兼容：`decodeAssessmentItemsFlexibly` 新增 `media`（别名 `images/figures/figuresList`，对象取 `path/url/file/src` 与 `alt/caption`）解析；`flexibleOptionTexts`/`optionObjectText` 支持真实模型常见的选项对象 `{"label":"A","text":"实"}`、`{"key":"D","value":"$x^2$"}`、`{"C":"中"}` 及混合数组，并在带 label 时剥掉正文里重复的 `A.`/`B．` 前缀；选择题的 `answer` 仍按 label/文本匹配回字母。
+- 判卷沿用 0.6.0/0.6.1 的 `exam_grading_context` / `exam_submit_grades` 与单轮回退；题干、参考答案与 rubric 的质量直接决定得分合理性。
+
+### 页面展示与验收
+
+- Setup 预览、Sitting 考试中、Report 成绩报告三处都渲染 `item.media`：`ExamMedia` 通过 `assessment/asset` 取图并显示为 `<img>`（带缓存、加载中/失败提示、alt/caption）。选项和题干里的 `$...$`/`$$...$$` LaTeX 由 KaTeX 渲染，Markdown 表格由 `RichText` 渲染。
+- 实测（29 页《2023 北京北师大实验中学初二（上）期中数学（教师版）》）：页面 36 秒左右完成 29 页转写并裁出 36 张原卷图（4KB–30KB/张）；真实智能体返回 29 题/120 分；第 6 题四个选项均为完整 LaTeX 公式；第 2 题恢复 `(5,-3)` 关于 y 轴对称选 A；第 7 题 D 选项 `$AD=\frac{1}{2}BC$`；21 题 `x^{3}y`、27 题 `4a^{3}b+6a^{2}b^{2}`；18 道带图题的 19 张原卷图全部通过 `media.path` 显示；题干/选项无占位文字；预览页 0 个 KaTeX 错误。
+- 相关内容：`internal/service/assessment_layout_test.go`、`real_model_v3_test.go`（真实模型返回对象选项的回归样本 `testdata/real_model_29_v3.json`）。
+

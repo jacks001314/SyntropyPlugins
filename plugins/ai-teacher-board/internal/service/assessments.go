@@ -706,7 +706,18 @@ func (s *Service) ingestAssessmentUpload(ctx context.Context, examID, name strin
 	}
 	text, kind, pages, warning := extractTextForAssessment(safeName, data)
 	extracted := ""
-	if strings.TrimSpace(text) != "" {
+	if kind == "pdf" {
+		// A PDF is read through the exam page's pdf.js layout transcription
+		// (<stored>.layout.md + assets/fig-*.jpg), never through the lossy Go
+		// text extraction: that drops formula glyphs and superscripts. Until the
+		// page has transcribed it the file stays unread for authoring, with an
+		// explicit notice instead of a misleading "text layer missing".
+		text = ""
+		warning = "PDF 将在考试页面用 pdf.js 还原版面（公式上下标、原卷图形）后交给智能体读取"
+		if pages <= 0 {
+			warning = "PDF 读取失败，请确认文件没有损坏后重新上传"
+		}
+	} else if strings.TrimSpace(text) != "" {
 		extracted = stored + ".txt"
 		_ = os.WriteFile(filepath.Join(dir, extracted), []byte(text), 0o600)
 	}
@@ -760,14 +771,23 @@ func (s *Service) writeAssessmentWorkManifest(value exam.Assessment) error {
 			fmt.Fprintf(&b, "，%d 页", file.Pages)
 		}
 		b.WriteString("）")
-		if file.Extracted != "" {
-			fmt.Fprintf(&b, "，抽取文本 `%s`", file.Extracted)
+		if file.Layout != "" {
+			fmt.Fprintf(&b, "，PDF 版面还原 `%s`（公式上下标与符号已还原；原卷图形在 `assets/`，文中以 `[原卷图 assets/…]` 标出位置）", file.Layout)
+			if file.Extracted != "" {
+				fmt.Fprintf(&b, "，旧文本抽取 `%s`（内容残缺，仅供了解大意，不得用来做题）", file.Extracted)
+			}
+		} else if file.Extracted != "" {
+			fmt.Fprintf(&b, "，文本 `%s`", file.Extracted)
 		}
 		if file.Warning != "" {
 			fmt.Fprintf(&b, "，注意：%s", file.Warning)
 		}
 		b.WriteString("\n")
 	}
+	b.WriteString("\n## 读取约定\n\n")
+	b.WriteString("- PDF：先读对应的 `*.layout.md`。其中 `x^{2}`、`S_{1}` 是上下标，`\\frac{1}{2}` 是竖排分数，`[原卷图 assets/fig-pN-M.jpg]` 是原卷里的一幅图（已裁成图片）。\n")
+	b.WriteString("- 题目中的图形：在 items 的 `media` 里用 `[{\"path\":\"assets/fig-pN-M.jpg\",\"alt\":\"…\"}]` 引用 layout 里出现的原卷图，不要自己重画成可能失真的 SVG。\n")
+	b.WriteString("- 表格用 Markdown 表格；公式用 LaTeX（`$...$` / `$$...$$`）；上下标必须写进公式，不能丢。\n")
 	return os.WriteFile(filepath.Join(dir, "manifest.md"), []byte(b.String()), 0o600)
 }
 
@@ -862,7 +882,32 @@ func (s *Service) assessmentWorkRead(ctx context.Context, examID, relPath string
 		return nil, storage.ErrNotFound
 	}
 	lower := strings.ToLower(cleaned)
-	if strings.HasSuffix(lower, ".pdf") || strings.HasSuffix(lower, ".docx") || strings.HasSuffix(lower, ".doc") {
+	if strings.HasSuffix(lower, ".pdf") {
+		value, loadErr := s.store.GetAssessment(ctx, examID)
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		layout := cleaned + ".layout.md"
+		for _, file := range value.Files {
+			if file.Layout != "" && (file.Stored == cleaned || file.Layout == cleaned) {
+				layout = file.Layout
+				break
+			}
+		}
+		layoutPath := filepath.Join(dir, filepath.FromSlash(layout))
+		if strings.HasPrefix(layout, cleaned) || filepath.Base(layout) == layout {
+			if data, readErr := os.ReadFile(layoutPath); readErr == nil {
+				text := string(data)
+				truncated := len(text) > assessmentWorkTextLimit
+				if truncated {
+					text = string([]byte(text)[:assessmentWorkTextLimit])
+				}
+				return map[string]any{"path": layout, "text": text, "truncated": truncated, "layout": true}, nil
+			}
+		}
+		return nil, dshErr("invalid", "这份 PDF 还没有版面还原结果。请先在考试页面上传并等待「已还原版面」，再读取 "+cleaned+".layout.md；旧式文本抽取会丢公式，不可用于出题。")
+	}
+	if strings.HasSuffix(lower, ".docx") || strings.HasSuffix(lower, ".doc") {
 		data, readErr := os.ReadFile(absolute)
 		if readErr != nil {
 			return nil, readErr
@@ -898,8 +943,8 @@ func assessmentReport(value exam.Assessment, attempt exam.AssessmentAttempt) map
 		public := item
 		media := make([]exam.Media, 0, len(item.Media))
 		for _, entry := range item.Media {
-			if entry.URL != "" {
-				media = append(media, exam.Media{URL: entry.URL, Alt: entry.Alt, Caption: entry.Caption})
+			if entry.URL != "" || entry.Path != "" {
+				media = append(media, exam.Media{Path: firstNonEmpty(entry.Path, entry.URL), URL: entry.URL, Alt: entry.Alt, Caption: entry.Caption})
 			}
 		}
 		if len(media) > 0 {
@@ -1378,17 +1423,237 @@ func parseGradesFromAgentText(text string, value exam.Assessment) ([]exam.Assess
 	if err != nil {
 		return nil, "", err
 	}
+	grades, feedback, err := decodeGradesFlexibly(raw, value)
+	if err != nil {
+		return nil, feedback, err
+	}
+	if len(grades) == 0 {
+		return nil, feedback, errors.New("no grades returned")
+	}
+	return grades, feedback, nil
+}
+
+// decodeGradesFlexibly reads the grading payload the way real models write it.
+// Models commonly use {"itemId":"q-1","score":3,"comment":"..."} (score and
+// comment) instead of the documented points/feedback, or omit feedback for
+// full marks. Unmarshalling straight into exam.AssessmentGrade silently turned
+// every score into 0 and every comment into "" — a correct paper was graded
+// 0/120. Aliases are matched case-insensitively; points may be a number or a
+// string like "3分" / "3/3"; itemId may be "q-3", "3" or number 3.
+func decodeGradesFlexibly(raw []byte, value exam.Assessment) ([]exam.AssessmentGrade, string, error) {
 	var payload struct {
-		Grades   []exam.AssessmentGrade `json:"grades"`
-		Feedback string                 `json:"feedback"`
+		Grades   []map[string]json.RawMessage `json:"grades"`
+		Results  []map[string]json.RawMessage `json:"results"`
+		Feedback string                       `json:"feedback"`
+		Summary  string                       `json:"summary"`
 	}
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		return nil, "", err
 	}
-	if len(payload.Grades) == 0 {
-		return nil, payload.Feedback, errors.New("no grades returned")
+	entries := payload.Grades
+	if len(entries) == 0 {
+		entries = payload.Results
 	}
-	return payload.Grades, payload.Feedback, nil
+	feedback := strings.TrimSpace(payload.Feedback)
+	if feedback == "" {
+		feedback = strings.TrimSpace(payload.Summary)
+	}
+	if len(entries) == 0 {
+		// A bare array: [{"itemId":...}, ...]
+		var list []map[string]json.RawMessage
+		if json.Unmarshal(raw, &list) == nil {
+			entries = list
+		}
+	}
+	byID := map[string]exam.AssessmentItem{}
+	for _, item := range value.Items {
+		byID[item.ID] = item
+	}
+	resolve := func(text string) (string, bool) {
+		text = strings.TrimSpace(text)
+		if text == "" {
+			return "", false
+		}
+		if _, ok := byID[text]; ok {
+			return text, true
+		}
+		lower := strings.ToLower(text)
+		if _, ok := byID[lower]; ok {
+			return lower, true
+		}
+		for _, prefix := range []string{"q-", "q_", "question-", "question_", "item-", "item_", "#"} {
+			if strings.HasPrefix(lower, prefix) {
+				candidate := "q-" + strings.TrimPrefix(lower, prefix)
+				if _, ok := byID[candidate]; ok {
+					return candidate, true
+				}
+			}
+		}
+		digits := strings.TrimRight(text, ".、） )")
+		for _, prefix := range []string{"q-", "q_", "#", "第"} {
+			digits = strings.TrimPrefix(digits, prefix)
+		}
+		digits = strings.TrimSuffix(digits, "题")
+		if n, convErr := strconv.Atoi(strings.TrimSpace(digits)); convErr == nil {
+			candidate := fmt.Sprintf("q-%d", n)
+			if _, ok := byID[candidate]; ok {
+				return candidate, true
+			}
+			for id, item := range byID {
+				if item.Number == n {
+					return id, true
+				}
+			}
+		}
+		return "", false
+	}
+	out := make([]exam.AssessmentGrade, 0, len(entries))
+	for _, rawEntry := range entries {
+		entry := make(map[string]json.RawMessage, len(rawEntry))
+		for key, v := range rawEntry {
+			entry[strings.ToLower(strings.TrimSpace(key))] = v
+		}
+		first := func(keys ...string) (json.RawMessage, bool) {
+			for _, key := range keys {
+				if v, ok := entry[key]; ok && len(v) > 0 && string(v) != "null" {
+					return v, true
+				}
+			}
+			return nil, false
+		}
+		text := func(keys ...string) string {
+			for _, key := range keys {
+				v, ok := entry[key]
+				if !ok || len(v) == 0 {
+					continue
+				}
+				var s string
+				if json.Unmarshal(v, &s) == nil && strings.TrimSpace(s) != "" {
+					return strings.TrimSpace(s)
+				}
+			}
+			return ""
+		}
+		idText := text("itemid", "item_id", "id", "qid", "questionid", "question_id", "number", "no", "index", "question")
+		if idText == "" {
+			if v, ok := first("itemid", "item_id", "id", "questionid", "question_id", "number", "no", "index"); ok {
+				var num float64
+				if json.Unmarshal(v, &num) == nil {
+					idText = strconv.FormatFloat(num, 'f', -1, 64)
+				}
+			}
+		}
+		id, ok := resolve(idText)
+		if !ok {
+			continue
+		}
+		item := byID[id]
+		pointsSet := false
+		points := 0.0
+		if v, ok := first("points", "point", "score", "marks", "mark", "grade", "awarded", "awardedpoints", "awarded_points", "value", "result"); ok {
+			points, pointsSet = flexibleGradePoints(v)
+		}
+		correctFlag := false
+		if v, ok := first("correct", "full", "fullmarks", "full_marks", "is_correct", "iscorrect"); ok {
+			var flag bool
+			if json.Unmarshal(v, &flag) == nil {
+				correctFlag = flag
+			}
+		}
+		if !pointsSet {
+			if correctFlag {
+				points = item.Points
+			} else {
+				points = 0
+			}
+		}
+		feedbackText := text("feedback", "comment", "comments", "reason", "remark", "remarks", "note", "notes", "explanation", "analysis", "message")
+		if feedbackText == "" && correctFlag && points >= item.Points-0.0001 {
+			feedbackText = "回答正确，得满分。"
+		}
+		if feedbackText == "" {
+			feedbackText = fmt.Sprintf("得分 %.2f / %.2f。", points, item.Points)
+		}
+		reference := text("reference", "referenceanswer", "reference_answer", "correctanswer", "correct_answer", "answer", "standardanswer", "modelanswer", "solution")
+		grade := exam.AssessmentGrade{
+			ItemID: id, Points: points, Max: item.Points, Feedback: feedbackText, Reference: reference,
+			Correct: correctFlag || points >= item.Points-0.0001,
+			Partial: points > 0.0001 && points < item.Points-0.0001,
+		}
+		if v, ok := first("keypoints", "key_points", "keypoints", "scoringpoints", "scoring_points", "criteria", "steps", "rubric"); ok {
+			grade.KeyPoints = flexibleGradeStringList(v)
+		}
+		if v, ok := first("needsreview", "needs_review", "review", "flagged", "needreview"); ok {
+			var flag bool
+			if json.Unmarshal(v, &flag) == nil {
+				grade.NeedsReview = flag
+			}
+		}
+		out = append(out, grade)
+	}
+	return out, feedback, nil
+}
+
+// flexibleGradePoints reads a numeric score, a numeric string, "3分", "3/3"
+// or {"score":3}.
+func flexibleGradePoints(raw json.RawMessage) (float64, bool) {
+	var num float64
+	if json.Unmarshal(raw, &num) == nil {
+		return num, true
+	}
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		text = strings.TrimSpace(text)
+		if text == "" {
+			return 0, false
+		}
+		// "3/3": award the numerator.
+		if idx := strings.Index(text, "/"); idx > 0 {
+			text = strings.TrimSpace(text[:idx])
+		}
+		text = strings.TrimSuffix(text, "分")
+		text = strings.TrimSpace(strings.TrimLeft(text, "+"))
+		if f, err := strconv.ParseFloat(text, 64); err == nil {
+			return f, true
+		}
+		return 0, false
+	}
+	var nested map[string]json.RawMessage
+	if json.Unmarshal(raw, &nested) == nil {
+		for _, key := range []string{"points", "point", "score", "marks", "value"} {
+			if v, ok := nested[key]; ok {
+				return flexibleGradePoints(v)
+			}
+		}
+	}
+	return 0, false
+}
+
+func flexibleGradeStringList(raw json.RawMessage) []string {
+	var list []string
+	if json.Unmarshal(raw, &list) == nil {
+		out := make([]string, 0, len(list))
+		for _, entry := range list {
+			if trimmed := strings.TrimSpace(entry); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		return out
+	}
+	var text string
+	if json.Unmarshal(raw, &text) == nil && strings.TrimSpace(text) != "" {
+		out := []string{}
+		for _, line := range strings.Split(text, "\n") {
+			line = strings.TrimSpace(line)
+			line = strings.TrimSpace(strings.TrimLeft(line, "-*•·"))
+			line = strings.TrimSpace(strings.TrimLeft(line, "0123456789.、)）"))
+			if line != "" {
+				out = append(out, line)
+			}
+		}
+		return out
+	}
+	return nil
 }
 
 func (s *Service) saveAssessmentGrades(ctx context.Context, examID, attemptID string, grades []exam.AssessmentGrade, feedback, gradedBy string) (exam.AssessmentAttempt, error) {

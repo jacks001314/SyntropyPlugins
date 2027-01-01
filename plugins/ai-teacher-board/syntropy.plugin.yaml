@@ -1,6 +1,6 @@
 schemaVersion: syntropy.plugin/v2
 id: syntropy.ai-teacher-board
-version: 0.6.1
+version: 0.6.2
 publisher: syntropy
 displayName: AI 教师黑板
 icon: icon.svg
@@ -159,13 +159,13 @@ agent:
       description: Mark a queued teacher request in progress, completed or dismissed.
     - name: teacher-exam-workdir-list
       method: teacher.exam_workdir_list
-      description: List files in an exam work directory (uploaded originals, extracted .txt copies, manifest.md, course.md, exam.md). Params {examId}. Only the per-exam directory is visible.
+      description: List files in an exam work directory (uploaded originals, PDF layout transcripts *.layout.md produced by pdf.js, extracted .txt for TXT/DOCX, manifest.md, course.md, exam.md). Params {examId}. Only the per-exam directory is visible.
     - name: teacher-exam-workdir-read
       method: teacher.exam_workdir_read
-      description: Read one file inside an exam work directory. Params {examId, path}; path is relative to the work directory and cannot escape it.
+      description: Read one file inside an exam work directory. Params {examId, path}; path is relative to the work directory and cannot escape it. Reading an uploaded PDF returns its pdf.js layout transcript (formulas with super/subscripts, symbol-font glyphs mapped back, original figure markers [原卷图 assets/fig-pN-M.jpg]) instead of a lossy plain-text extraction.
     - name: teacher-exam-submit-items
       method: teacher.exam_submit_items
-      description: Persist agent-authored exam questions. Params {examId, items:[{kind, prompt, options, answer, tolerance, unit, rubric, explanation, points, difficulty, source, page, svg, plot}], feedback?, source?}. Returns saved counts and total points.
+      description: Persist agent-authored exam questions. Params {examId, items:[{kind, prompt, options, answer, tolerance, unit, rubric, explanation, points, difficulty, source, page, svg, plot, media:[{path:"assets/fig-pN-M.jpg",alt?}]}], feedback?, source?}. media.path must name an original figure that exists in the work directory's assets/ and is referenced by the PDF layout. Returns saved counts and total points.
     - name: teacher-exam-grading-context
       method: teacher.exam_grading_context
       description: Read the exam questions, reference answers, rubrics and the latest submitted attempt answers for grading. Params {examId, attemptId?}.
@@ -345,7 +345,7 @@ app:
     - method: teacher.assessment_delete
       description: Delete an assessment, its attempt and work directory.
     - method: teacher.assessment_generate
-      description: Author exam questions from the course outline or uploaded work-directory files. Uploaded papers always keep every original question with no count parameter; uses agent.run when a grant is available and falls back to a single no-tool agent.chat turn otherwise.
+      description: Author exam questions from the course outline or uploaded work-directory files. Uploaded PDFs are transcribed with pdf.js in the exam page (formula super/subscripts, symbol glyphs, original figures cropped to assets/); the agent reads the layout transcript. Uploaded papers always keep every original question with no count parameter; uses agent.run when a grant is available and falls back to a single no-tool agent.chat turn otherwise.
     - method: teacher.assessment_start
       description: Start or resume a timed attempt; deadline is persisted server-side.
     - method: teacher.assessment_answer

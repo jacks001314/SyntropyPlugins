@@ -45,6 +45,9 @@ func TestAssessmentUploadedPapersKeepEveryQuestionAndIgnoreCount(t *testing.T) {
 			}
 			return mustRaw(map[string]any{"text": "```json\n" + testGeneratedItemsJSON + "\n```", "model": "doc-run"}), nil
 		}
+		if fixed := repairReplyFor(call.Params); fixed != "" {
+			return mustRaw(map[string]any{"text": fixed, "model": "repair"}), nil
+		}
 		return nil, errors.New("unexpected host call")
 	})
 
@@ -60,8 +63,8 @@ func TestAssessmentUploadedPapersKeepEveryQuestionAndIgnoreCount(t *testing.T) {
 	if status := dshString(dshMap(dshMap(value)["job"]), "status"); status != "completed" {
 		t.Fatalf("generate job = %#v", value)
 	}
-	if len(*calls) != 1 || (*calls)[0].Method != "run" {
-		t.Fatalf("calls = %#v", *calls)
+	if len(*calls) != 2 || (*calls)[0].Method != "run" || repairReplyFor((*calls)[1].Params) == "" {
+		t.Fatalf("expected agent.run authoring followed by one reference-repair chat, got %d calls", len(*calls))
 	}
 	payload := (*calls)[0].Params
 	requestJSON := string(mustRaw(payload))
@@ -349,6 +352,9 @@ func TestAssessmentGenerateFallsBackToAgentChatWithoutGrant(t *testing.T) {
 		}
 		call := assessmentHostCall{Capability: request.Capability, Method: request.Method, Params: params}
 		calls = append(calls, call)
+		if fixed := repairReplyFor(call.Params); fixed != "" {
+			return mustRaw(map[string]any{"text": fixed, "model": "repair"}), nil
+		}
 		switch call.Method {
 		case "run":
 			return nil, errors.New(grantDeniedMessage)
@@ -369,8 +375,8 @@ func TestAssessmentGenerateFallsBackToAgentChatWithoutGrant(t *testing.T) {
 	if dshString(job, "status") != "completed" {
 		t.Fatalf("fallback job = %#v (value %#v)", job, value)
 	}
-	if len(calls) != 2 || calls[0].Method != "run" || calls[1].Capability != "agent" || calls[1].Method != "chat" {
-		t.Fatalf("call sequence = %#v", calls)
+	if len(calls) != 3 || calls[0].Method != "run" || calls[1].Capability != "agent" || calls[1].Method != "chat" || repairReplyFor(calls[2].Params) == "" {
+		t.Fatalf("call sequence = %d calls (want run, authoring chat, reference-repair chat)", len(calls))
 	}
 	system, _ := calls[1].Params["system"].(string)
 	if !strings.Contains(system, "无工具单轮模式") || !strings.Contains(system, "不要调用工具") || strings.Contains(system, "必须调用 call_v2_plugin") {

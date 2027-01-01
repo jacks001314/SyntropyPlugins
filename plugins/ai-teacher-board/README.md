@@ -1,9 +1,25 @@
-# AI 教师黑板 0.6.1
+# AI 教师黑板 0.6.2
 
 AI 教师黑板是一款独立长期运行的 V2 插件应用。它把结构化教学内容变成可播放的板书课堂，并持久保存课程蓝图、检查答案、概念掌握度、错题、练习、闪卡、学习计划与学员画像。当前版本对齐 [dsh-aha-tutor](https://github.com/BaronCyrus/dsh-aha-tutor) 的核心学习路径。
 
 V0.3.0 起，插件拥有自己的 HTML 应用页面、自己的对话区、自己的 SQLite 数据库与自己的消息处理。它不再注入宿主 ShadowRoot，不再导出 `mount(context)`，也不再向某个任务绑定的 Agent 派发消息。
 
+
+## 0.6.2 PDF 版面还原、原卷图形与真实模型选项兼容（Issue #50）
+
+0.6.1 虽然把题量改成了"按上传资料全部整理"，但给模型的 PDF 正文仍来自旧 Go 文本抽取，公式字形（上下标、分式、∠/△/≌ 等符号）和几何图大量缺失。真实 29 页初二期中数学教师版 PDF 实测时，模型只能看到残缺文本，于是第 6 题四个选项全部输出「原卷公式为图片，无法还原」，第 2 题坐标写错，几何题没有图。0.6.2 修复根因并逐题对照原卷验证。
+
+- **页面端 pdf.js 版面还原（替代旧文本抽取）**：上传 PDF 后在考试页面用内置的 pdf.js 4.10.38（`ui/pdfjs/`，离线，无外网）逐页 `getTextContent({disableNormalization:true})`，按字形坐标重建行、上下标（`x^{2}`、`S_{1}`、`x^{3}y`、`a^{2}b` 等）、竖排分数（`\frac{1}{2}`）与 Symbol 字体私有区数学符号（∠ × ÷ ⋅ ° ± ≤ ≥ ≠ ∴ Δ →），过滤页眉水印与页脚，写出 `<pdf>.layout.md` 到考试工作目录。新文件 `frontend/src/core/pdf-layout.js` 与 `frontend/src/ui/exam-pdf.js`。
+- **原卷图形裁剪入库**：页面用 `getOperatorList()` + CTM 求出 PDF 页面中每张嵌入位图的包围盒，过滤小点与二维码，把页面渲染成 2x canvas 后按包围盒裁成 JPEG 写入 `<workdir>/assets/fig-pN-M.jpg`，并在 layout 对应位置插入 `[原卷图 assets/fig-pN-M.jpg]`。真实试卷 29 页裁出 36 张图（4–30KB/张），转写+裁剪在页面上约 36 秒完成，显示进度并阻止在还原完成前出题。
+- **服务端新端点与字段**：`exam.AssessmentFile.layout` 记录还原稿；新增 `assessment/file-part`（分段读原件）、`assessment/save-layout`、`assessment/save-asset`、`assessment/asset`（返回图形 base64 供 `<img>`），均有文件名/大小/路径穿越/符号链接校验；`teacher.exam_workdir_read` 读 `.pdf` 时返回还原稿，没有还原稿时给出明确错误，不再悄悄用旧抽取。`manifest.md` 写明 layout 记号读法与 `media` 约定。实现见 `internal/service/assessment_layout.go`。
+- **提示词**：`assessment_agent.go` 的出题 system prompt / 文档规则与 `assessment_fallback.go` 的无工具回退 system prompt、用户消息均明确：PDF 读 `*.layout.md`；记号转规范 LaTeX；原卷图写进 `media:[{"path":"assets/fig-pN-M.jpg","alt":"…"}]` 而不是重画 SVG；`□` 用上下文/答案页还原；禁止「无法还原」「文字无法抽取」「（略）」类占位；每个题干与选项必须完整；解答题 `answer` 写完整参考解答、`rubric` 给多条可给分步骤、`explanation` 写实际推理；原卷条件逐字照抄。模型只返回 JSON（不走工具回调）的路径同样校验并绑定 `media`。
+- **原卷图全程可见**：修复 0.6.0/0.6.1 报告映射丢失 `media.path` 的问题；Setup 预览、Sitting 考试中、Report 成绩报告都通过 `assessment/asset` 渲染原卷图（`ExamMedia`/`ItemMedia`）。`media.path` 只保留本次考试 layout 中真实出现且已存盘的 `assets/` 文件，其余一律丢弃。
+- **真实模型兼容**：真实模型把选项写成 `{"label":"A","text":"实"}`、`{"key":"D","value":"$...$"}` 或 `{"C":"中"}` 这类对象而非字符串数组，0.6.1 的解析直接报 `question 1 (choice) requires at least two options` 整卷失败。现在 `flexibleOptionTexts`/`optionObjectText` 兼容对象与混合数组并剥离重复的 `A.` 前缀，`decodeAssessmentItemsFlexibly` 解析 `media`。真实模型返回样本固化为 `internal/service/testdata/real_model_29_v3.json` 与回归测试 `real_model_v3_test.go`。
+- **判卷字段兼容（真实判卷实测发现）**：判卷模型返回 `{"itemId":"q-1","score":3,"comment":"…"}`，服务端原先只认 `points/feedback`，29 题全部被记 0 分且评语为空，总评却写着 106/120。`decodeGradesFlexibly` 让 JSON 回退与 `exam_submit_grades` 回调都接受 score/comment 等别名、`"3分"`/`"2/3"` 字符串分数、数字/`第3题` 形式的 itemId，并在缺少评语时补默认评语；判卷提示词明确要求 points/feedback 且总分等于逐题之和。真实返回样本见 `testdata/real_grade_score_comment.json` 与 `grade_compat_test.go`。
+- **交卷点击丢失修复（真实点击实测发现）**：在输入框中作答后第一次点击「交卷并交给智能体判卷」，blur 触发的「已自动保存」提示会插到最后一道题卡片下方，把 sticky 交卷栏在 mousedown 与 mouseup 之间下推约 30px，mouseup 落到页面背景上，点击没有传到按钮、也不会发出交卷请求。现在保存提示移到固定高度的答题头（`.aha-assessSittingMeta` / `.aha-assessSaved`），交卷按钮位置不再跳动。
+- **开始考试路由修复**：`Setup.startExam` 只改 examId 不变路由 key，`AssessmentScreen` 不重挂载，点击「开始考试」后停设置页。现在路由参数带 `started` 时间戳触发重载。
+- **参考答案与评分要点自动补全（真实出题实测发现）**：原卷答案页本身写着「作图略」「证明见解析」，模型会把占位照抄进 `answer`/`rubric`，虽然 `explanation` 已经写对，判卷和报告仍拿不到可给步骤分的参考答案。新增 `assessment_quality.go`（`inspectAssessmentPlaceholders`）检查占位文字、只有结论的参考答案、只有一句笼统描述的评分要点，`assessment_repair.go`（`repairAssessmentQuality` / `repairAndSaveAssessment`）用一次窄范围修订只改写这些简答/解答题的对应字段，工具回调与 JSON 回退两条路径都适用。修订只改 `answer`/`explanation`/`rubric`，题干、选项、分值、题号与其他题目逐字保留；修订调用失败时保留原卷并如实报告未补全项。回归测试见 `assessment_quality_test.go`、`assessment_repair_test.go`。
+- **实测验收**：真实桌面插件安装（ft，0.6.2）中通过页面控件新建考试、上传这份 29 页 PDF、等待版面还原、点击「整理全部题目」：真实智能体返回 29 题/120 分，29 题全部入库；第 6 题四个选项均为完整 LaTeX 公式并可正常渲染；第 2 题恢复 `(5,-3)` 关于 `y` 轴对称选 A；第 7 题 D 选项 `$AD=\frac{1}{2}BC$`；第 21 题 `x^{3}y`、第 27 题 `4a^{3}b+6a^{2}b^{2}`；18 道带图题共 19 张原卷图通过 `media.path` 正常显示；题干/选项无占位；11 道解答题的参考答案与评分要点经自动补全后不再含「作图略」「证明见解析」，每题至少 2 条带分值的步骤要点；预览页 292 个 KaTeX 公式 0 错误、19/19 原卷图加载成功；点击「开始考试」进入倒计时答题页，用真实控件答完 29 题并点击「交卷并交给智能体判卷」（mousedown 到 mouseup 按钮位置不变），服务端创建 `exam_grade` 作业由真实智能体判卷：`gradedBy=agent`，29 题逐题得分与中文反馈，总分等于逐题之和，报告页显示成绩、29 条反馈、公式 0 错误与 19 张原卷图。`gofmt`、`go vet ./...`、`go test ./... -count=1`、`node tools/plugins.mjs verify`、`node tools/plugins.mjs build` 通过。
 
 ## 0.6.1 上传试卷按全部原题整理与桌面端可用性修复（Issue #49）
 
@@ -154,7 +170,7 @@ node tools/plugins.mjs build
 构建产物位于：
 
 ```text
-dist/ai-teacher-board-0.6.1.syp
+dist/ai-teacher-board-0.6.2.syp
 ```
 
 ## 方法

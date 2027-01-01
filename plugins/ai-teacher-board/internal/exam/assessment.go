@@ -62,7 +62,12 @@ type AssessmentFile struct {
 	Pages     int    `json:"pages,omitempty"`
 	Source    string `json:"source,omitempty"`
 	Extracted string `json:"extracted,omitempty"`
-	Warning   string `json:"warning,omitempty"`
+	// Layout is the work-directory file produced by the exam page's pdf.js
+	// layout transcription (formulas, super/subscripts, original figures).
+	// It is what the authoring agent reads for PDF uploads instead of the
+	// lossy Go text extraction kept in Extracted.
+	Layout  string `json:"layout,omitempty"`
+	Warning string `json:"warning,omitempty"`
 }
 
 type AssessmentAttempt struct {

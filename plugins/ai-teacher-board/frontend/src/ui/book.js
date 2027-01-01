@@ -80,7 +80,7 @@ function base64ToBytes(raw) {
   for (let i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i)
   return out
 }
-class HostCMapReaderFactory {
+export class HostCMapReaderFactory {
   constructor({ baseUrl, isCompressed = true } = {}) {
     this.baseUrl = baseUrl
     this.isCompressed = isCompressed

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,29 +19,41 @@ const assessmentGenerateSystemPrompt = `你是 AI 教师黑板考试系统的出
 
 工作流程：
 1. 调用 call_v2_plugin({"method":"teacher.exam_workdir_list","params":{"examId":"<examId>"}}) 查看工作目录。
-2. 用 teacher.exam_workdir_read 读取 manifest.md、course.md、exam.md 以及上传资料抽取的 .txt 文本（每次读取一个文件）。
-3. 若本次任务有上传资料：完整读取全部上传资料的文本，按资料中的原题逐题整理；不得按固定出题数量删减、增补或改写题目。
+2. 先读 manifest.md；再读 course.md、exam.md，以及每份上传资料的正文：PDF 读 manifest 中列出的 *.layout.md（这是考试页面用 pdf.js 按版面还原的转写，保留上下标、公式符号和原卷图形位置），TXT/Markdown/TeX 读 <文件名>.txt，DOCX 读 <文件名>.txt。每次读取一个文件。
+3. 若本次任务有上传资料：完整读取全部资料的正文（包括 layout 的所有页与答案页），按资料中的原题逐题整理；不得按固定出题数量删减、增补或改写题目。
 4. 若没有上传资料：依据课程内容或考试说明出题，保证题目可解、答案正确、解析自洽。
 5. 必须调用 call_v2_plugin({"method":"teacher.exam_submit_items","params":{"examId":"<examId>","items":[...],"feedback":"..."}}) 把试题写回考试系统。
 
+版面转写的读法（非常重要）：
+- layout 里的公式是纯文本记号：x^{2} 是上标，S_{1} 是下标，x^{3}y 表示 x 的三次方乘以 y，a_{n}x^{n} 是下标 n 与上标 n，\frac{1}{2} 是竖排分数，Δ、△ 是三角形符号。整理成试题时必须写成规范 LaTeX：x^{2}→$x^2$，S_{1}→$S_1$，\frac{1}{2}→$\frac{1}{2}$；上下标一律放进 $...$ 里，不能丢掉指数、下标或系数，也不能写成 x2、S1。
+- 选项里同样有公式：例如「x^{2} + 2xy − y^{2} = ( x − y)^{2}」要整理为选项正文 "$x^2+2xy-y^2=(x-y)^2$"（保留原式，不做计算）。四个选项必须逐一从 layout 抄全，不能留空、不能用占位文字。
+- 「[原卷图 assets/fig-pN-M.jpg]」标记原卷中该位置有一幅图，图片已从原卷页面裁好放在工作目录 assets/ 下。凡是题目正文写了「如图」或依赖图形的题，必须把对应标记的文件放进该题的 media：media:[{"path":"assets/fig-pN-M.jpg","alt":"第 N 题原卷图形"}]。一个题需要多幅图时按阅读顺序全部列入。图片是原卷真题图，直接引用，不要用 svg 重画替换；只有纯函数图象且原卷没有提供图时才用 plot。
+- 「□」表示原卷此处有字体无法识别的字形；结合上下文、同页其它位置或答案页/解析里的同一公式还原它，不要输出 □，更不要把整道题或某个选项退化成「无法还原」。
+- 原文的表格（取值表、频数表、材料表等）转成 Markdown 表格；长除法竖式、杨辉三角、几何作图等排版图形若没有单独裁成原卷图，用 fenced code block 按 layout 的行列关系还原，或写成文字/公式说明，不得省略。
+- layout 中夹杂的「参考答案」从标题页开始是答案与解析，按题号用来填写 answer、explanation、rubric，不得当作考题；题目正文只取题卷部分。答案页里的分数、上下标同样是还原好的，可据此核对题卷 layout 的缺字。
+
 每道题字段：
 - kind：choice（单选）| multi（多选）| blank（填空）| number（数值）| short（简答）| work（过程/解答）| order（排序）。
-- prompt：题干，使用 Markdown；公式用 $...$ 或 $$...$$（LaTeX）；表格用 Markdown 表格语法。有图时用 svg 内联矢量图或 plot（plotSvg 结构）绘制几何/函数图。
-- options：choice/multi/order 必填，至少两个字符串选项；选项中的公式同样用 $...$。
+- prompt：题干，使用 Markdown；公式用 $...$ 或 $$...$$（LaTeX）；表格用 Markdown 表格语法；有图时在 media 引用原卷图。
+- options：choice/multi/order 必填，至少两个字符串选项；只写选项正文（不带 "A." 前缀）；选项里的公式同样用 $...$。
+- media：可选数组 [{"path":"assets/fig-pN-M.jpg","alt":"…","caption":"…"}]，path 只能是 layout 中出现过的原卷图文件（也接受 {"url":"assets/fig-pN-M.jpg"}，path 与 url 至少写一个）。
 - answer：choice 填正确选项字母（如 "B"）或选项文本；multi 填字母数组（如 ["A","C"]）；blank 填可接受答案数组；number 填数值；short/work 填参考答案文本。
-- tolerance / unit：数值题可选；rubric：简答/过程题必填评分要点数组；explanation：解析；points：分值（数字 > 0）；difficulty：1-5。
+- tolerance / unit：数值题可选；rubric：简答/过程题必填评分要点数组（字符串数组）；explanation：解析；points：分值（数字 > 0）；difficulty：1-5。
+- 简答/过程题（short/work）以及有多空的填空题：answer 写完整参考答案（含推理与结论），rubric 写 2–5 条评分要点（如「取点 F 使 BF=AB 并连线」「证得 △ABD≌△FBD」「得出 BC=AB+CE」），以便判卷时给步骤分与部分分；每道题的 explanation 都写清关键推理，不要只写「证明见解析」「作图见解析」「略」。
 - source / page：来自资料时注明文件名和页码（没有则为空）。
-- svg：需要几何图形时提供安全的内联 SVG 字符串（不含脚本、事件属性、外链）；或用 plot 提供函数图数据（plotSvg 结构）。没有图形时不要填。
+- svg：只有在原卷没有图、且需要自绘辅助示意时才提供安全的内联 SVG 字符串（不含脚本、事件属性、外链）；原卷图已裁好时不要填。
 
-只返回通过 exam_submit_items 保存的题目；保存成功后可以简短说明题量、分值与覆盖内容。`
+保存前逐题自检：禁止占位文字（如「原卷公式为图片，无法还原」）、禁止空选项、禁止丢掉上下标；每个选项与题干都必须和 layout 原卷一致。\n只返回通过 exam_submit_items 保存的题目；保存成功后可以简短说明题量、分值与覆盖内容。`
 
 const assessmentGenerateDocumentRules = `【上传资料模式：全部原题整理】本次考试已上传资料，题量以资料为准，不存在“出题数量”参数。
 - 如果上传资料是试卷、练习卷或题库（含人教版/北师大版等校内试卷、教师版）：逐题整理资料中的全部原题，题量必须等于资料中的原题总数；不新增题、不删题、不合并、不拆分、不省略任何大题或小题，不因题量多、篇幅长而截断。
 - 保持原卷的题目顺序、题型（选择/填空/解答/探究等）、选项内容和原题分值；资料中给出的每题分值、大题说明中的每题分值必须写入 points；未给分值时才按合理默认值。
 - 若资料同时含有参考答案、解析或评分标准（如“教师版”“答案”），按题号把对应答案写入 answer、解析写入 explanation、评分要点写入 rubric；答案页不算作考题。
 - 若上传的只是讲义或教材而不是现成试卷：按讲义覆盖的知识点整理可考的题目，题量由内容决定，同样不设固定数量、不截断。
-- 如果原文含表格、公式、坐标、几何图形：用 Markdown 表格、LaTeX（$...$ / $$...$$）、svg 或 plot 还原；不能把缺失公式的残缺题干直接当作考题。
-- 无法从文字层确认的图形/公式，必须在对应 prompt/svg 中尽力还原；确实无法还原时，在 feedback 中如实说明，不要静默丢弃题目。`
+- PDF 的正文在 *.layout.md 里（pdf.js 版面还原，不是旧式纯文本抽取）：其中的上下标记号 x^{2}、S_{1}、竖排分数 \frac{1}{2} 要转成规范 LaTeX；每个 [原卷图 assets/fig-pN-M.jpg] 都是原卷图形的裁剪图，题目用到它时写进该题 media 的 path，不要重画成 SVG，也不要声称「图片无法还原」。
+- 禁止占位与残缺：任何一道题的 prompt 和每个 option 都必须是原卷完整的文字/公式/表格，不能出现「原卷公式为图片，无法还原」「原卷选项均为图片，文字无法抽取」「此处省略公式」「（略）」这类占位；写不出时回到 layout 对应页和答案页核对原式，或用 LaTeX 忠实转写原式，不得用猜测的题目代替原题。
+- 无法从 layout 确认的个别字形（□）必须结合上下文或答案页还原；确实无法确认时在 feedback 中如实说明，不要静默丢弃题目或整个选项。`
+
 const assessmentGradingSystemPrompt = `你是 AI 教师黑板考试系统的判卷智能体。只能使用工具 call_v2_plugin 读取考试工作目录并回写成绩。
 
 工作流程：
@@ -77,8 +90,15 @@ func assessmentGeneratePrompt(value exam.Assessment, workDir string, options map
 		b.WriteString("\n已上传资料（每一份都要完整读取，逐页核对，直到读到最后一页）：\n")
 		for _, file := range value.Files {
 			fmt.Fprintf(&b, "- %s -> %s", file.Name, file.Stored)
-			if file.Extracted != "" {
+			if file.Layout != "" {
+				fmt.Fprintf(&b, "（正文：版面还原 %s；原卷图形在 assets/）", file.Layout)
+				if file.Extracted != "" {
+					fmt.Fprintf(&b, "（旧文本抽取 %s 残缺，不得用来做题）", file.Extracted)
+				}
+			} else if file.Extracted != "" {
 				fmt.Fprintf(&b, "（文本：%s）", file.Extracted)
+			} else if file.Kind == "pdf" {
+				b.WriteString("（尚未版面还原：请提示用户在考试页面重新打开或上传该 PDF 完成还原）")
 			}
 			if file.Pages > 0 {
 				fmt.Fprintf(&b, "（共 %d 页）", file.Pages)
@@ -89,6 +109,9 @@ func assessmentGeneratePrompt(value exam.Assessment, workDir string, options map
 			b.WriteString("\n")
 		}
 		b.WriteString("题量说明：没有“出题数量”参数，禁止按任何固定数量出题；最终 items 的数量与顺序必须对应资料中的全部原题。调用 teacher.exam_submit_items 时不要包含资料里的参考答案页作为题目。\n")
+		b.WriteString("读取要求：PDF 一律先读 *.layout.md（全部页，含末尾答案页），不要把 .pdf 原件或旧的抽取文本当作题目正文；layout 的上下标记号转成 LaTeX，[原卷图 assets/…] 写进对应题的 media.path，每个选项与题干都要完整，禁止输出「无法还原」类占位。\n")
+		b.WriteString("评分准备：原卷的依据必须逐字照原卷——题号后的第几题、每个选项、每道题的答案以原卷和答案页为准；不要凭印象改写、合并或补写原卷没有的条件（例如原文没有绝对值就不要自行添加）。如果 layout 里的某个条件与答案页或常识冲突，先回读对应页的原始转写，仍不能确认就把疑点写进 feedback，保持与已能确认的原文一致。\n")
+		b.WriteString("解析质量：每道题的 explanation 要写关键推理；解答题/证明题的 answer 写完整可核对的参考解答，rubric 必须给出多条可给分的步骤要点；不能只写「证明见解析」「作图见解析」「查答案」。\n")
 	} else {
 		count := 10
 		if n, ok := options["count"].(float64); ok && n > 0 {
@@ -124,7 +147,7 @@ func assessmentGeneratePrompt(value exam.Assessment, workDir string, options map
 	if kinds != "" {
 		fmt.Fprintf(&b, "题型要求：%s。\n", kinds)
 	}
-	b.WriteString("题干要支持 Markdown 表格、$...$ / $$...$$ LaTeX 公式；几何/函数图形请使用 svg 或 plot 字段。所有答案、解析、评分要点随题保存。")
+	b.WriteString("题干要支持 Markdown 表格、$...$ / $$...$$ LaTeX 公式；有原卷图时写进 media.path（assets/ 下的文件名），没有原卷图的函数图象才用 plot 或 svg。所有答案、解析、评分要点随题保存。")
 	return b.String()
 }
 
@@ -226,7 +249,8 @@ func (s *Service) runAssessmentGenerator(ctx context.Context, tracker *jobTracke
 	})
 	latest, loadErr := s.store.GetAssessment(ctx, examID)
 	if loadErr == nil && len(latest.Items) > 0 && latest.Status == "ready" && (latest.UpdatedAt.After(value.UpdatedAt) || latest.TotalPoints != value.TotalPoints || len(latest.Items) != len(value.Items)) {
-		return map[string]any{"ok": true, "exam": sanitizeAssessmentForStudent(latest)}, nil
+		repaired, quality := s.repairAndSaveAssessment(ctx, tracker, latest)
+		return map[string]any{"ok": true, "exam": sanitizeAssessmentForStudent(repaired), "quality": quality}, nil
 	}
 	model := ""
 	var text string
@@ -265,6 +289,11 @@ func (s *Service) runAssessmentGenerator(ctx context.Context, tracker *jobTracke
 	if err != nil {
 		return nil, err
 	}
+	// The model answered with JSON instead of calling exam_submit_items:
+	// apply the same original-figure binding the callback tool does.
+	if err := bindAssessmentItemAssets(latest, dir, items); err != nil {
+		return nil, err
+	}
 	latest.Items = items
 	latest.TotalPoints = assessmentTotalPoints(items)
 	latest.Status = "ready"
@@ -272,7 +301,8 @@ func (s *Service) runAssessmentGenerator(ctx context.Context, tracker *jobTracke
 	if _, err := s.store.UpdateAssessment(ctx, latest, s.now()); err != nil {
 		return nil, err
 	}
-	return map[string]any{"ok": true, "exam": sanitizeAssessmentForStudent(latest), "model": model}, nil
+	repaired, quality := s.repairAndSaveAssessment(ctx, tracker, latest)
+	return map[string]any{"ok": true, "exam": sanitizeAssessmentForStudent(repaired), "model": model, "quality": quality}, nil
 }
 
 func (s *Service) writeAssessmentCourseNotes(ctx context.Context, value exam.Assessment, dir string) error {
@@ -454,6 +484,9 @@ func (s *Service) assessmentSubmitItemsTool(ctx context.Context, raw json.RawMes
 	if len(items) == 0 {
 		return nil, errors.New("items must contain at least one question")
 	}
+	if err := bindAssessmentItemAssets(value, s.store.AssessmentWorkDir(id), items); err != nil {
+		return nil, err
+	}
 	value.Items = items
 	value.TotalPoints = assessmentTotalPoints(items)
 	value.Status = "ready"
@@ -518,10 +551,10 @@ func (s *Service) assessmentGradingContextTool(ctx context.Context, raw json.Raw
 
 func (s *Service) assessmentSubmitGradesTool(ctx context.Context, raw json.RawMessage) (any, error) {
 	var request struct {
-		ExamID    string                 `json:"examId"`
-		AttemptID string                 `json:"attemptId,omitempty"`
-		Grades    []exam.AssessmentGrade `json:"grades"`
-		Feedback  string                 `json:"feedback,omitempty"`
+		ExamID    string          `json:"examId"`
+		AttemptID string          `json:"attemptId,omitempty"`
+		Grades    json.RawMessage `json:"grades"`
+		Feedback  string          `json:"feedback,omitempty"`
 	}
 	if err := json.Unmarshal(raw, &request); err != nil {
 		return nil, err
@@ -530,10 +563,20 @@ func (s *Service) assessmentSubmitGradesTool(ctx context.Context, raw json.RawMe
 	if err != nil {
 		return nil, err
 	}
-	if len(request.Grades) == 0 {
-		return nil, errors.New("grades must contain at least one item")
+	value, err := s.store.GetAssessment(ctx, id)
+	if err != nil {
+		return nil, err
 	}
-	saved, err := s.saveAssessmentGrades(ctx, id, request.AttemptID, request.Grades, request.Feedback, "agent")
+	// Tool arguments come from the same model that writes score/comment keys
+	// in plain JSON: normalise them here too instead of dropping every point.
+	grades, _, decodeErr := decodeGradesFlexibly(json.RawMessage(`{"grades":`+string(bytes.TrimSpace(request.Grades))+`}`), value)
+	if decodeErr != nil || len(grades) == 0 {
+		if decodeErr == nil {
+			decodeErr = errors.New("grades must contain at least one item")
+		}
+		return nil, decodeErr
+	}
+	saved, err := s.saveAssessmentGrades(ctx, id, request.AttemptID, grades, request.Feedback, "agent")
 	if err != nil {
 		return nil, err
 	}
@@ -560,7 +603,8 @@ func buildAssessmentGradingPrompt(value exam.Assessment, attempt exam.Assessment
 		}
 		b.WriteString("\n")
 	}
-	b.WriteString("要求：每题 points 在 0 到该题满分之间，可给部分分；客观题按标准答案精确判分，简答与过程题按 rubric/参考答案与推理完整性给分；必须逐题给出具体中文反馈和参考答案摘要；不要遗漏题目。")
+	b.WriteString("要求：每题 points 在 0 到该题满分之间，可给部分分；客观题按标准答案精确判分，简答与过程题按 rubric/参考答案与推理完整性给分；必须逐题给出具体中文反馈和参考答案摘要；不要遗漏题目。\n")
+	b.WriteString("输出字段：grades 数组每项必须是 {\"itemId\":\"q-1\",\"points\":3,\"feedback\":\"具体中文反馈\",\"reference\":\"参考答案摘要\",\"keyPoints\":[\"得分点\"],\"needsReview\":false}；总分必须等于逐题 points 之和，不要写成 score/comment 等其它键名。")
 	return b.String()
 }
 

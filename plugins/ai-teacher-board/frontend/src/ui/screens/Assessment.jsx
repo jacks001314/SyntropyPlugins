@@ -8,6 +8,44 @@ import { useApp, useJob, useLoad } from '../hooks.js'
 import { Icon } from '../icons.jsx'
 import { ItemFigure } from '../ItemCard.jsx'
 import { RichText } from '../markdown.jsx'
+import { loadExamAsset, prepareExamPdf } from '../exam-pdf.js'
+
+function ExamMedia({ api, examId, media }) {
+  // Work-directory figures (media.path) are fetched through assessment/asset;
+  // only an explicit inline/blob/http url is used directly as an image source.
+  const direct = /^(?:data:|blob:|https?:)/iu.test(String(media.url ?? '')) ? media.url : ''
+  const [src, setSrc] = useState(direct)
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    let alive = true
+    setFailed(false)
+    if (direct) { setSrc(direct); return }
+    if (!media.path) { setSrc(''); return }
+    setSrc('')
+    loadExamAsset(api, examId, media.path)
+      .then(url => { if (alive) setSrc(url) })
+      .catch(() => { if (alive) setFailed(true) })
+    return () => { alive = false }
+  }, [api, examId, direct, media.path])
+  if (failed) return <span className="aha-assessWarn">原卷图加载失败：{media.alt || media.path}</span>
+  if (!src) return <span className="aha-hint" role="status">正在加载原卷图…</span>
+  return <figure className="aha-assessFigure">
+    <img className="aha-assessMedia" src={src} alt={media.alt || '原卷图形'} />
+    {media.caption ? <figcaption className="aha-hint">{media.caption}</figcaption> : null}
+  </figure>
+}
+
+function ItemMedia({ item, api, examId }) {
+  if (!item.media?.length) return null
+  return <div className="aha-assessFigures">
+    {item.media.map((media, index) => (media.url || media.path)
+      ? <ExamMedia key={`${media.path || media.url}-${index}`} api={api} examId={examId} media={media} />
+      : null)}
+  </div>
+}
+
+// The agent reads the PDF's layout transcript, so the authoring request must
+// wait until every uploaded PDF has been transcribed in the page.
 
 const ACCEPT = '.pdf,.docx,.doc,.txt,.md,.markdown,.csv,.json,.tex,.py,.js,.ts,.html,.xml,.yaml,.yml,.sql,.c,.cpp,.java,.go,.rs,application/pdf,text/plain,application/vnd.openxmlformats-officedocument.wordprocessingml.document'
 
@@ -60,7 +98,7 @@ export function AssessmentScreen({ examId }) {
   }
   if (attempt.status === 'in_progress') {
     return <div className="aha-page">
-      <Sitting data={data} t={t} api={api} onSubmitted={reload} />
+      <Sitting data={data} t={t} api={api} navigate={navigate} onSubmitted={reload} />
     </div>
   }
   if (attempt.status === 'grading' || grading.running) {
@@ -91,6 +129,8 @@ function Setup({ data, generating, error, onReload, courseList }) {
   const [localError, setLocalError] = useState(null)
   const [generatingCount, setGeneratingCount] = useState(10)
   const [focus, setFocus] = useState('')
+  const [layout, setLayout] = useState(null)
+  const preparing = useRef(new Map())
   const fileInput = useRef(null)
 
   useEffect(() => {
@@ -113,8 +153,59 @@ function Setup({ data, generating, error, onReload, courseList }) {
 
   const hasFiles = (exam.files ?? []).length > 0
 
+  async function prepareLayouts(entries) {
+    const pending = entries.filter(entry => entry.file && entry.file.kind === 'pdf' && !entry.file.layout)
+    if (!pending.length) return true
+    setLayout({ running: true, page: 0, pages: pending[0].file.pages || 0, stage: 'transcribe' })
+    try {
+      for (const entry of pending) {
+        const key = `${exam.id}/${entry.file.stored}`
+        let task = preparing.current.get(key)
+        if (!task) {
+          task = prepareExamPdf({
+            api, examId: exam.id, file: entry.file, localFile: entry.localFile,
+            onProgress: info => setLayout({ running: true, ...info }),
+          })
+          preparing.current.set(key, task)
+          task.catch(() => undefined).finally(() => preparing.current.delete(key))
+        }
+        await task
+      }
+      setLayout({ running: false, done: true, pages: pending[0].file.pages || 0 })
+      onReload()
+      return true
+    } catch (failure) {
+      setLayout({ running: false, error: failure })
+      return false
+    }
+  }
+
+  async function ensureLayoutsReady() {
+    const pending = (exam.files ?? []).filter(file => file.kind === 'pdf' && !file.layout)
+    if (!pending.length) return true
+    return prepareLayouts(pending.map(file => ({ file })))
+  }
+
+  // Opening an exam whose PDF was uploaded before this version (or whose
+  // transcription was interrupted) restores the layout from the stored
+  // original automatically, so the very first click on generate waits for it.
+  const layoutKey = (exam.files ?? []).map(file => `${file.stored}:${file.layout ? 1 : 0}`).join(',')
+  useEffect(() => {
+    const pending = (exam.files ?? []).filter(file => file.kind === 'pdf' && !file.layout)
+    if (!pending.length) return
+    prepareLayouts(pending.map(file => ({ file })))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [exam.id, layoutKey])
+
   async function generate() {
     setLocalError(null)
+    if (hasFiles) {
+      const ready = await ensureLayoutsReady()
+      if (!ready) {
+        setLocalError(new Error(t('assessLayoutBlocked')))
+        return
+      }
+    }
     // Uploaded papers define their own question count: never send a fixed
     // count or a focus filter that could narrow the source exam.
     const request = hasFiles
@@ -152,7 +243,12 @@ function Setup({ data, generating, error, onReload, courseList }) {
           await api.call('upload/abort', { uploadId }).catch(() => undefined)
           throw failure
         }
-        await api.follow(await api.call('upload/commit', { uploadId }))
+        const committed = await api.follow(await api.call('upload/commit', { uploadId }))
+        const saved = committed?.file
+        if (saved?.kind === 'pdf') {
+          const ready = await prepareLayouts([{ file: saved, localFile: file }])
+          if (!ready) throw new Error(t('assessLayoutBlocked'))
+        }
       }
       onReload()
     } catch (failure) { setLocalError(failure) } finally { setUploading(false) }
@@ -162,7 +258,10 @@ function Setup({ data, generating, error, onReload, courseList }) {
     setLocalError(null)
     try {
       await api.call('assessment/start', { examId: exam.id })
-      navigate('assessment', { examId: exam.id })
+      // The route key includes params: changing only the exam id leaves the
+      // already-mounted AssessmentScreen showing its cached pre-start view.
+      // A fresh key remounts the screen and loads the new in-progress attempt.
+      navigate('assessment', { examId: exam.id, started: Date.now() })
     } catch (failure) { setLocalError(failure) }
   }
 
@@ -222,8 +321,8 @@ function Setup({ data, generating, error, onReload, courseList }) {
           <span className="aha-assessFileIcon"><Icon name="folder" size={16} /></span>
           <div className="aha-assessFileBody">
             <strong>{file.name}</strong>
-            <span className="aha-hint">{t('assessFileMeta', { kind: file.kind, pages: file.pages || 0, kb: Math.max(1, Math.round((file.sizeBytes || 0) / 1024)) })}{file.extracted ? ` · ${t('assessExtracted')}` : ''}</span>
-            {file.warning ? <span className="aha-assessWarn">{file.warning}</span> : null}
+            <span className="aha-hint">{t('assessFileMeta', { kind: file.kind, pages: file.pages || 0, kb: Math.max(1, Math.round((file.sizeBytes || 0) / 1024)) })}{file.layout ? ` · ${t('assessLayoutReady')}` : file.extracted ? ` · ${t('assessExtracted')}` : ''}</span>
+            {file.warning && !file.layout ? <span className="aha-assessWarn">{file.warning}</span> : null}
           </div>
         </div>)}
         {(exam.files ?? []).length === 0 ? <span className="aha-hint">{t('assessNoFiles')}</span> : null}
@@ -233,9 +332,15 @@ function Setup({ data, generating, error, onReload, courseList }) {
     <section className="aha-card">
       <h3 className="aha-cardTitle">{t(hasFiles ? 'assessGenerateFromFilesTitle' : 'assessGenerateTitle')}</h3>
       <p className="aha-hint">{t(hasFiles ? 'assessGenerateFromFilesHint' : 'assessGenerateHint')}</p>
+      {layout?.running ? <p className="aha-assessLayoutStatus" role="status">
+        <span className="aha-spinner" />{layout.stage === 'figure'
+          ? t('assessLayoutFigure', { page: layout.page || 0, pages: layout.pages || 0, figure: layout.figure || '' })
+          : t('assessLayoutWorking', { page: layout.page || 0, pages: layout.pages || 0 })}
+      </p> : null}
+      {layout?.error ? <p className="aha-assessWarn" role="alert">{t('assessLayoutError', { message: layout.error?.message || String(layout.error) })}</p> : null}
       {hasFiles ? <div className="aha-row aha-assessGenerateRow">
         <span className="aha-assessAllQuestions" role="status"><Icon name="folder" size={16} />{t('assessAllQuestionsNotice', { count: exam.files?.length ?? 0 })}</span>
-        <button type="button" className="aha-btn" data-kind="primary" disabled={generating.running || uploading || saving} onClick={generate}>
+        <button type="button" className="aha-btn" data-kind="primary" disabled={generating.running || uploading || saving || layout?.running} onClick={generate}>
           {generating.running ? <span className="aha-spinner" /> : <Icon name="spark" size={16} />}{t(generating.running ? 'assessOrganizing' : 'assessOrganizeAll')}
         </button>
       </div> : <div className="aha-row aha-assessGenerateRow">
@@ -266,6 +371,7 @@ function Setup({ data, generating, error, onReload, courseList }) {
           </div>
           <RichText text={item.prompt} compact />
           {item.svg || item.plot ? <ItemFigure svg={item.svg} plot={item.plot} /> : null}
+          <ItemMedia item={item} api={api} examId={exam.id} />
         </div>)}
       </div> : <p className="aha-hint">{t('assessNoQuestions')}</p>}
     </section>
@@ -280,7 +386,7 @@ function toLocalInput(value) {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
-function Sitting({ data, t, api, onSubmitted }) {
+function Sitting({ data, t, api, navigate, onSubmitted }) {
   const { exam, attempt } = data
   const [answers, setAnswers] = useState(() => ({ ...(attempt.answers ?? {}) }))
   const answersRef = useRef(answers)
@@ -357,7 +463,14 @@ function Sitting({ data, t, api, onSubmitted }) {
     <div className="aha-assessSittingHead">
       <div>
         <h2 className="aha-title">{exam.title}</h2>
-        <p className="aha-hint">{t('assessAnswered', { done: answeredCount, total: exam.items.length })}</p>
+        <p className="aha-hint aha-assessSittingMeta">
+          <span>{t('assessAnswered', { done: answeredCount, total: exam.items.length })}</span>
+          {/* The save indicator lives in this fixed-height header line. It used
+              to be rendered under the question card, which grew the page while
+              the pointer was pressed on the sticky submit bar and moved the
+              button out from under the click. */}
+          <span className="aha-assessSaved" role="status" aria-live="polite">{savingId ? t('assessSaving') : ''}</span>
+        </p>
       </div>
       <div className="aha-assessTimer" data-urgent={remaining <= 60000 ? 'true' : undefined} aria-live="polite">
         <span>{t('assessTimeLeft')}</span><strong>{clock(remaining)}</strong>
@@ -372,9 +485,8 @@ function Sitting({ data, t, api, onSubmitted }) {
         </div>
         <RichText text={item.prompt} />
         {item.svg || item.plot ? <ItemFigure svg={item.svg} plot={item.plot} /> : null}
-        {item.media?.map((media, index) => media.url ? <img key={index} className="aha-assessMedia" src={media.url} alt={media.alt || ''} /> : null)}
+        <ItemMedia item={item} api={api} examId={exam.id} />
         <AnswerInput item={item} value={answers[item.id]} onChange={value => saveAnswer(item.id, value)} onBlur={value => saveAnswer(item.id, value, true)} t={t} />
-        {savingId === item.id ? <span className="aha-hint">{t('assessSaving')}</span> : null}
       </section>)}
     </div>
     <div className="aha-assessSubmitBar">
@@ -511,6 +623,7 @@ function Report({ data, t, api, navigate, onReload }) {
         </div>
         <RichText text={item.prompt} />
         {item.svg || item.plot ? <ItemFigure svg={item.svg} plot={item.plot} /> : null}
+        <ItemMedia item={item} api={api} examId={exam.id} />
         <div className="aha-assessAnswerBox">
           <span className="aha-hint">{t('assessYourAnswer')}</span>
           <RichText text={formatStudentAnswer(answer, item, t)} compact />
