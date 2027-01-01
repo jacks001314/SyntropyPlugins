@@ -41,6 +41,10 @@ func (s *Service) dispatchDSH(ctx context.Context, endpoint string, raw json.Raw
 		"lesson/start-anyway", "lesson/handout", "lesson/practice",
 		"unit/sheet", "unit/sheet-layout", "unit/quiz", "unit/cards", "concept/drill":
 		return s.dshLessonEndpoint(ctx, endpoint, payload)
+	case "assessment/list", "assessment/get", "assessment/create", "assessment/update", "assessment/delete",
+		"assessment/generate", "assessment/start", "assessment/answer", "assessment/submit",
+		"assessment/regrade", "assessment/reset", "assessment/remove":
+		return s.dshAssessmentEndpoint(ctx, endpoint, payload)
 	case "upload/begin", "upload/chunk", "upload/commit", "upload/abort":
 		return s.dshLibraryEndpoint(ctx, endpoint, payload)
 	case "material/original-part":

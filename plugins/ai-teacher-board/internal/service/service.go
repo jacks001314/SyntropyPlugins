@@ -23,7 +23,7 @@ import (
 
 const (
 	PluginID       = "syntropy.ai-teacher-board"
-	DefaultVersion = "0.5.5"
+	DefaultVersion = "0.6.0"
 )
 
 var Version = runtimeVersion(os.Getenv("SYNTROPY_PLUGIN_VERSION"))
@@ -124,6 +124,22 @@ var methods = []string{
 	"teacher.job_resume",
 	"teacher.craft_skeleton",
 	"teacher.craft_expand",
+	"teacher.assessment_list",
+	"teacher.assessment_get",
+	"teacher.assessment_create",
+	"teacher.assessment_update",
+	"teacher.assessment_delete",
+	"teacher.assessment_generate",
+	"teacher.assessment_start",
+	"teacher.assessment_answer",
+	"teacher.assessment_submit",
+	"teacher.assessment_regrade",
+	"teacher.assessment_reset",
+	"teacher.exam_workdir_list",
+	"teacher.exam_workdir_read",
+	"teacher.exam_submit_items",
+	"teacher.exam_grading_context",
+	"teacher.exam_submit_grades",
 }
 
 type Service struct {
@@ -328,6 +344,31 @@ func (s *Service) Handle(ctx context.Context, method string, raw json.RawMessage
 		return s.projectSubmit(ctx, raw)
 	case "teacher.exam_notes":
 		return s.saveExamNotes(ctx, raw)
+	case "teacher.assessment_list":
+		return s.assessmentList(ctx)
+	case "teacher.assessment_get":
+		return s.assessmentGet(ctx, raw)
+	case "teacher.assessment_create":
+		return s.assessmentCreate(ctx, raw)
+	case "teacher.assessment_update":
+		return s.assessmentUpdate(ctx, raw)
+	case "teacher.assessment_delete":
+		return s.assessmentDelete(ctx, raw)
+	case "teacher.assessment_generate":
+		return s.assessmentGenerate(ctx, raw)
+	case "teacher.assessment_start":
+		return s.assessmentStart(ctx, raw)
+	case "teacher.assessment_answer":
+		return s.assessmentAnswer(ctx, raw)
+	case "teacher.assessment_submit":
+		return s.assessmentSubmit(ctx, raw)
+	case "teacher.assessment_regrade":
+		return s.assessmentRegrade(ctx, raw)
+	case "teacher.assessment_reset", "teacher.assessment_reset_attempt":
+		return s.assessmentDeleteAttempt(ctx, raw)
+	case "teacher.exam_workdir_list", "teacher.exam_workdir_read", "teacher.exam_submit_items",
+		"teacher.exam_grading_context", "teacher.exam_submit_grades":
+		return s.handleAssessmentAgentTool(ctx, method, raw)
 	default:
 		return nil, fmt.Errorf("method not found: %s", method)
 	}

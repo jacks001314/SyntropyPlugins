@@ -354,6 +354,9 @@ func TestDSHDispatchCoversAllFrontendEndpoints(t *testing.T) {
 		"exam/mistake-answer", "exam/for-course",
 		"paper/get", "paper/save", "paper/hand-in", "paper/regrade", "paper/delete",
 		"project/get", "project/open", "project/submit",
+		"assessment/list", "assessment/get", "assessment/create", "assessment/update", "assessment/delete",
+		"assessment/generate", "assessment/start", "assessment/answer", "assessment/submit",
+		"assessment/regrade", "assessment/reset",
 		"item/take-back", "item/challenge", "item/explain", "quote/explain",
 	}
 	for _, endpoint := range endpoints {

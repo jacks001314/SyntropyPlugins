@@ -1,4 +1,4 @@
-# AI 教师黑板 0.5.5
+# AI 教师黑板 0.6.0
 
 AI 教师黑板是一款独立长期运行的 V2 插件应用。它把结构化教学内容变成可播放的板书课堂，并持久保存课程蓝图、检查答案、概念掌握度、错题、练习、闪卡、学习计划与学员画像。当前版本对齐 [dsh-aha-tutor](https://github.com/BaronCyrus/dsh-aha-tutor) 的核心学习路径。
 
@@ -91,7 +91,7 @@ V0.3.0 起，插件拥有自己的 HTML 应用页面、自己的对话区、自�
 SYNTROPY_PLUGIN_DATA_DIR/teacher.db
 ```
 
-数据库 schema 为 11。从 0.1.x/0.2.x 打开旧数据库时会自动添加课程、练习、闪卡、画像、请求表与 `chat_messages` 表；0.3.0 的 schema 3 会原地升级到 4，为对话消息补上单调插入序号，并为既有讲次补上课程关联字段；0.5.3 的 schema 10 新增 `material_pages`（PDF 逐页正文）与 `material_uploads`（分片上传暂存）；0.5.4 的 schema 11 新增 `material_originals`（保留的 PDF 原件元数据，字节存放在数据目录 `originals/<materialId>.pdf`），并为 `material_uploads` 增加 `mode`/`material_id` 两列以支持分片「补上原件」。
+数据库 schema 为 12。从 0.1.x/0.2.x 打开旧数据库时会自动添加课程、练习、闪卡、画像、请求表与 `chat_messages` 表；0.3.0 的 schema 3 会原地升级到 4，为对话消息补上单调插入序号，并为既有讲次补上课程关联字段；0.5.3 的 schema 10 新增 `material_pages`（PDF 逐页正文）与 `material_uploads`（分片上传暂存）；0.5.4 的 schema 11 新增 `material_originals`（保留的 PDF 原件元数据，字节存放在数据目录 `originals/<materialId>.pdf`），并为 `material_uploads` 增加 `mode`/`material_id` 两列以支持分片「补上原件」；0.6.0 的 schema 12 新增 `exam_assessments` 与 `exam_attempts` 两张表用于独立考试系统。
 
 插件使用 WAL、外键、busy timeout 和单写者约束。课程、练习、闪卡、课堂数据与插件对话写入同一个长期保存的数据目录。
 
@@ -142,7 +142,7 @@ node tools/plugins.mjs build
 构建产物位于：
 
 ```text
-dist/ai-teacher-board-0.5.5.syp
+dist/ai-teacher-board-0.6.0.syp
 ```
 
 ## 方法
@@ -179,6 +179,10 @@ dist/ai-teacher-board-0.5.5.syp
 | `teacher.settings_get` / `settings_update` / `plan_save` / `plan_add_exam` / `plan_remove_exam` / `plan_toggle_item` / `exam_notes` | 设置与学习计划 |
 | `teacher.paper_create` / `paper_list` / `paper_start` / `paper_get` / `paper_answer` / `paper_finish` / `paper_delete` | 限时模拟卷、交卷评分与解析 |
 | `teacher.project_get` / `project_submit` | 课程项目的详情与提交 |
+| `teacher.assessment_list` / `assessment_get` / `assessment_create` / `assessment_update` / `assessment_delete` | 独立考试系统的列表、详情、创建、编辑与删除 |
+| `teacher.assessment_generate` | 调用 `agent.run` 从关联课程与上传资料生成考题，结果通过 `teacher.exam_submit_items` 回写 |
+| `teacher.assessment_start` / `assessment_answer` / `assessment_submit` / `assessment_regrade` / `assessment_reset` | 限时作答（服务端截止时间与恢复）、交卷、智能体判卷与重考 |
+| `teacher.exam_workdir_list` / `exam_workdir_read` / `exam_submit_items` / `exam_grading_context` / `exam_submit_grades` | `agent.tools` 回调：读取考试工作目录、回写题目与成绩（不对 app.api 暴露） |
 
 ## DSH 前端网关（teacher.dsh）
 
@@ -195,3 +199,15 @@ dist/ai-teacher-board-0.5.5.syp
 - 本地语音朗读使用系统 `SpeechSynthesis`。环境不支持语音时仍可播放板书并阅读字幕。
 - 首页附件读取上限为 250 KB 的单文件，文本内容最多保留 200 KB。二进制文件只保存名称、类型和大小，不做 OCR。
 - 当前没有课程删除、答案历史覆写或内置示例课程导入接口。新增内容通过追加和方法化写入保留既有学习证据。
+
+## 考试系统（0.6.0 / schema 12）
+
+左侧导航新增「考试系统」。每场考试可以单独设置时长（1–600 分钟）、可选的开始时间与最晚交卷时间、及格分和考试说明，并可关联一门课程或上传 PDF、DOCX、TXT、Markdown 等资料。
+
+- **出题**：`teacher.assessment_generate` 通过 Node 本地 `agent.run` 驱动出题智能体。插件把每个附件保存到 `<数据目录>/exams/<examId>/work/`，同时写出抽取文本、`manifest.md`、`course.md` 与 `exam.md`。智能体用一个动态工具 `call_v2_plugin` 调用 manifest `agent.tools` 中的 `teacher.exam_workdir_list`、`teacher.exam_workdir_read` 读取资料，再调用 `teacher.exam_submit_items` 回写题目；服务校验题型、答案和分值并持久化。完整的提示词、字段约定与工具名写在 `agent.md` 的「0.6.0 考试系统、工作目录与 `agent.run`」章节以及 `internal/service/assessment_agent.go` 的 system prompt 中。
+- **富媒体题面**：题干与选项使用 `RichText`（Markdown 表格、`$...$` / `$$...$$` LaTeX 公式、代码、列表），图形使用题目的 `svg`（前端白名单过滤）或 `plot`（函数图数据 → `plotSvg`）。表格样式已补进插件独立样式表。
+- **限时作答与恢复**：`teacher.assessment_start` 把实际截止时间 `min(startedAt + durationMinutes, exam.deadlineAt)` 持久化到 `exam_attempts`；答案逐题自动保存。页面倒计时归零自动交卷；刷新页面会恢复剩余时间与已存答案；服务端在截止后收到的保存/开始请求也会触发自动交卷。
+- **智能体判卷**：`teacher.assessment_submit` 保存作答后创建 `exam_grade` 持久任务并再次调用 `agent.run`。判卷智能体用 `teacher.exam_grading_context` 或工作目录里的 `questions.json` / `answers.json` 读取题目、参考答案、评分要点与考生答案，逐题给分（0 到该题满分、可给部分分）并写中文反馈，再调用 `teacher.exam_submit_grades` 回写。服务端夹紧分数、按 `itemId` 去重后汇总总分，未回写的题记 0 分并标 `needsReview`。若模型不可用或没有返回可解析的成绩，答案与确定性客观题得分仍会保留（`gradedBy:"auto"`），主观题记 0 分并标 `needsReview`，尝试状态为 `grading_failed` 且不会显示为及格；任务带明确错误返回，页面展示“智能体判卷未完成”并提供“重新判卷”，重试会重新调用 `agent.run`。
+- **公开视图不泄题**：`assessment_get` 在交卷前返回移除答案、评分要点和解析的考生视图；交卷后返回完整题目与逐题成绩报告。
+- **上传**：`upload/begin` 支持 `mode:"assessment"` + `materialId:<examId>`，沿用 200 MB 与 512 KiB 分块限制。PDF 读文字层（扫描件给警告，不做 OCR），DOCX 读 `word/document.xml`，旧版二进制 `.doc` 提示另存为 `.docx` 或 PDF。
+- **边界**：`agent.run` 的临时 workspace 由 Node 隔离创建，插件无法指定该目录；本实现用插件自己的持久工作目录 + `agent.tools` 回调实现“附件放工作目录、智能体整理后通过接口回写”。`agent.run` 需要运行时授予 Agent grant 与 `agent.run` 权限，未配置模型或 Agent 时出题/判卷会返回明确错误。

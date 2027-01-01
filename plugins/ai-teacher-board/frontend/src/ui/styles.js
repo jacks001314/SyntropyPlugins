@@ -810,4 +810,68 @@ button[data-page-link]:not(.aha-btn):hover{text-decoration-style:solid;color:var
 .aha-keyLine{gap:4px}
 .aha-keyNote{color:var(--aha-muted);font-size:${px(13)}}
 @media print{.aha-printPaper{font-size:12.5px;line-height:1.6;color:#111}.aha-printPaper .aha-paperSection h3{font-size:15px}.aha-printPaper .aha-passage{background:none;border-left:2px solid #999}.aha-printLines{background-image:repeating-linear-gradient(to bottom,transparent 0,transparent calc(9mm - 1px),#bbb calc(9mm - 1px),#bbb 9mm)}}
+/* ── Exam system ────────────────────────────────────────────────────────── */
+.aha-markdown table{border-collapse:collapse;width:100%;margin:8px 0;font-size:inherit}
+.aha-markdown th,.aha-markdown td{border:1px solid var(--aha-border);padding:6px 10px;text-align:left;vertical-align:top}
+.aha-markdown th{background:var(--aha-soft);font-weight:600}
+.aha-markdown-block:has(table){overflow-x:auto}
+.aha-assessPage{max-width:1160px}
+.aha-assessForm{gap:12px}
+.aha-assessGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));gap:12px}
+.aha-assessField{display:flex;flex-direction:column;gap:6px;font-size:14px;color:var(--aha-text)}
+.aha-assessField>span{color:var(--aha-muted);font-size:13px}
+.aha-grow{flex:1 1 240px}
+.aha-assessMaterials{}
+.aha-assessFiles{display:flex;flex-direction:column;gap:8px}
+.aha-assessFile{display:flex;gap:10px;align-items:flex-start;padding:8px 10px;border:1px solid var(--aha-border);border-radius:10px;background:var(--aha-soft)}
+.aha-assessFileIcon{flex:0 0 auto;color:var(--aha-brand);margin-top:2px}
+.aha-assessFileBody{display:flex;flex-direction:column;gap:2px;min-width:0}
+.aha-assessFileBody strong{overflow-wrap:anywhere}
+.aha-assessWarn{color:#b26a00;font-size:13px}
+.aha-assessGenerateRow{align-items:flex-end;flex-wrap:wrap}
+.aha-row{align-items:center;flex-wrap:wrap}
+.aha-assessCard{cursor:pointer}
+.aha-assessCardFoot{margin-top:auto}
+.aha-badge{display:inline-flex;align-items:center;padding:2px 9px;border-radius:999px;font-size:12.5px;border:1px solid var(--aha-border);color:var(--aha-muted);white-space:nowrap}
+.aha-badge[data-tone=good]{color:#1f7a4d;border-color:#9ad4b6;background:rgba(31,122,77,.08)}
+.aha-badge[data-tone=warn]{color:#9a6500;border-color:#e0bf7a;background:rgba(154,101,0,.08)}
+.aha-badge[data-tone=bad]{color:#b53a3a;border-color:#e3a5a5;background:rgba(181,58,58,.08)}
+.aha-assessScore{font-weight:600}
+.aha-assessQuestionList{display:flex;flex-direction:column;gap:12px}
+.aha-assessQuestionPreview{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border:1px solid var(--aha-border);border-radius:10px;background:var(--aha-soft)}
+.aha-assessSittingHead{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap}
+.aha-assessTimer{display:flex;flex-direction:column;align-items:flex-end;gap:2px;padding:8px 14px;border:1px solid var(--aha-border);border-radius:12px;background:var(--aha-surface);font-variant-numeric:tabular-nums}
+.aha-assessTimer span{font-size:12.5px;color:var(--aha-muted)}
+.aha-assessTimer strong{font-size:24px;letter-spacing:.02em}
+.aha-assessTimer[data-urgent=true]{border-color:#d98282;color:#b53a3a;background:rgba(181,58,58,.06)}
+.aha-assessQuestions{display:flex;flex-direction:column;gap:14px}
+.aha-assessQuestion{gap:10px}
+.aha-assessOptions{display:flex;flex-direction:column;gap:8px}
+.aha-assessOption{display:flex;align-items:flex-start;gap:10px;padding:8px 12px;border:1px solid var(--aha-border);border-radius:10px;background:var(--aha-surface);cursor:pointer}
+.aha-assessOption[data-active=true]{border-color:var(--aha-brand);background:color-mix(in srgb,var(--aha-brand) 8%,transparent)}
+.aha-assessOption input{margin-top:4px}
+.aha-assessOptionKey{font-weight:700;flex:0 0 auto}
+.aha-assessOptionText{min-width:0}
+.aha-assessAnswerInput{max-width:220px}
+.aha-assessWork{min-height:110px}
+.aha-assessMedia{max-width:100%;border-radius:8px;border:1px solid var(--aha-border)}
+.aha-assessSubmitBar{position:sticky;bottom:12px;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 14px;border:1px solid var(--aha-border);border-radius:12px;background:var(--aha-surface);box-shadow:0 8px 24px rgba(0,0,0,.12)}
+.aha-assessReportHead{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}
+.aha-assessReportHead[data-passed=true]{border-color:#9ad4b6}
+.aha-assessReportScore{display:flex;align-items:baseline;gap:6px}
+.aha-assessReportScore strong{font-size:36px;line-height:1}
+.aha-assessReportScore span{color:var(--aha-muted)}
+.aha-assessResult{gap:10px}
+.aha-assessResultPoints{font-weight:600}
+.aha-assessResultPoints[data-tone=good]{color:#1f7a4d}
+.aha-assessResultPoints[data-tone=warn]{color:#9a6500}
+.aha-assessResultPoints[data-tone=bad]{color:#b53a3a}
+.aha-assessAnswerBox,.aha-assessFeedbackBox,.aha-assessReferenceBox,.aha-assessKeyPoints{padding:9px 12px;border-radius:10px;background:var(--aha-soft);display:flex;flex-direction:column;gap:4px}
+.aha-assessKeyPoints ul{margin:0;padding-left:20px}
+.aha-assessOrder{display:flex;flex-direction:column;gap:8px}
+.aha-assessOrderRow{display:flex;align-items:flex-start;gap:10px;padding:8px 12px;border:1px solid var(--aha-border);border-radius:10px;background:var(--aha-surface)}
+.aha-assessOrderRank{flex:0 0 auto;min-width:1.5em;font-variant-numeric:tabular-nums;font-weight:700;color:var(--aha-brand)}
+.aha-assessOrderActions{margin-left:auto;display:flex;gap:4px;flex:0 0 auto}
+.aha-assessFailure{border-color:#e0bf7a;background:rgba(154,101,0,.06)}
+.aha-assessObjectiveOnly{margin-left:8px;white-space:nowrap}
 `

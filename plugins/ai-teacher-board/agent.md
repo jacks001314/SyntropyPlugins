@@ -230,3 +230,53 @@
 - **插件自有对话**：`teacher.chat_list` / `chat_send` / `chat_clear` 读写同一数据库。`chat_send` 流式返回 `delta` 事件，页面取消时保存已生成的部分回复。
 
 界面里“开始”“交给老师”“举手提问”“换个讲法”“订正”等交互会先尝试直接调用上述结构化生成方法（`teacher.craft_start`、`teacher.lesson_aside`、`teacher.assist_generate` 等），同时保留 `teacher.request_create` 队列供 Agent 读取。Agent 在处理 `pending` 请求前，应先看对应课程/讲次是否已经由这些方法生成并保存，避免重复生成。
+
+## 0.6.0 考试系统、工作目录与 `agent.run`
+
+考试系统是独立于模拟卷的模块，数据在 `exam_assessments` 和 `exam_attempts` 两张表（schema 12）。界面入口是左侧导航「考试系统」，方法为 `teacher.assessment_*`，DSH 网关端点为 `assessment/list`、`get`、`create`、`update`、`delete`、`generate`、`start`、`answer`、`submit`、`regrade`、`reset`。
+
+### 运行方式与边界
+
+- 出题与判卷由插件服务主动调用 Node 本地 `agent.run` 完成，而不是等用户在对话里说一句话。`agent.run` 每次在 Node 的隔离临时 workspace 中运行，插件不能指定该临时目录，也不能直接读写它。
+- 插件把每场考试的附件和抽取文本放在自己的持久工作目录 `<插件数据目录>/exams/<examId>/work/`。工作目录包含原始上传件（如 `讲义.pdf`、`练习题.docx`）、`<文件名>.txt` 抽取文本、`manifest.md`（文件清单）、`course.md`（关联课程的大纲与目标）、`exam.md`（标题、时长、说明），判卷时另写 `questions.json`、`answers.json`、`grading.md`。
+- 模型只能通过 manifest `agent.tools` 声明的插件回调工具访问该目录。每次 `agent.run` 的提示词会说明当前 `examId`、工作目录与本次任务。
+- 系统提示词在插件侧（`assessment_agent.go`）给出，并随 `agent.run` 的 `system` 字段发送；Node 会把本文件（`agent.md`）、`system` 与 `messages` 里的 system 内容一起作为开发者指令，把 user 消息作为任务提示。**不要在 `agent.md` 中硬编码某场考试的 ID。**
+- 运行时只给模型一个动态工具 `call_v2_plugin`。调用格式固定为 `call_v2_plugin({"method":"teacher.exam_workdir_list","params":{"examId":"asm-..."}})`，`method` 必须是 manifest `agent.tools` 中列出的精确方法名。
+
+### 出题回调工具
+
+`teacher.assessment_generate {"examId":"…","count":10,"focus":"…"}` 会启动 `exam_generate` 任务并调用 `agent.run`，流程如下：
+
+1. `teacher.exam_workdir_list {"examId":"…"}`：列出工作目录文件名、大小和是否为文本。
+2. `teacher.exam_workdir_read {"examId":"…","path":"manifest.md"}`：读取清单、课程大纲、考试说明或任一 `.txt`/PDF/DOCX 抽取文本。`path` 只能是工作目录内的相对路径，`../`、绝对路径和符号链接会被拒绝。
+3. 依据课程内容或上传资料出题。没有资料时只按考试标题/说明出基础题，不虚构教材页码。默认支持 `choice`、`multi`、`blank`、`number`、`short`、`work`、`order`。
+4. `teacher.exam_submit_items {"examId":"…","items":[…],"source":"course|document|agent","feedback":"…"}`：保存题目并重算总分、把状态置为 `ready`。该工具会校验题型、选项数、答案（choice/multi/order 必须有有效答案）并把分值限制在 0.01–1000。未调用它时，服务也会尝试解析模型最终回复里的 `{"items":[…]}` 作为兜底；两者都没有则任务失败且保留原有题目。
+
+题目对象字段：
+
+- `kind`、`prompt`（switch：Markdown；公式用 `$...$`/`$$...$$`；表格用 Markdown 表格语法）、`points`、`explanation`、`difficulty`（1–5）。
+- `options`（choice/multi/order 至少两项字符串）、`answer`（choice 为字母或选项文本，multi/order 为字母数组；blank 为可接受答案数组；number 为数值；short/work 为参考答案文本）、`tolerance`、`unit`。
+- `rubric`（简答/过程题的评分要点数组）、`source`/`page`（资料出处）、`media`（图片链接/路径）、`svg`（经前端白名单过滤的内联 SVG）与 `plot`（函数图数据，前端用 plotSvg 生成 SVG）。
+- 题目通过 `teacher.assessment_get` 交给学生时会移除 `answer`、`rubric`、`explanation`；只有交卷后才在报告里返回。
+
+### 判卷回调工具
+
+`teacher.assessment_submit`（或 `assessment_regrade`）会持久化交卷时间并把作答保存为 `grading`，再启动 `exam_grade` 任务调用 `agent.run`：
+
+1. 服务把 `questions.json`（含参考答案、评分要点、分值）、`answers.json`（考生答案）和 `grading.md` 写入该次考试工作目录；`teacher.exam_grading_context {"examId":"…"}` 可直接返回考试、题目、参考答案与最新一次作答。
+2. 判卷智能体逐题评分，并可回读工作目录中的原始资料核对。
+3. `teacher.exam_submit_grades {"examId":"…","attemptId":"att-…","grades":[{"itemId":"q-1","points":4,"feedback":"…","reference":"…","keyPoints":["…"],"needsReview":false}],"feedback":"总评"}`：服务校验 `itemId` 存在，把 `points` 夹在 0 到该题满分之间；同一 `itemId` 重复出现时后一条覆盖前一条，总分按最终逐题分数汇总，写入 `gradedAt`、`gradedBy:"agent"`；漏评的题记 0 分并标 `needsReview:true`，保证总分覆盖全卷。未调用工具时，服务尝试解析最终回复中的 `{"grades":[…],"feedback":"…"}`。
+4. 客观题依据参考答案（单选/多选/排序/填空/数值及 tolerance），简答/过程题依据 rubric 给部分分；反馈使用中文，指出正确点、失分原因与改进方式。
+5. **模型不可用时保留客观题结果**：若 `agent.run` 调用失败或没有返回任何可解析的成绩，服务不会伪装成完整判卷完成，而是把尝试标为 `grading_failed`，保留作答，用确定性规则给出客观题（单选/多选/排序/填空/数值）分数与 `gradedBy:"auto"`，每道主观题记 0 分并标 `needsReview:true`，总分只汇总已确定的客观题得分且不会判定及格。任务返回失败并带明确错误信息；页面显示“智能体判卷未完成”及“重新判卷”按钮，用户可再次调用 `assessment_regrade` 或 `assessment_submit` 重试，重试会清除旧的降级分数后重新调用 `agent.run`。
+
+### 时间与持久化
+
+- 考试配置有 `durationMinutes`（1–600，默认 60）、可选 `startAt`/`deadlineAt`（ISO 8601 或浏览器本地时间）和 `passScore`。`deadlineAt` 必须晚于 `startAt`。
+- `teacher.assessment_start` 创建或恢复唯一 attempt，实际截止时间为 `min(startedAt + durationMinutes, exam.deadlineAt)`，并写入数据库。前端倒计时取该时间，归零自动提交；刷新页面会恢复剩余时间、答案与判卷状态。
+- 在截止时间之后到达的保存答案或开始请求会被视为超时并自动交卷并启动判卷任务。已开始或已出分（含 `grading_failed`）的试卷不可再改题、重新生成或覆写题目，可 `assessment_reset` 后重考；判卷任务运行中不能重置。
+- 生成与判卷任务分别以 `exam_generate`、`exam_grade` 记录在 `craft_jobs`，支持 `job_get` / `job_cancel` / `job_resume`；页面重新打开时若尝试处于 `grading`，会重新挂到同一个判卷任务，不会重复调用模型。
+
+### 上传
+
+- 前端使用 `upload/begin` 的分块上传，传入 `mode:"assessment"` 与 `materialId:"<examId>"`。服务把原始文件写入工作目录，按类型抽取文本：PDF 使用现有 PDF 文本层解析（扫描件无文字层时明确警告，不做 OCR），DOCX 读取 `word/document.xml`，纯文本直接保存；旧版二进制 `.doc` 无法解析，会提示另存为 `.docx` 或 PDF。单文件上限 200 MB，与资料库一致。
+- 判卷报告不会把考生本地的 `media.path` 返回给浏览器，只保留可展示的 `media.url/alt/caption`；`teacher.exam_workdir_read` 拒绝绝对路径、`..`、目录以及路径链上的符号链接。

@@ -1,6 +1,6 @@
 schemaVersion: syntropy.plugin/v2
 id: syntropy.ai-teacher-board
-version: 0.5.5
+version: 0.6.0
 publisher: syntropy
 displayName: AI 教师黑板
 icon: icon.svg
@@ -157,6 +157,21 @@ agent:
     - name: teacher-request-update
       method: teacher.request_update
       description: Mark a queued teacher request in progress, completed or dismissed.
+    - name: teacher-exam-workdir-list
+      method: teacher.exam_workdir_list
+      description: List files in an exam work directory (uploaded originals, extracted .txt copies, manifest.md, course.md, exam.md). Params {examId}. Only the per-exam directory is visible.
+    - name: teacher-exam-workdir-read
+      method: teacher.exam_workdir_read
+      description: Read one file inside an exam work directory. Params {examId, path}; path is relative to the work directory and cannot escape it.
+    - name: teacher-exam-submit-items
+      method: teacher.exam_submit_items
+      description: Persist agent-authored exam questions. Params {examId, items:[{kind, prompt, options, answer, tolerance, unit, rubric, explanation, points, difficulty, source, page, svg, plot}], feedback?, source?}. Returns saved counts and total points.
+    - name: teacher-exam-grading-context
+      method: teacher.exam_grading_context
+      description: Read the exam questions, reference answers, rubrics and the latest submitted attempt answers for grading. Params {examId, attemptId?}.
+    - name: teacher-exam-submit-grades
+      method: teacher.exam_submit_grades
+      description: Persist grades from the grading agent. Params {examId, attemptId, grades:[{itemId, points, feedback, reference, keyPoints?, needsReview?}], feedback?}. Points are clamped to 0..item max; every item gets a grade.
     - name: teacher-library-list
       method: teacher.library_list
       description: List course materials and lesson sources referenced by the learning library.
@@ -319,6 +334,28 @@ app:
       description: Mark or unmark a learning plan item as completed.
     - method: teacher.exam_notes
       description: Save preparation notes for an exam in the learning plan.
+    - method: teacher.assessment_list
+      description: List standalone exam-system assessments with attempt status and scores.
+    - method: teacher.assessment_get
+      description: Read one assessment with a sanitized student view; submitted attempts include the grading report.
+    - method: teacher.assessment_create
+      description: Create an assessment with optional manual items or source documents.
+    - method: teacher.assessment_update
+      description: Update an unsubmitted assessment (title, timing, course, source, items).
+    - method: teacher.assessment_delete
+      description: Delete an assessment, its attempt and work directory.
+    - method: teacher.assessment_generate
+      description: Run agent.run to author exam questions from the course outline and uploaded work-directory files, saving them through teacher.exam_submit_items.
+    - method: teacher.assessment_start
+      description: Start or resume a timed attempt; deadline is persisted server-side.
+    - method: teacher.assessment_answer
+      description: Save one answer while the attempt is in progress.
+    - method: teacher.assessment_submit
+      description: Submit and start agent.run grading; the grading agent writes grades through teacher.exam_submit_grades.
+    - method: teacher.assessment_regrade
+      description: Re-run agent.run grading for a submitted attempt.
+    - method: teacher.assessment_reset
+      description: Delete the current attempt so the assessment can be taken again.
     - method: teacher.paper_create
       description: Generate a durable timed mock paper for an exam or course from the confirmed course blueprint.
     - method: teacher.paper_list
@@ -346,7 +383,10 @@ permissions:
     - plugin.data.write
     - agent.chat
     - agent.cancel
+    - agent.run
 data:
   mode: node-local
   singleWriter: true
-  schemaVersion: 11
+  schemaVersion: 12
+
+

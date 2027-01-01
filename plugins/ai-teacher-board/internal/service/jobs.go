@@ -571,7 +571,7 @@ func (s *Service) jobResume(ctx context.Context, raw json.RawMessage) (any, erro
 		return s.resumeQuestionsJob(ctx, job)
 	case "confirm":
 		return s.confirmResume(ctx, job)
-	case "lesson", "practice", "flashcards", "sheet", "paper", "revise", "digest", "studio", "short", "assist", "aside":
+	case "lesson", "practice", "flashcards", "sheet", "paper", "revise", "digest", "studio", "short", "assist", "aside", "exam_generate", "exam_grade":
 		return s.resumeGenericJob(ctx, job)
 	default:
 		return nil, fmt.Errorf("job kind %q cannot be resumed", job.Kind)
@@ -614,6 +614,10 @@ func (s *Service) resumeGenericJob(ctx context.Context, job storage.CraftJob) (a
 			return s.generateAssist(jobCtx, params)
 		case "aside":
 			return s.createLessonAside(jobCtx, params)
+		case "exam_generate":
+			return s.resumeAssessmentJob(jobCtx, params, false, "")
+		case "exam_grade":
+			return s.resumeAssessmentJob(jobCtx, params, true, "")
 		}
 		return nil, fmt.Errorf("job kind %q cannot be resumed", job.Kind)
 	}

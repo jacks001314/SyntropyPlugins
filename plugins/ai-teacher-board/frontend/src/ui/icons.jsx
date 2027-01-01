@@ -9,6 +9,7 @@ const PATHS = {
   studio: 'M5 19l4-1 10-10-3-3L6 15l-1 4zM14 6l3 3M4 21h16',
   shorts: 'M4 6h16v12H4zM10 9.5v5l4.5-2.5z',
   plan: 'M5 5h14v15H5zM5 9h14M9 3v4M15 3v4M8.5 13h3M8.5 16h6',
+  exam: 'M7 4h10a2 2 0 0 1 2 2v14H5V6a2 2 0 0 1 2-2zM9 3h6v3H9zM8.5 11l2 2 4-4M8.5 16h7',
   profile: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4.5 20a7.5 7.5 0 0 1 15 0',
   settings: 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19 12l2-1.5-2-3.5-2.3.7a7 7 0 0 0-1.7-1L14.5 4h-5l-.5 2.7a7 7 0 0 0-1.7 1L5 7 3 10.5 5 12l-2 1.5L5 17l2.3-.7a7 7 0 0 0 1.7 1l.5 2.7h5l.5-2.7a7 7 0 0 0 1.7-1L19 17l2-3.5z',
   board: 'M3 5h18v11H3zM8 20h8M12 16v4M7 9l3 3 2-2 4 3',
@@ -30,3 +31,4 @@ export function Icon({ name, size = 18 }) {
   const path = PATHS[name] ?? PATHS.spark
   return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={path} /></svg>
 }
+

@@ -16,7 +16,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const SchemaVersion = 11
+const SchemaVersion = 12
 
 var (
 	ErrNotFound            = errors.New("record not found")
@@ -664,6 +664,45 @@ func (s *Store) migrate(ctx context.Context) error {
 		for _, statement := range statements {
 			if _, err := tx.ExecContext(ctx, statement); err != nil {
 				return fmt.Errorf("migrate teacher database to version 11: %w", err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	if version < 12 {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		statements := []string{
+			`CREATE TABLE IF NOT EXISTS exam_assessments (
+				id TEXT PRIMARY KEY,
+				course_id TEXT NOT NULL DEFAULT '',
+				title TEXT NOT NULL,
+				status TEXT NOT NULL DEFAULT '',
+				document_json BLOB NOT NULL,
+				created_at_ns INTEGER NOT NULL,
+				updated_at_ns INTEGER NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS exam_assessments_updated ON exam_assessments(updated_at_ns DESC)`,
+			`CREATE TABLE IF NOT EXISTS exam_attempts (
+				id TEXT PRIMARY KEY,
+				exam_id TEXT NOT NULL,
+				status TEXT NOT NULL DEFAULT '',
+				document_json BLOB NOT NULL,
+				started_at_ns INTEGER,
+				submitted_at_ns INTEGER,
+				graded_at_ns INTEGER,
+				updated_at_ns INTEGER NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS exam_attempts_exam ON exam_attempts(exam_id, updated_at_ns DESC)`,
+			`UPDATE schema_meta SET version=12 WHERE singleton=1`,
+		}
+		for _, statement := range statements {
+			if _, err := tx.ExecContext(ctx, statement); err != nil {
+				return fmt.Errorf("migrate teacher database to version 12: %w", err)
 			}
 		}
 		if err := tx.Commit(); err != nil {

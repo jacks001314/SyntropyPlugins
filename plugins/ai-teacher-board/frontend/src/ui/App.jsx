@@ -24,6 +24,8 @@ import { SettingsScreen } from './screens/Settings.jsx'
 import { ShortsScreen } from './screens/Shorts.jsx'
 import { StudioScreen } from './screens/Studio.jsx'
 import { CardsScreen, ItemScreen, PracticeScreen, SheetScreen } from './screens/Study.jsx'
+import { AssessmentsScreen } from './screens/Assessments.jsx'
+import { AssessmentScreen } from './screens/Assessment.jsx'
 import { ExamScreen } from './screens/Exam.jsx'
 import { PaperScreen } from './screens/Paper.jsx'
 
@@ -35,6 +37,7 @@ const NAV = [
   ['studio', 'navStudio', 'studio'],
   ['shorts', 'navShorts', 'shorts'],
   ['plan', 'navPlan', 'plan'],
+  ['assessments', 'navAssessments', 'exam'],
   ['profile', 'navProfile', 'profile'],
   ['settings', 'navSettings', 'settings'],
   ['about', 'navAbout', 'heart'],
@@ -58,13 +61,15 @@ const SCREENS = {
   shorts: ShortsScreen,
   plan: PlanScreen,
   exam: ExamScreen,
+  assessments: AssessmentsScreen,
+  assessment: AssessmentScreen,
   paper: PaperScreen,
   profile: ProfileScreen,
   settings: SettingsScreen,
   about: AboutScreen,
 }
 
-const ROOT_OF = { craft: 'courses', course: 'courses', lesson: 'courses', handout: 'courses', practice: 'courses', project: 'courses', cards: 'studio', sheet: 'studio', item: 'studio', exam: 'plan', paper: 'plan' }
+const ROOT_OF = { craft: 'courses', course: 'courses', lesson: 'courses', handout: 'courses', practice: 'courses', project: 'courses', cards: 'studio', sheet: 'studio', item: 'studio', exam: 'plan', paper: 'plan', assessment: 'assessments' }
 // Flashcards and cheat sheets of a course belong to the courses, not the library.
 // A round of an exam's own mistakes belongs to the plan, where exams are.
 const rootOf = route => (route.params?.courseId && ['cards', 'sheet'].includes(route.screen) ? 'courses' : route.screen === 'practice' && route.params?.examId ? 'plan' : ROOT_OF[route.screen] ?? route.screen)
@@ -212,3 +217,4 @@ function useNav(folding) {
     }),
   }
 }
+

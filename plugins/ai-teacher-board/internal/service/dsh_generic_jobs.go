@@ -152,6 +152,8 @@ func (s *Service) dshGenericJobResult(ctx context.Context, kind string, raw any)
 		}
 	case "flashcards":
 		return map[string]any{"cards": dshSlice(object["cards"]), "count": dshInt(object, "count")}
+	case "exam_generate", "exam_grade":
+		return dshAssessmentResultView(object)
 	}
 	if inner := dshMap(object["result"]); inner != nil {
 		return inner

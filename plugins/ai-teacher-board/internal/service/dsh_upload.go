@@ -98,6 +98,16 @@ func (s *Service) dshUploadBegin(ctx context.Context, payload map[string]any) (a
 	// PDF back); everything else creates a new material on commit.
 	mode := strings.TrimSpace(dshString(payload, "mode"))
 	materialID := ""
+	if mode == "assessment" {
+		ref, idErr := dshRequireID(payload, "materialId", "考试")
+		if idErr != nil {
+			return nil, idErr
+		}
+		materialID, idErr = s.resolveAssessmentID(ctx, ref)
+		if idErr != nil {
+			return nil, dshErr("not-found", "考试不存在或已被删除")
+		}
+	}
 	if mode == "original" {
 		ref, idErr := dshRequireID(payload, "materialId", "资料")
 		if idErr != nil {
@@ -254,9 +264,12 @@ func (s *Service) dshUploadCommit(ctx context.Context, payload map[string]any) (
 		return nil, dshErr("incomplete", "上传的文件大小不一致，请重新上传")
 	}
 	var result any
-	if record.Mode == "original" {
+	switch record.Mode {
+	case "original":
 		result, err = s.attachMaterialOriginal(ctx, record.MaterialID, data)
-	} else {
+	case "assessment":
+		result, err = s.ingestAssessmentUpload(ctx, record.MaterialID, record.Name, data)
+	default:
 		result, err = s.ingestUploadedMaterial(ctx, record.Name, record.FolderID, data)
 	}
 	if err != nil {
