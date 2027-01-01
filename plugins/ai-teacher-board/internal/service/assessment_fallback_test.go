@@ -201,6 +201,44 @@ const assessmentRealModel29JSON = `{"items":[
 
 // (numbered question count in the fixture is 5, matching the 5 objects above)
 
+func TestAssessmentParseHandlesSecondRealTranscriptWithNovelKinds(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("testdata", "real_model_29_v2.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, _, err := parseAssessmentGeneratedText(string(raw))
+	if err != nil {
+		t.Fatalf("second real transcript must not fail on novel labels: %v", err)
+	}
+	if len(items) != 29 {
+		t.Fatalf("items = %d, want 29 (every question preserved)", len(items))
+	}
+	counts := map[string]int{}
+	for _, item := range items {
+		counts[item.Kind]++
+	}
+	if counts["choice"] != 10 || counts["blank"] != 8 || counts["work"] != 11 {
+		t.Fatalf("kind distribution = %#v, want 10 choice / 8 blank / 11 work", counts)
+	}
+	// The question the model labelled "作图与综合题" must survive as a written
+	// response worth its original 7 points.
+	found := false
+	for _, item := range items {
+		if item.Number == 22 {
+			found = true
+			if item.Kind != "work" || item.Points != 7 || item.Prompt == "" || item.Answer == nil {
+				t.Fatalf("q-22 = %+v", item)
+			}
+			if len(item.Rubric) == 0 {
+				t.Fatalf("q-22 rubric lost: %+v", item)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("question 22 missing from real transcript")
+	}
+}
+
 func TestAssessmentParseAcceptRealModelFieldVariants(t *testing.T) {
 	items, feedback, err := parseAssessmentGeneratedText(assessmentRealModel29JSON)
 	if err != nil {
@@ -259,7 +297,7 @@ func TestAssessmentKindAliases(t *testing.T) {
 		"blank": "blank", "填空题": "blank",
 		"number": "number", "数值题": "number",
 		"short": "short", "简答题": "short",
-		"work": "work", "解答题": "work", "探究题": "work", "计算题": "number", "证明题": "work", "作图题": "work",
+		"work": "work", "解答题": "work", "探究题": "work", "计算题": "work", "证明题": "work", "作图题": "work", "综合探究题": "work", "作图与综合题": "work", "single_choice": "choice", "fill_blank": "blank", "calculation": "work",
 		"order": "order", "排序题": "order",
 		"unknown-label": "",
 	}

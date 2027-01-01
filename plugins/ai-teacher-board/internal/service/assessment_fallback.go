@@ -334,36 +334,46 @@ func assessmentKindFromLabel(raw string) string {
 	switch value {
 	case "choice", "singlechoice", "single", "radio", "选择题", "单选题", "单项选择", "单项选择题":
 		return "choice"
-	case "multi", "multiple", "multiplechoice", "multichoice", "checkbox", "多选题", "多项选择题", "不定项选择", "不定项选择题":
+	case "multi", "multiple", "multiplechoice", "multichoice", "checkbox", "多选题", "多项选择题", "多项选择", "不定项选择", "不定项选择题", "不定项":
 		return "multi"
 	case "blank", "fill", "fillblank", "fillintheblank", "fillintheblanks", "cloze", "填空题", "填空":
 		return "blank"
-	case "number", "numeric", "numerical", "计算题", "数值题", "数值":
+	case "number", "numeric", "numerical", "数值题", "数值", "计算数值":
 		return "number"
-	case "short", "shortanswer", "简答", "简答题", "问答题", "文字题":
+	case "short", "shortanswer", "简答", "简答题", "问答题", "文字题", "名词解释":
 		return "short"
-	case "work", "essay", "solution", "process", "calculation", "解答题", "解答", "过程题", "证明题", "应用题", "探究题", "实验题", "综合题", "作图题", "操作题", "阅读理解", "阅读题":
+	case "work", "essay", "solution", "process", "calculation", "解答题", "解答", "过程题", "证明题", "应用题", "探究题", "实验题", "综合题", "综合探究题", "作图题", "作图与综合题", "作图与证明题", "操作题", "阅读理解", "阅读题", "材料题", "化简求值题", "改错题":
 		return "work"
 	case "order", "ordering", "sort", "sorting", "排序题", "排序":
 		return "order"
 	}
-	if strings.Contains(value, "多选") || strings.Contains(value, "multiple") {
+	// Unknown label: classify by the Chinese/English keywords it contains. The
+	// order matters: "多项选择" must be checked before "选择".
+	if strings.Contains(value, "多选") || strings.Contains(value, "多项") || strings.Contains(value, "multiple") || strings.Contains(value, "multi") {
 		return "multi"
 	}
-	if strings.Contains(value, "选择") || strings.Contains(value, "choice") {
+	if strings.Contains(value, "判断") || strings.Contains(value, "truefalse") || strings.Contains(value, "trueorfalse") {
 		return "choice"
 	}
-	if strings.Contains(value, "填空") || strings.Contains(value, "blank") {
+	if strings.Contains(value, "选择") || strings.Contains(value, "choice") || strings.Contains(value, "radio") {
+		return "choice"
+	}
+	if strings.Contains(value, "填空") || strings.Contains(value, "blank") || strings.Contains(value, "fill") {
 		return "blank"
 	}
-	if strings.Contains(value, "判断") || strings.Contains(value, "truefalse") {
-		return "choice"
-	}
-	if strings.Contains(value, "排序") || strings.Contains(value, "order") {
+	if strings.Contains(value, "排序") || strings.Contains(value, "order") || strings.Contains(value, "sort") {
 		return "order"
 	}
-	if strings.Contains(value, "解答") || strings.Contains(value, "探究") || strings.Contains(value, "计算") || strings.Contains(value, "证明") || strings.Contains(value, "简答") || strings.Contains(value, "问答") || strings.Contains(value, "应用") || strings.Contains(value, "work") || strings.Contains(value, "essay") {
-		return "work"
+	if strings.Contains(value, "数值") || strings.Contains(value, "numeric") {
+		return "number"
+	}
+	if strings.Contains(value, "简答") || strings.Contains(value, "问答") || strings.Contains(value, "shortanswer") {
+		return "short"
+	}
+	for _, keyword := range []string{"作图", "综合", "探究", "实验", "解答", "计算", "证明", "应用", "操作", "阅读", "材料", "work", "essay", "solution", "process"} {
+		if strings.Contains(value, keyword) {
+			return "work"
+		}
 	}
 	return ""
 }
@@ -431,16 +441,23 @@ func decodeAssessmentItemsFlexibly(raw []byte) ([]exam.AssessmentItem, error) {
 		} else if len(item.Options) >= 2 {
 			// An unrecognised label next to real options is still a choice
 			// question; a multiple-answer array makes it a multi-select.
-			if _, isList := item.Answer.([]any); isList {
+			if _, isList := omitEmptyAnswer(item.Answer).([]any); isList {
 				item.Kind = "multi"
 			} else {
 				item.Kind = "choice"
 			}
-		} else if strings.TrimSpace(kindLabel) != "" {
-			item.Kind = kindLabel
+		} else if strings.TrimSpace(item.Prompt) != "" {
+			// An unrecognised subjective label ("作图与综合题", "材料分析" …) is a
+			// written-response question. Keeping it as work preserves every
+			// question of the uploaded paper instead of failing the whole run on
+			// a label the model invented.
+			item.Kind = "work"
 		}
 		if len(item.Options) >= 2 && item.Kind == "" {
 			item.Kind = "choice"
+		}
+		if item.Kind == "" && strings.Contains(item.Prompt, "__") {
+			item.Kind = "blank"
 		}
 
 		if rawAnswer, ok := entry["answer"]; ok {
@@ -542,6 +559,31 @@ func normalizeFlexibleOptions(options []string) []string {
 		out = append(out, text)
 	}
 	return out
+}
+
+// omitEmptyAnswer treats an empty string or empty list as "no answer" so the
+// shape check does not mistake it for a multi-select answer array.
+func omitEmptyAnswer(answer any) any {
+	switch v := answer.(type) {
+	case nil:
+		return nil
+	case string:
+		if strings.TrimSpace(v) == "" {
+			return nil
+		}
+		return v
+	case []any:
+		if len(v) == 0 {
+			return nil
+		}
+		return v
+	case []string:
+		if len(v) == 0 {
+			return nil
+		}
+		return v
+	}
+	return answer
 }
 
 func flexibleStringSlice(raw json.RawMessage) []string {
