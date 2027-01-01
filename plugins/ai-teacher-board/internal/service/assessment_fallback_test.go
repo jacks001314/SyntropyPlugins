@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -152,6 +154,119 @@ func TestAssessmentUploadedPaperIsNotCappedAtCourseAuthoringLimit(t *testing.T) 
 	}
 	if status := dshString(dshMap(dshMap(value2)["job"]), "status"); status == "completed" {
 		t.Fatalf("course-only generation accepted 130 items past its 120 limit: %#v", value2)
+	}
+}
+
+func TestAssessmentParseHandlesReal29QuestionTranscript(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("testdata", "real_model_29.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, _, err := parseAssessmentGeneratedText(string(raw))
+	if err != nil {
+		t.Fatalf("parse real 29-question transcript: %v", err)
+	}
+	if len(items) != 29 {
+		t.Fatalf("items = %d, want 29", len(items))
+	}
+	counts := map[string]int{}
+	for _, item := range items {
+		counts[item.Kind]++
+		if item.Points <= 0 || item.Prompt == "" || item.Answer == nil {
+			t.Fatalf("item %s incomplete: %+v", item.ID, item)
+		}
+	}
+	if counts["choice"] != 10 || counts["blank"] != 8 || counts["work"] != 11 {
+		t.Fatalf("kind distribution = %#v, want 10 choice / 8 blank / 11 work", counts)
+	}
+	if items[0].Options[2] != "中" || len(items[0].Options) != 4 {
+		t.Fatalf("real choice options = %#v", items[0].Options)
+	}
+	if answers, ok := items[10].Answer.([]string); !ok || len(answers) != 1 || answers[0] != "15" {
+		t.Fatalf("real fill-in answer = %#v", items[10].Answer)
+	}
+}
+
+// Real output captured from the no-tool fallback on a 29-page teacher-edition
+// PDF: the model used "type" with Chinese school labels instead of "kind",
+// returned rubric as a plain string, omitted ids, and gave fill-in answers as
+// strings ("15").
+const assessmentRealModel29JSON = `{"items":[
+{"number":1,"type":"选择题","prompt":"下列汉字是轴对称图形的是（    ）","options":["A. 实","B. 验","C. 中","D. 学"],"answer":"C","rubric":"选C得3分，其他选项不得分。","explanation":"中沿竖直中线折叠后两侧可以重合。","points":3},
+{"number":11,"type":"填空题","prompt":"等腰三角形的两边长分别为3和6，则这个等腰三角形的周长为______。","options":[],"answer":"15","rubric":"填15得2分。","explanation":"三边为3，6，6。","points":2},
+{"number":19,"type":"解答题","prompt":"计算：(-2a²)³÷(4a⁴)。","options":[],"answer":"－2a²","rubric":"积的乘方得2分；完成除法得2分。","explanation":"－8a⁶÷(4a⁴)＝－2a²。","points":4},
+{"number":26,"type":"作图题","prompt":"在图中作出点P关于直线l的对称点。","options":[],"answer":"略","rubric":"作图正确得9分。","explanation":"略。","points":9},
+{"number":28,"type":"探究题","prompt":"探究题：写出你的发现。","options":[],"answer":"见解析","rubric":"第一问4分；第二问4分。","explanation":"略。","points":8}
+],"feedback":"共5题"}`
+
+// (numbered question count in the fixture is 5, matching the 5 objects above)
+
+func TestAssessmentParseAcceptRealModelFieldVariants(t *testing.T) {
+	items, feedback, err := parseAssessmentGeneratedText(assessmentRealModel29JSON)
+	if err != nil {
+		t.Fatalf("parse real-model JSON: %v", err)
+	}
+	if feedback != "共5题" {
+		t.Fatalf("feedback = %q", feedback)
+	}
+	if len(items) != 5 {
+		t.Fatalf("items = %d, want 5", len(items))
+	}
+	wantKinds := []string{"choice", "blank", "work", "work", "work"}
+	for index, want := range wantKinds {
+		if items[index].Kind != want {
+			t.Fatalf("item %d kind = %q, want %q", index+1, items[index].Kind, want)
+		}
+	}
+	if items[0].Answer != "C" || len(items[0].Options) != 4 || items[0].Points != 3 {
+		t.Fatalf("choice item = %#v", items[0])
+	}
+	// "A. 实" loses its label prefix because the UI draws its own letter badge.
+	if items[0].Options[0] != "实" || items[0].Options[2] != "中" {
+		t.Fatalf("option prefixes not stripped: %#v", items[0].Options)
+	}
+	if answers, ok := items[1].Answer.([]string); !ok || len(answers) != 1 || answers[0] != "15" {
+		t.Fatalf("fill-in answer = %#v, want []string{\"15\"}", items[1].Answer)
+	}
+	if len(items[2].Rubric) != 1 || items[2].Rubric[0] != "积的乘方得2分；完成除法得2分。" {
+		t.Fatalf("rubric string not converted: %#v", items[2].Rubric)
+	}
+	if items[2].Answer != "－2a²" || items[2].Points != 4 {
+		t.Fatalf("work item = %#v", items[2])
+	}
+	// ids follow source order even when the model omitted them
+	for index, item := range items {
+		if item.ID == "" || item.Number != index+1 {
+			t.Fatalf("item %d id/number = %q/%d", index+1, item.ID, item.Number)
+		}
+	}
+}
+
+func TestAssessmentParseCanonicalJSONStillWorks(t *testing.T) {
+	items, _, err := parseAssessmentGeneratedText(testGeneratedItemsJSON)
+	if err != nil {
+		t.Fatalf("parse canonical JSON: %v", err)
+	}
+	if len(items) != 3 || items[0].Kind != "choice" || items[1].Answer != float64(5) {
+		t.Fatalf("canonical JSON changed: %#v", items)
+	}
+}
+
+func TestAssessmentKindAliases(t *testing.T) {
+	cases := map[string]string{
+		"choice": "choice", "single": "choice", "选择题": "choice", "单选题": "choice",
+		"multi": "multi", "多选题": "multi", "不定项选择题": "multi",
+		"blank": "blank", "填空题": "blank",
+		"number": "number", "数值题": "number",
+		"short": "short", "简答题": "short",
+		"work": "work", "解答题": "work", "探究题": "work", "计算题": "number", "证明题": "work", "作图题": "work",
+		"order": "order", "排序题": "order",
+		"unknown-label": "",
+	}
+	for label, want := range cases {
+		if got := assessmentKindFromLabel(label); got != want {
+			t.Fatalf("assessmentKindFromLabel(%q) = %q, want %q", label, got, want)
+		}
 	}
 }
 

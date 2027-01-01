@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"ai_teacher_board/internal/exam"
@@ -29,14 +30,15 @@ const assessmentGenerateChatSystemPrompt = `你是 AI 教师黑板考试系统�
 {"items":[...],"feedback":"简短说明题量、分值与异常（没有异常可留空）"}
 不要输出 Markdown 代码围栏、解释文字、思维过程或任何 JSON 之外的字符。
 
-items 中每道题都必须包含：
-- kind：choice（单选）| multi（多选）| blank（填空）| number（数值）| short（简答）| work（过程/解答）| order（排序）。
+items 中每道题都必须包含（键名严格使用下列英文名，不要用 type 代替 kind）：
+- id：字符串，从 "q-1" 开始按题号顺序递增；number：整数题号，从 1 开始。
+- kind：只能是 choice（单选）| multi（多选）| blank（填空）| number（数值）| short（简答）| work（过程/解答）| order（排序）之一；不要写中文题型。
 - prompt：完整题干，使用 Markdown；公式用 $...$ 或 $$...$$（LaTeX）；表格用 Markdown 表格语法；几何/函数图形用 svg（安全内联 SVG：不含脚本、事件属性、外链）或 plot（函数图数据）。
-- options：choice/multi/order 必填，至少两个字符串选项；选项里的公式同样用 $...$，不能留空选项。
-- answer：choice 填正确选项字母（如 "B"）；multi/order 填字母数组（如 ["A","C"]）；blank 填可接受答案数组；number 填数值；short/work 填参考答案。
-- points：分值（数字 > 0）；资料给出每题分值时按原分值。
-- tolerance / unit：数值题可选；rubric：简答/过程题必填评分要点数组；explanation：解析；difficulty：1-5。
-- source / page：来自资料时注明文件名和页码（没有则省略或留空）。
+- options：choice/multi/order 必填，至少两个字符串选项；只写选项正文，不要带 "A." 前缀；选项里的公式同样用 $...$，不能留空选项；其他题型写 []。
+- answer：choice 填正确选项字母（如 "B"）；multi/order 填字母数组（如 ["A","C"]）；blank 填可接受答案数组（如 ["15"]）；number 填数值；short/work 填参考答案。
+- points：数字分值（> 0），资料给出每题分值时按原分值；不要写成字符串。
+- tolerance：数值题可选数字；unit：单位字符串；rubric：字符串数组，每项一条评分要点（即使只有一条也写成数组）；explanation：解析字符串；difficulty：1-5 的整数。
+- source：资料名，page：页码（没有则省略或留空）。
 
 资料完整性是最高优先级：上传资料是试卷时，必须整理资料中的全部原题，不得只出少量题。`
 
@@ -323,6 +325,283 @@ func buildAssessmentGradingChatPrompt(value exam.Assessment, attempt exam.Assess
 	return b.String()
 }
 
+// assessmentKindFromLabel maps the many labels a model may use for a question
+// kind (English aliases or Chinese school-exam names) onto the seven canonical
+// kinds. The canonical kinds themselves pass through unchanged.
+func assessmentKindFromLabel(raw string) string {
+	value := strings.ToLower(strings.TrimSpace(raw))
+	value = strings.NewReplacer(" ", "", "_", "", "-", "", "（", "(", "）", ")").Replace(value)
+	switch value {
+	case "choice", "singlechoice", "single", "radio", "选择题", "单选题", "单项选择", "单项选择题":
+		return "choice"
+	case "multi", "multiple", "multiplechoice", "multichoice", "checkbox", "多选题", "多项选择题", "不定项选择", "不定项选择题":
+		return "multi"
+	case "blank", "fill", "fillblank", "fillintheblank", "fillintheblanks", "cloze", "填空题", "填空":
+		return "blank"
+	case "number", "numeric", "numerical", "计算题", "数值题", "数值":
+		return "number"
+	case "short", "shortanswer", "简答", "简答题", "问答题", "文字题":
+		return "short"
+	case "work", "essay", "solution", "process", "calculation", "解答题", "解答", "过程题", "证明题", "应用题", "探究题", "实验题", "综合题", "作图题", "操作题", "阅读理解", "阅读题":
+		return "work"
+	case "order", "ordering", "sort", "sorting", "排序题", "排序":
+		return "order"
+	}
+	if strings.Contains(value, "多选") || strings.Contains(value, "multiple") {
+		return "multi"
+	}
+	if strings.Contains(value, "选择") || strings.Contains(value, "choice") {
+		return "choice"
+	}
+	if strings.Contains(value, "填空") || strings.Contains(value, "blank") {
+		return "blank"
+	}
+	if strings.Contains(value, "判断") || strings.Contains(value, "truefalse") {
+		return "choice"
+	}
+	if strings.Contains(value, "排序") || strings.Contains(value, "order") {
+		return "order"
+	}
+	if strings.Contains(value, "解答") || strings.Contains(value, "探究") || strings.Contains(value, "计算") || strings.Contains(value, "证明") || strings.Contains(value, "简答") || strings.Contains(value, "问答") || strings.Contains(value, "应用") || strings.Contains(value, "work") || strings.Contains(value, "essay") {
+		return "work"
+	}
+	return ""
+}
+
+// decodeAssessmentItemsFlexibly accepts the JSON shape a no-tool single-turn
+// model actually produces. It is deliberately tolerant about naming:
+//   - kind may arrive as kind, type, category, questionType or question_type,
+//     as canonical English or Chinese school-exam labels ("选择题", "探究题", ...);
+//   - rubric may be a string or a string array;
+//   - id/number may be absent (assigned from the source order);
+//   - points may be a number or a numeric string.
+//
+// Everything else still goes through normalizeAssessmentItem, so unsupported
+// kinds or missing answers are reported rather than silently accepted.
+func decodeAssessmentItemsFlexibly(raw []byte) ([]exam.AssessmentItem, error) {
+	var envelope struct {
+		Items []map[string]json.RawMessage `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return nil, err
+	}
+	items := make([]exam.AssessmentItem, 0, len(envelope.Items))
+	for index, entry := range envelope.Items {
+		item := exam.AssessmentItem{ID: fmt.Sprintf("q-%d", index+1), Number: index + 1}
+		if rawID, ok := entry["id"]; ok {
+			_ = json.Unmarshal(rawID, &item.ID)
+		}
+		if strings.TrimSpace(item.ID) == "" {
+			item.ID = fmt.Sprintf("q-%d", index+1)
+		}
+		if rawPrompt, ok := entry["prompt"]; ok {
+			_ = json.Unmarshal(rawPrompt, &item.Prompt)
+		}
+		if strings.TrimSpace(item.Prompt) == "" {
+			for _, alias := range []string{"question", "stem", "content", "text", "title"} {
+				if v, ok := entry[alias]; ok && json.Unmarshal(v, &item.Prompt) == nil && strings.TrimSpace(item.Prompt) != "" {
+					break
+				}
+			}
+		}
+		if rawOptions, ok := entry["options"]; ok {
+			_ = json.Unmarshal(rawOptions, &item.Options)
+		}
+		if len(item.Options) == 0 {
+			for _, alias := range []string{"choices", "optionList", "optionsList"} {
+				if v, ok := entry[alias]; ok && json.Unmarshal(v, &item.Options) == nil && len(item.Options) > 0 {
+					break
+				}
+			}
+		}
+		item.Options = normalizeFlexibleOptions(item.Options)
+
+		kindLabel := ""
+		for _, alias := range []string{"kind", "type", "category", "questionType", "question_type", "questionKind"} {
+			if v, ok := entry[alias]; ok {
+				var label string
+				if json.Unmarshal(v, &label) == nil && strings.TrimSpace(label) != "" {
+					kindLabel = label
+					break
+				}
+			}
+		}
+		if mapped := assessmentKindFromLabel(kindLabel); mapped != "" {
+			item.Kind = mapped
+		} else if len(item.Options) >= 2 {
+			// An unrecognised label next to real options is still a choice
+			// question; a multiple-answer array makes it a multi-select.
+			if _, isList := item.Answer.([]any); isList {
+				item.Kind = "multi"
+			} else {
+				item.Kind = "choice"
+			}
+		} else if strings.TrimSpace(kindLabel) != "" {
+			item.Kind = kindLabel
+		}
+		if len(item.Options) >= 2 && item.Kind == "" {
+			item.Kind = "choice"
+		}
+
+		if rawAnswer, ok := entry["answer"]; ok {
+			var answer any
+			if json.Unmarshal(rawAnswer, &answer) == nil {
+				item.Answer = answer
+			}
+		}
+		if answer, ok := entry["answers"]; ok && item.Answer == nil {
+			var parsed any
+			if json.Unmarshal(answer, &parsed) == nil {
+				item.Answer = parsed
+			}
+		}
+		if strings.TrimSpace(item.Kind) == "blank" {
+			item.Answer = normalizeBlankAnswer(item.Answer)
+		}
+		if rawPoints, ok := entry["points"]; ok {
+			item.Points = flexiblePoints(rawPoints)
+		} else if rawPoints, ok := entry["score"]; ok {
+			item.Points = flexiblePoints(rawPoints)
+		}
+		for alias, target := range map[string]*float64{"tolerance": &item.Tolerance} {
+			if v, ok := entry[alias]; ok {
+				*target = flexiblePoints(v)
+			}
+		}
+		if rawUnit, ok := entry["unit"]; ok {
+			_ = json.Unmarshal(rawUnit, &item.Unit)
+		}
+		if rawRubric, ok := entry["rubric"]; ok {
+			item.Rubric = flexibleStringSlice(rawRubric)
+		}
+		if len(item.Rubric) == 0 {
+			for _, alias := range []string{"rubrics", "scoringPoints", "keyPoints", "criteria"} {
+				if v, ok := entry[alias]; ok {
+					if parsed := flexibleStringSlice(v); len(parsed) > 0 {
+						item.Rubric = parsed
+						break
+					}
+				}
+			}
+		}
+		if rawExplanation, ok := entry["explanation"]; ok {
+			_ = json.Unmarshal(rawExplanation, &item.Explanation)
+		}
+		if strings.TrimSpace(item.Explanation) == "" {
+			for _, alias := range []string{"analysis", "solution", "解析"} {
+				if v, ok := entry[alias]; ok && json.Unmarshal(v, &item.Explanation) == nil && strings.TrimSpace(item.Explanation) != "" {
+					break
+				}
+			}
+		}
+		if rawDifficulty, ok := entry["difficulty"]; ok {
+			item.Difficulty = int(flexiblePoints(rawDifficulty))
+		}
+		if rawSource, ok := entry["source"]; ok {
+			_ = json.Unmarshal(rawSource, &item.Source)
+		}
+		if rawPage, ok := entry["page"]; ok {
+			item.Page = int(flexiblePoints(rawPage))
+		}
+		if rawSVG, ok := entry["svg"]; ok {
+			_ = json.Unmarshal(rawSVG, &item.SVG)
+		}
+		if rawPlot, ok := entry["plot"]; ok && len(rawPlot) > 0 && string(rawPlot) != "null" {
+			item.Plot = append(json.RawMessage(nil), rawPlot...)
+		}
+		if rawNumber, ok := entry["number"]; ok {
+			if parsed := int(flexiblePoints(rawNumber)); parsed > 0 {
+				item.Number = parsed
+			}
+		}
+		items = append(items, item)
+	}
+	return items, nil
+}
+
+// normalizeFlexibleOptions trims option text, drops blank entries and removes a
+// leading option label ("A.", "A、", "A．", "A)") because the UI already draws
+// its own letter badge; leaving it would render "A A. 实".
+func normalizeFlexibleOptions(options []string) []string {
+	out := make([]string, 0, len(options))
+	for index, option := range options {
+		text := strings.TrimSpace(option)
+		if text == "" {
+			continue
+		}
+		letter := string(rune('A' + index))
+		for _, prefix := range []string{letter + ".", letter + "．", letter + "、", letter + ")", letter + "）", letter + ":", letter + "：", strings.ToLower(letter) + "."} {
+			if strings.HasPrefix(text, prefix) {
+				rest := strings.TrimSpace(strings.TrimPrefix(text, prefix))
+				if rest != "" {
+					text = rest
+				}
+				break
+			}
+		}
+		out = append(out, text)
+	}
+	return out
+}
+
+func flexibleStringSlice(raw json.RawMessage) []string {
+	var list []string
+	if json.Unmarshal(raw, &list) == nil {
+		return cleanStringSlice(list)
+	}
+	var mixed []any
+	if json.Unmarshal(raw, &mixed) == nil {
+		list = make([]string, 0, len(mixed))
+		for _, entry := range mixed {
+			if text := strings.TrimSpace(fmt.Sprint(entry)); text != "" && text != "<nil>" {
+				list = append(list, text)
+			}
+		}
+		return list
+	}
+	var single string
+	if json.Unmarshal(raw, &single) == nil {
+		single = strings.TrimSpace(single)
+		if single == "" {
+			return nil
+		}
+		// Split a multi-point rubric written on separate lines into items.
+		parts := make([]string, 0)
+		for _, line := range strings.Split(single, "\n") {
+			if trimmed := strings.TrimSpace(line); trimmed != "" {
+				parts = append(parts, trimmed)
+			}
+		}
+		return parts
+	}
+	return nil
+}
+
+func cleanStringSlice(values []string) []string {
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		if trimmed := strings.TrimSpace(value); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func flexiblePoints(raw json.RawMessage) float64 {
+	var number float64
+	if json.Unmarshal(raw, &number) == nil {
+		return number
+	}
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		replacer := strings.NewReplacer("，", "", ",", "", "分", "", " ", "")
+		if parsed, err := strconv.ParseFloat(replacer.Replace(strings.TrimSpace(text)), 64); err == nil {
+			return parsed
+		}
+	}
+	return 0
+}
+
 func parseAssessmentGeneratedText(text string) ([]exam.AssessmentItem, string, error) {
 	return parseAssessmentGeneratedTextLimit(text, assessmentMaxItems)
 }
@@ -332,19 +611,34 @@ func parseAssessmentGeneratedTextLimit(text string, limit int) ([]exam.Assessmen
 	if err != nil {
 		return nil, "", errors.New("智能体返回的内容中没有可解析的试题 JSON（可能输出不完整），原有题目已保留，可重试")
 	}
-	var payload struct {
-		Items    []exam.AssessmentItem `json:"items"`
-		Feedback string                `json:"feedback"`
+	var envelope struct {
+		Items    []json.RawMessage `json:"items"`
+		Feedback string            `json:"feedback"`
 	}
-	if err := json.Unmarshal(rawJSON, &payload); err != nil {
+	if err := json.Unmarshal(rawJSON, &envelope); err != nil {
 		return nil, "", fmt.Errorf("试题 JSON 解析失败：%w；原有题目已保留，可重试", err)
 	}
-	if len(payload.Items) == 0 {
-		return nil, payload.Feedback, errors.New("智能体返回的试题 items 为空，原有题目已保留，可重试")
+	if len(envelope.Items) == 0 {
+		return nil, envelope.Feedback, errors.New("智能体返回的试题 items 为空，原有题目已保留，可重试")
 	}
-	items, err := normalizeAssessmentItemsLimit(payload.Items, limit)
+	rawItems, err := decodeAssessmentItemsFlexibly(rawJSON)
 	if err != nil {
-		return nil, payload.Feedback, err
+		return nil, envelope.Feedback, fmt.Errorf("试题 JSON 解析失败：%w；原有题目已保留，可重试", err)
 	}
-	return items, payload.Feedback, nil
+	items, normErr := normalizeAssessmentItemsLimit(rawItems, limit)
+	if normErr != nil {
+		// The flexible decode can misread an unusual shape (for example an
+		// option list that is not plain strings). Fall back to the canonical
+		// struct decode so the original, more specific validation error wins.
+		var strict struct {
+			Items []exam.AssessmentItem `json:"items"`
+		}
+		if strictErr := json.Unmarshal(rawJSON, &strict); strictErr == nil && len(strict.Items) > 0 {
+			if strictItems, strictNormErr := normalizeAssessmentItemsLimit(strict.Items, limit); strictNormErr == nil {
+				return strictItems, envelope.Feedback, nil
+			}
+		}
+		return nil, envelope.Feedback, normErr
+	}
+	return items, envelope.Feedback, nil
 }
